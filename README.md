@@ -439,19 +439,19 @@ api_key = "rqsty-sk-..."
 # or: api_key_cmd = "op read 'op://Vault/Requesty/credential'"
 ```
 
-Or use [UberLLM](https://uberllm.dev) as your provider (model ids: `https://api.uberllm.dev/v1/models`):
+Or use [MartLLM](https://martllm.com) as your provider (model ids: `https://api.martllm.com/v1/models`):
 
 ```toml
 [provider]
-default = "uberllm"
+default = "martllm"
 model = "google/gemini-3-flash-preview"
 
-[provider.uberllm]
+[provider.martllm]
 api_key = "ull_..."
-# or: api_key_cmd = "op read 'op://Vault/UberLLM/credential'"
+# or: api_key_cmd = "op read 'op://Vault/MartLLM/credential'"
 ```
 
-Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `UBERLLM_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
+Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
 
 ### 2. Enable shell integration
 
@@ -594,10 +594,10 @@ timeout_seconds = 120
 # api_key_cmd = "..."
 # base_url = "https://router.requesty.ai/v1"
 
-[provider.uberllm]
+[provider.martllm]
 # api_key = "ull_..."
 # api_key_cmd = "..."
-# base_url = "https://api.uberllm.dev/v1"
+# base_url = "https://api.martllm.com/v1"
 
 [provider.anthropic]
 # api_key = "..."
