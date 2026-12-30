@@ -4,6 +4,16 @@ pub fn cliproxy_base_url() -> String {
     crate::cliproxyapi::base_url().unwrap_or_else(|| DEFAULT_CLIPROXY_BASE_URL.to_string())
 }
 
+/// Whether nsh has to start the sidecar for the providers in this config.
+pub fn needs_sidecar(config: &crate::config::Config) -> bool {
+    config.cliproxyapi.enabled
+        && config.cliproxyapi.auto_start
+        && [&config.provider.default, &config.web_search.provider]
+            .into_iter()
+            .any(|name| crate::provider::routing::uses_sidecar(name, &config.provider))
+        && crate::cliproxyapi::is_installed()
+}
+
 pub fn provider_factory_config(
     config: &crate::config::Config,
 ) -> crate::provider::ProviderFactoryConfig {
@@ -16,7 +26,9 @@ pub fn provider_factory_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CLIPROXY_BASE_URL, cliproxy_base_url, provider_factory_config};
+    use super::{
+        DEFAULT_CLIPROXY_BASE_URL, cliproxy_base_url, needs_sidecar, provider_factory_config,
+    };
     use crate::config::Config;
     use crate::test_support::EnvVarGuard;
     use serial_test::serial;
@@ -30,6 +42,29 @@ mod tests {
         let _xdg_data_guard = EnvVarGuard::remove("XDG_DATA_HOME");
 
         assert_eq!(cliproxy_base_url(), DEFAULT_CLIPROXY_BASE_URL);
+    }
+
+    #[test]
+    #[serial]
+    fn needs_sidecar_if_it_is_installed_and_a_provider_uses_it() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home_guard = EnvVarGuard::set("HOME", home.path());
+        let mut config = Config::default();
+        config.provider.default = "claude_sub".into();
+        assert!(!needs_sidecar(&config), "it is not installed");
+
+        std::fs::create_dir_all(crate::cliproxyapi::bin_dir()).unwrap();
+        std::fs::write(crate::cliproxyapi::exe_path(), "").unwrap();
+        assert!(needs_sidecar(&config));
+
+        config.provider.default = "openrouter".into();
+        assert!(!needs_sidecar(&config), "no provider uses it");
+
+        config.web_search.provider = "gemini_sub".into();
+        assert!(needs_sidecar(&config));
+
+        config.cliproxyapi.auto_start = false;
+        assert!(!needs_sidecar(&config), "the user turned it off");
     }
 
     #[test]

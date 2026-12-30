@@ -319,6 +319,13 @@ async fn initialize_query_session<'a>(
     let original_query = query.clone();
     let display = streaming::StreamDisplay::new(&config.display, opts.json_output);
 
+    // Before the provider is set up, because that reads the port of the sidecar.
+    if crate::provider::bootstrap::needs_sidecar(config)
+        && let Ok(crate::daemon::DaemonResponse::Error { message }) =
+            crate::daemon_client::send_to_global(&crate::daemon::DaemonRequest::EnsureCLIProxyApi)
+    {
+        eprintln!("\x1b[33mnsh: {message}\x1b[0m");
+    }
     let provider = ActiveProvider::default_from_config(config)?;
     let chain = if config.models.main.is_empty() {
         vec![config.provider.model.clone()]
@@ -1962,8 +1969,8 @@ async fn backfill_llm_summaries(config: &Config, _session_id: &str) -> anyhow::R
 #[cfg(test)]
 mod query_loop_tests {
     use super::{
-        run_agent_tool_loop, streaming, QueryLlmRuntime, QueryOptions, QueryPromptState,
-        QuerySession, QueryToolRuntime,
+        initialize_query_session, run_agent_tool_loop, streaming, QueryLlmRuntime, QueryOptions,
+        QueryPromptState, QuerySession, QueryToolRuntime,
     };
     use crate::config::Config;
     use crate::provider::{
@@ -2063,6 +2070,28 @@ mod query_loop_tests {
             StreamEvent::ToolUseEnd,
             StreamEvent::Done { usage: None },
         ]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_query_through_the_sidecar_asks_the_daemon_to_start_it() {
+        let _home = crate::test_support::temp_home();
+        let requests = crate::test_support::fake_global_daemon(crate::daemon::DaemonResponse::ok());
+        std::fs::create_dir_all(crate::cliproxyapi::bin_dir()).unwrap();
+        std::fs::write(crate::cliproxyapi::exe_path(), "").unwrap();
+        let mut config = Config::default();
+        config.provider.default = "claude_sub".into();
+        let db = crate::db::Db::open_in_memory().unwrap();
+
+        initialize_query_session("list files", &config, &db, "s1", QueryOptions::default())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(crate::daemon::DaemonRequest::EnsureCLIProxyApi)
+        ));
     }
 
     #[tokio::test]

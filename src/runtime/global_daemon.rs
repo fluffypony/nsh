@@ -854,6 +854,14 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     let (write_db, read_dbs) = open_daemon_datastores()?;
     let (config, memory, memory_queue_guards, memory_task_tracker, memory_tx, memory_thread) =
         start_memory_runtime()?;
+    // For the daemon's own requests to the provider. A query asks for the sidecar itself.
+    if crate::provider::bootstrap::needs_sidecar(&config) {
+        std::thread::spawn(|| {
+            if let Err(e) = crate::cliproxyapi::ensure_running() {
+                log_daemon("cliproxyapi.start_error", &e.to_string());
+            }
+        });
+    }
     let (write_tx, read_tx, write_thread, read_threads) = start_db_worker_threads(
         write_db,
         read_dbs,

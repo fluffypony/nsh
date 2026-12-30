@@ -23,6 +23,16 @@ pub fn transport_hint_from_openai_config(config: &OpenAICompatProviderConfig) ->
     }
 }
 
+/// Whether `resolve_openai_compat_config` sends this provider's requests to the
+/// CLIProxyAPI sidecar. It does not run an `api_key_cmd` to find out.
+pub fn uses_sidecar(provider_name: &str, config: &crate::config::ProviderConfig) -> bool {
+    match provider_name {
+        "copilot" | "kiro" | "qwen" | "iflow" | "claude_sub" | "codex_sub" | "gemini_sub" => true,
+        "z_ai" | "minimax" | "kimi" | "deepseek" => config.auth(provider_name).is_none(),
+        _ => false,
+    }
+}
+
 pub fn resolve_openai_compat_config(
     provider_name: &str,
     config: &super::ProviderFactoryConfig,
@@ -277,6 +287,41 @@ mod tests {
             .expect("config should resolve");
         assert_eq!(resolved.base_url, cfg.cliproxy_base_url);
         assert!(resolved.strip_provider_prefix);
+    }
+
+    #[test]
+    fn uses_sidecar_agrees_with_the_routing() {
+        let mut config = crate::config::Config::default();
+        config.provider.kimi = Some(crate::config::ProviderAuth {
+            api_key: Some("kimi-key".into()),
+            api_key_cmd: None,
+            base_url: None,
+        });
+        let cfg = cfg_from(config);
+
+        for (name, expected) in [
+            ("openrouter", false),
+            ("anthropic", false),
+            ("ollama", false),
+            ("kimi", false), // it has a key
+            ("z_ai", true),
+            ("minimax", true),
+            ("deepseek", true),
+            ("copilot", true),
+            ("kiro", true),
+            ("qwen", true),
+            ("iflow", true),
+            ("claude_sub", true),
+            ("codex_sub", true),
+            ("gemini_sub", true),
+        ] {
+            let routed = resolve_openai_compat_config(name, &cfg)
+                .ok()
+                .flatten()
+                .is_some_and(|resolved| resolved.base_url == cfg.cliproxy_base_url);
+            assert_eq!(routed, expected, "{name}");
+            assert_eq!(uses_sidecar(name, &cfg.provider), expected, "{name}");
+        }
     }
 
     #[test]
