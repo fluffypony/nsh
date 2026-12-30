@@ -17,7 +17,7 @@ pub(super) fn handle_status_command() -> anyhow::Result<()> {
         }
     };
     let build_version = env!("NSH_BUILD_VERSION");
-    let pty_active = std::env::var("NSH_TTY").is_ok();
+    let pty_active = std::env::var("NSH_PTY_ACTIVE").is_ok_and(|value| value == "1");
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "unknown".into());
     let db_path = crate::config::Config::nsh_dir().join("nsh.db");
     let db_size = std::fs::metadata(&db_path)
