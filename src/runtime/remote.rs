@@ -148,18 +148,7 @@ async fn run_iroh_endpoint(secret_key: iroh::SecretKey) -> anyhow::Result<()> {
             interval.tick().await;
             if let Ok(sessions) = list_active_sessions() {
                 for session in &sessions {
-                    // Truncate string fields to ensure the datagram fits
-                    // within the ~1200 byte QUIC max datagram size.
-                    let truncate = |s: Option<String>, max: usize| -> Option<String> {
-                        s.map(|v| if v.len() > max { v[..max].to_string() } else { v })
-                    };
-                    let update = nsh_proto::StatePush::SessionActivity {
-                        session_id: session.session_id.clone(),
-                        last_cwd: truncate(session.last_cwd.clone(), 200),
-                        git_branch: truncate(session.git_branch.clone(), 100),
-                        running_command: truncate(session.running_command.clone(), 200),
-                    };
-                    if let Ok(bytes) = rmp_serde::to_vec_named(&update)
+                    if let Ok(bytes) = rmp_serde::to_vec_named(&session_activity(session))
                         && bytes.len() < 1200
                     {
                         broadcast_datagram(&bytes);
@@ -175,6 +164,21 @@ async fn run_iroh_endpoint(secret_key: iroh::SecretKey) -> anyhow::Result<()> {
     tokio::signal::ctrl_c().await.ok();
     router.shutdown().await?;
     Ok(())
+}
+
+/// Truncates the string fields so that the datagram fits within the ~1200 byte
+/// QUIC max datagram size.
+fn session_activity(session: &RemoteSessionInfo) -> nsh_proto::StatePush {
+    let cut = |s: &Option<String>, max: usize| {
+        s.as_deref()
+            .map(|v| crate::util::truncate_bytes(v, max).to_string())
+    };
+    nsh_proto::StatePush::SessionActivity {
+        session_id: session.session_id.clone(),
+        last_cwd: cut(&session.last_cwd, 200),
+        git_branch: cut(&session.git_branch, 100),
+        running_command: cut(&session.running_command, 200),
+    }
 }
 
 struct NshRemoteHandler;
@@ -789,4 +793,40 @@ pub struct RemoteStatusPayload {
     pub relay_url: Option<String>,
     pub connected_peers: u32,
     pub attached_sessions: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_activity_cuts_long_fields_between_characters() {
+        // One ASCII byte first, so that every even cut falls inside an "é".
+        let long = format!("a{}", "é".repeat(125));
+        let session = RemoteSessionInfo {
+            session_id: "s1".into(),
+            tty: "/dev/ttys001".into(),
+            shell: "zsh".into(),
+            pid: 1,
+            label: None,
+            last_cwd: Some(long.clone()),
+            last_command: None,
+            git_branch: Some(long.clone()),
+            running_command: Some(long.clone()),
+        };
+
+        let nsh_proto::StatePush::SessionActivity {
+            last_cwd,
+            git_branch,
+            running_command,
+            ..
+        } = session_activity(&session)
+        else {
+            panic!("expected a session activity push");
+        };
+
+        assert_eq!(last_cwd.as_deref(), Some(&long[..199]));
+        assert_eq!(git_branch.as_deref(), Some(&long[..99]));
+        assert_eq!(running_command.as_deref(), Some(&long[..199]));
+    }
 }
