@@ -568,7 +568,7 @@ pub fn execute_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result
     }
 
     if result.len() > 8000 {
-        result.truncate(8000);
+        result.truncate(crate::util::truncate_bytes(&result, 8000).len());
         result.push_str("\n... (truncated)");
     }
 
@@ -587,7 +587,7 @@ fn execute_doc_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result
     result.push_str(docs);
 
     if result.len() > 16000 {
-        result.truncate(16000);
+        result.truncate(crate::util::truncate_bytes(&result, 16000).len());
         result.push_str("\n... (truncated)");
     }
 
@@ -703,6 +703,42 @@ fn execute_code_skill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shell_skill(command: &str) -> Skill {
+        Skill {
+            name: "test".into(),
+            description: "test".into(),
+            command: command.into(),
+            runtime: None,
+            script: None,
+            timeout_seconds: 5,
+            terminal: false,
+            parameters: HashMap::new(),
+            is_project: false,
+            docs: None,
+            source_dir: None,
+        }
+    }
+
+    #[test]
+    fn long_output_and_docs_are_cut_between_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.txt");
+        // One byte first, so that every cut at an even length falls inside a character
+        std::fs::write(&file, format!("x{}", "я".repeat(9000))).unwrap();
+
+        let output = execute_skill(&shell_skill(&format!("cat '{}'", file.display())), &json!({}));
+        let expected = format!("x{}\n... (truncated)", "я".repeat(3999));
+        assert_eq!(output.unwrap(), expected);
+
+        let mut skill = shell_skill("");
+        let heading = "--- Skill Instructions ---\n";
+        assert_eq!(heading.len() % 2, 1);
+        skill.docs = Some("я".repeat(9000));
+        let output = execute_doc_skill(&skill, &json!({})).unwrap();
+        let kept = (16000 - heading.len()) / 2;
+        assert_eq!(output, format!("{heading}{}\n... (truncated)", "я".repeat(kept)));
+    }
 
     #[test]
     fn long_descriptions_are_cut_between_characters() {
