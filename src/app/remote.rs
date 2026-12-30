@@ -436,8 +436,8 @@ async fn run_remote_pty(
     }
 
     // Channels for stdin input and resize events
-    let (tx_in, mut rx_in) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-    let (tx_resize, mut rx_resize) = tokio::sync::mpsc::channel::<(u16, u16)>(4);
+    let (tx_in, rx_in) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (tx_resize, rx_resize) = tokio::sync::mpsc::channel::<(u16, u16)>(4);
 
     // Spawn blocking stdin reader thread
     std::thread::spawn(move || {
@@ -487,51 +487,69 @@ async fn run_remote_pty(
         }
     });
 
-    // Main I/O loop
-    let mut stdout = std::io::stdout();
-    loop {
-        tokio::select! {
-            // Remote output → local stdout
-            msg = nsh_proto::framing::read_message::<nsh_proto::RemoteResponse, _>(&mut recv) => {
-                match msg {
-                    Ok(nsh_proto::RemoteResponse::TerminalData { bytes, .. }) => {
-                        use std::io::Write;
-                        if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
-                            break;
-                        }
-                    }
-                    Ok(nsh_proto::RemoteResponse::SessionUpdate { .. }) => {
-                        // Ignore session updates in PTY mode
-                    }
-                    Ok(nsh_proto::RemoteResponse::Detached) | Err(_) => break,
-                    _ => {}
-                }
-            }
-            // Local stdin → remote input
-            Some(bytes) = rx_in.recv() => {
-                // Check for Ctrl-] (0x1D) detach sequence
-                if bytes.len() == 1 && bytes[0] == 0x1D {
-                    let _ = nsh_proto::framing::write_message(
-                        &mut send,
-                        &nsh_proto::RemoteRequest::Detach,
-                    ).await;
-                    break;
-                }
-                let input_req = nsh_proto::RemoteRequest::Input { bytes };
-                if nsh_proto::framing::write_message(&mut send, &input_req).await.is_err() {
-                    break;
-                }
-            }
-            // Resize events
-            Some((cols, rows)) = rx_resize.recv() => {
-                let resize_req = nsh_proto::RemoteRequest::Resize { cols, rows };
-                let _ = nsh_proto::framing::write_message(&mut send, &resize_req).await;
-            }
-        }
-    }
+    relay(recv, send, rx_in, rx_resize, std::io::stdout()).await;
 
     // RawGuard drop restores terminal automatically
     Ok(())
+}
+
+/// Passes output, input and window sizes on until one side ends the session.
+async fn relay(
+    mut recv: impl tokio::io::AsyncRead + Unpin,
+    mut send: impl tokio::io::AsyncWrite + Unpin,
+    mut rx_in: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mut rx_resize: tokio::sync::mpsc::Receiver<(u16, u16)>,
+    mut stdout: impl std::io::Write,
+) {
+    use nsh_proto::{RemoteRequest, RemoteResponse, framing};
+
+    // Remote output → local stdout
+    let output = async {
+        loop {
+            match framing::read_message(&mut recv).await {
+                Ok(RemoteResponse::TerminalData { bytes, .. }) => {
+                    if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                Ok(RemoteResponse::SessionUpdate { .. }) => {
+                    // Ignore session updates in PTY mode
+                }
+                Ok(RemoteResponse::Detached) | Err(_) => break,
+                _ => {}
+            }
+        }
+    };
+    let input = async {
+        loop {
+            tokio::select! {
+                // Local stdin → remote input
+                Some(bytes) = rx_in.recv() => {
+                    // Check for Ctrl-] (0x1D) detach sequence
+                    if bytes.len() == 1 && bytes[0] == 0x1D {
+                        let _ = framing::write_message(&mut send, &RemoteRequest::Detach).await;
+                        break;
+                    }
+                    let input_req = RemoteRequest::Input { bytes };
+                    if framing::write_message(&mut send, &input_req).await.is_err() {
+                        break;
+                    }
+                }
+                // Resize events
+                Some((cols, rows)) = rx_resize.recv() => {
+                    let resize_req = RemoteRequest::Resize { cols, rows };
+                    let _ = framing::write_message(&mut send, &resize_req).await;
+                }
+                else => std::future::pending().await,
+            }
+        }
+    };
+    // A key press must not interrupt the read of a message, and the output has to go on while
+    // a long paste waits for the shell
+    tokio::select! {
+        _ = output => {}
+        _ = input => {}
+    }
 }
 
 /// Render a QR code using Unicode half-block characters.
@@ -565,6 +583,68 @@ fn render_qr_terminal(code: &qrcode::QrCode) {
 #[cfg(all(test, unix))]
 mod tests {
     use crate::daemon::{DaemonRequest, DaemonResponse};
+
+    #[tokio::test]
+    async fn a_key_press_in_the_middle_of_a_message_loses_no_output() {
+        use nsh_proto::framing::{read_message, write_message};
+        use nsh_proto::{RemoteRequest, RemoteResponse};
+        use tokio::io::AsyncWriteExt;
+
+        let (client, mut server) = tokio::io::duplex(1024);
+        let (recv, send) = tokio::io::split(client);
+        let (keys, rx_in) = tokio::sync::mpsc::channel(1);
+        let (sizes, rx_resize) = tokio::sync::mpsc::channel(1);
+        let remote = async {
+            for seq in 0..20 {
+                let bytes = format!("output {seq}\r\n").into_bytes();
+                let mut frame = Vec::new();
+                let message = RemoteResponse::TerminalData { seq, bytes };
+                write_message(&mut frame, &message).await.unwrap();
+                for piece in frame.chunks(3) {
+                    server.write_all(piece).await.unwrap();
+                    tokio::task::yield_now().await;
+                    keys.send(b"k".to_vec()).await.unwrap();
+                    sizes.send((80, 24)).await.unwrap();
+                    for _ in 0..2 {
+                        read_message::<RemoteRequest, _>(&mut server).await.unwrap();
+                    }
+                }
+            }
+            write_message(&mut server, &RemoteResponse::Detached).await.unwrap();
+        };
+        let mut shown = Vec::new();
+        tokio::join!(super::relay(recv, send, rx_in, rx_resize, &mut shown), remote);
+
+        let expected: String = (0..20).map(|seq| format!("output {seq}\r\n")).collect();
+        assert_eq!(String::from_utf8(shown).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn output_goes_on_while_a_long_paste_waits() {
+        use nsh_proto::RemoteResponse;
+        use nsh_proto::framing::write_message;
+
+        let (client, mut server) = tokio::io::duplex(1024);
+        let (recv, send) = tokio::io::split(client);
+        let (keys, rx_in) = tokio::sync::mpsc::channel(1);
+        let (_sizes, rx_resize) = tokio::sync::mpsc::channel(1);
+        let remote = async {
+            // Nobody reads this at the other end
+            for _ in 0..2 {
+                keys.send(vec![b'x'; 2000]).await.unwrap();
+            }
+            let bytes = b"output".to_vec();
+            write_message(&mut server, &RemoteResponse::TerminalData { seq: 0, bytes }).await.unwrap();
+            write_message(&mut server, &RemoteResponse::Detached).await.unwrap();
+        };
+        let mut shown = Vec::new();
+        let session = async {
+            tokio::join!(super::relay(recv, send, rx_in, rx_resize, &mut shown), remote);
+        };
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, session).await.expect("the output waits too");
+        assert_eq!(shown, b"output");
+    }
 
     #[test]
     #[serial_test::serial]
