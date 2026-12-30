@@ -230,6 +230,9 @@ impl OpenAICompatProvider {
         if is_retryable(status)
             && let Some(fallback) = &self.fallback_model
         {
+            let first = self
+                .record_error_response(response, "primary", debug_path.as_deref())
+                .await;
             tracing::warn!("Primary failed ({status}), {fallback_log_label}: {fallback}");
             let fallback_model = crate::provider::routing::model_name_for_transport(
                 fallback,
@@ -237,19 +240,25 @@ impl OpenAICompatProvider {
             );
             let mut fallback_body = body.clone();
             fallback_body["model"] = json!(&fallback_model);
-            let fallback_response = self
-                .build_http_request(&fallback_body, &fallback_model)
-                .send()
-                .await?;
-            if fallback_response.status().is_success() {
-                return Ok(OpenAITransportResponse {
-                    response: fallback_response,
-                    debug_path,
-                });
+            let request = self.build_http_request(&fallback_body, &fallback_model);
+            let second = match request.send().await {
+                Ok(response) if response.status().is_success() => {
+                    return Ok(OpenAITransportResponse {
+                        response,
+                        debug_path,
+                    });
+                }
+                Ok(response) => {
+                    self.record_error_response(response, "fallback", debug_path.as_deref())
+                        .await
+                }
+                Err(e) => e.into(),
+            };
+            return Err(ProviderError {
+                status: Some(status.as_u16()),
+                message: format!("{first}; fallback model {fallback_model}: {second}"),
             }
-            return Err(self
-                .record_error_response(fallback_response, "fallback", debug_path.as_deref())
-                .await);
+            .into());
         }
 
         Err(self
@@ -2739,6 +2748,27 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["content"], "response");
         assert!(result[0].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_fallback_does_not_hide_the_first_error() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        for (model, status, text) in [("main", 503, "main is down"), ("other", 404, "no other")] {
+            Mock::given(matchers::body_partial_json(json!({"model": model})))
+                .respond_with(ResponseTemplate::new(status).set_body_string(text))
+                .mount(&server)
+                .await;
+        }
+        let mut provider = make_provider();
+        provider.base_url = server.uri();
+        provider.fallback_model = Some("other".into());
+        let request = make_chat_request("main", "", vec![], vec![], ToolChoice::Auto, None);
+        let error = provider.stream(request).await.unwrap_err();
+        assert_eq!(error_status(&error), Some(503));
+        let error = error.to_string();
+        let first = error.find("main is down").expect("the first error");
+        assert!(error[first..].contains("no other"), "{error}");
     }
 }
 
