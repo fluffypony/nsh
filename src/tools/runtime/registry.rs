@@ -115,11 +115,12 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "since": {
                         "type": "string",
                         "description":
-                            "ISO timestamp or relative like '1h', '2d'"
+                            "Start: '30m', '2h', '3d', '1w', 'today', 'yesterday', a date or an ISO timestamp"
                     },
                     "until": {
                         "type": "string",
-                        "description": "ISO timestamp or relative"
+                        "description":
+                            "End, in the same formats as since. A date includes the whole day"
                     },
                     "exit_code": {
                         "type": "integer",

@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::daemon_db::DbAccess;
 use crate::tools::{ToolInvocationContext, ToolInvocationResult};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use regex::Regex;
 use std::collections::HashSet;
 
@@ -30,10 +31,15 @@ fn execute(
     config: &Config,
     session_id: &str,
 ) -> anyhow::Result<String> {
-    let query = input.get("query").and_then(|v| v.as_str());
-    let regex = input.get("regex").and_then(|v| v.as_str());
-    let since = input.get("since").and_then(|v| v.as_str());
-    let until = input.get("until").and_then(|v| v.as_str());
+    // Models send "" for a field that they do not use.
+    let text = |field: &str| {
+        let value = input.get(field).and_then(|v| v.as_str());
+        value.filter(|v| !v.trim().is_empty())
+    };
+    let query = text("query");
+    let regex = text("regex");
+    let since = text("since");
+    let until = text("until");
     let exit_code = input
         .get("exit_code")
         .and_then(|v| v.as_i64())
@@ -42,22 +48,21 @@ fn execute(
         .get("failed_only")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let session = input.get("session").and_then(|v| v.as_str());
+    let session = text("session");
     let requested_limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
     let limit = requested_limit.clamp(1, MAX_SEARCH_RESULTS);
-    let command_filter = input.get("command").and_then(|v| v.as_str());
-    let entity_filter = input.get("entity").and_then(|v| v.as_str());
-    let entity_type_filter = input.get("entity_type").and_then(|v| v.as_str());
+    let command_filter = text("command");
+    let entity_filter = text("entity");
+    let entity_type_filter = text("entity_type");
     let latest_only = input.get("latest_only").and_then(|v| v.as_bool());
 
-    // Resolve relative time strings like "1h", "2d", "1w"
-    let resolved_since = since.map(resolve_relative_time);
-    let resolved_until = until.map(resolve_relative_time);
+    let resolved_since = since.map(|time| resolve_time("since", time)).transpose()?;
+    let resolved_until = until.map(|time| resolve_time("until", time)).transpose()?;
 
     // Resolve session filter
     let session_filter = session.and_then(|s| match s {
         "current" => Some("current".to_string()),
-        "all" | "" => None,
+        "all" => None,
         other => Some(other.to_string()),
     });
 
@@ -609,104 +614,98 @@ fn is_hostname_like(value: &str) -> bool {
     })
 }
 
-fn resolve_relative_time(input: &str) -> String {
-    let input = input.trim();
-    if input.contains('T') || input.contains('-') {
-        return input.to_string();
-    }
-
-    let (num, unit) = if input.ends_with('h') {
-        (
-            input.trim_end_matches('h').parse::<i64>().unwrap_or(1),
-            "hours",
-        )
-    } else if input.ends_with('d') {
-        (
-            input.trim_end_matches('d').parse::<i64>().unwrap_or(1),
-            "days",
-        )
-    } else if input.ends_with('w') {
-        (
-            input.trim_end_matches('w').parse::<i64>().unwrap_or(1),
-            "weeks",
-        )
-    } else if input.ends_with('m') {
-        (
-            input.trim_end_matches('m').parse::<i64>().unwrap_or(1),
-            "minutes",
-        )
+/// Turns a time from the model into UTC text like the stored times. Without a zone it is a local
+/// time, and `until` includes the whole day of a date.
+fn resolve_time(field: &str, input: &str) -> anyhow::Result<String> {
+    let text = input.trim();
+    let now = Local::now();
+    let to_utc = |time: NaiveDateTime| Some(time.and_local_timezone(Local).earliest()?.to_utc());
+    let day = match text.to_ascii_lowercase().as_str() {
+        "today" => Some(now.date_naive()),
+        "yesterday" => now.date_naive().pred_opt(),
+        _ => text.parse::<NaiveDate>().ok(),
+    };
+    let time = if let Some(day) = day {
+        let start = if field == "until" { day.succ_opt() } else { Some(day) };
+        start.and_then(|day| to_utc(day.and_time(NaiveTime::MIN)))
+    } else if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        Some(time.to_utc())
+    } else if let Some(age) = parse_age(text) {
+        now.to_utc().checked_sub_signed(age)
     } else {
-        return input.to_string();
+        ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
+            .iter()
+            .find_map(|format| NaiveDateTime::parse_from_str(&text.replace(' ', "T"), format).ok())
+            .and_then(to_utc)
     };
+    let time = time.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{field}: cannot read \"{text}\" as a time. Use 30m, 2h, 3d, 1w, today, yesterday, \
+             2025-01-31 or 2025-01-31T14:00:00Z."
+        )
+    })?;
+    Ok(time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
 
-    let duration = match unit {
-        "minutes" => chrono::Duration::minutes(num),
-        "hours" => chrono::Duration::hours(num),
-        "days" => chrono::Duration::days(num),
-        "weeks" => chrono::Duration::weeks(num),
-        _ => return input.to_string(),
-    };
-
-    (chrono::Utc::now() - duration).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// Reads an age like "30m", "2h", "3d" or "1w".
+fn parse_age(text: &str) -> Option<chrono::Duration> {
+    let (end, unit) = text.char_indices().last()?;
+    let number = i64::from(text[..end].parse::<u32>().ok()?);
+    match unit {
+        'm' => chrono::Duration::try_minutes(number),
+        'h' => chrono::Duration::try_hours(number),
+        'd' => chrono::Duration::try_days(number),
+        'w' => chrono::Duration::try_weeks(number),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use chrono::{TimeZone, Utc};
 
     #[test]
-    fn test_resolve_relative_time_iso_passthrough() {
+    fn test_resolve_time_iso_passthrough() {
         let input = "2025-01-01T00:00:00Z";
-        assert_eq!(resolve_relative_time(input), input);
+        assert_eq!(resolve_time("since", input).unwrap(), input);
     }
 
     #[test]
-    fn test_resolve_relative_time_date_passthrough() {
-        let input = "2025-01-01";
-        assert_eq!(resolve_relative_time(input), input);
-    }
-
-    #[test]
-    fn test_resolve_relative_time_hours() {
-        let result = resolve_relative_time("2h");
+    fn test_resolve_time_hours() {
+        let result = resolve_time("since", "2h").unwrap();
         let parsed = result.parse::<DateTime<Utc>>().unwrap();
         let expected = Utc::now() - chrono::Duration::hours(2);
         assert!((parsed - expected).num_seconds().abs() < 5);
     }
 
     #[test]
-    fn test_resolve_relative_time_days() {
-        let result = resolve_relative_time("3d");
+    fn test_resolve_time_days() {
+        let result = resolve_time("since", "3d").unwrap();
         let parsed = result.parse::<DateTime<Utc>>().unwrap();
         let expected = Utc::now() - chrono::Duration::days(3);
         assert!((parsed - expected).num_seconds().abs() < 5);
     }
 
     #[test]
-    fn test_resolve_relative_time_weeks() {
-        let result = resolve_relative_time("1w");
+    fn test_resolve_time_weeks() {
+        let result = resolve_time("since", "1w").unwrap();
         let parsed = result.parse::<DateTime<Utc>>().unwrap();
         let expected = Utc::now() - chrono::Duration::weeks(1);
         assert!((parsed - expected).num_seconds().abs() < 5);
     }
 
     #[test]
-    fn test_resolve_relative_time_minutes() {
-        let result = resolve_relative_time("30m");
+    fn test_resolve_time_minutes() {
+        let result = resolve_time("since", "30m").unwrap();
         let parsed = result.parse::<DateTime<Utc>>().unwrap();
         let expected = Utc::now() - chrono::Duration::minutes(30);
         assert!((parsed - expected).num_seconds().abs() < 5);
     }
 
     #[test]
-    fn test_resolve_relative_time_unknown_suffix() {
-        assert_eq!(resolve_relative_time("5x"), "5x");
-    }
-
-    #[test]
-    fn test_resolve_relative_time_whitespace_trimming() {
-        let result = resolve_relative_time(" 2h ");
+    fn test_resolve_time_whitespace_trimming() {
+        let result = resolve_time("since", " 2h ").unwrap();
         let parsed = result.parse::<DateTime<Utc>>().unwrap();
         let expected = Utc::now() - chrono::Duration::hours(2);
         assert!((parsed - expected).num_seconds().abs() < 5);
@@ -951,14 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_relative_time_invalid_number() {
-        let result = resolve_relative_time("abch");
-        let parsed = result.parse::<DateTime<Utc>>().unwrap();
-        let expected = Utc::now() - chrono::Duration::hours(1);
-        assert!((parsed - expected).num_seconds().abs() < 5);
-    }
-
-    #[test]
     fn test_execute_with_limit() {
         let db = test_db();
         insert_test_commands(&db);
@@ -1032,6 +1023,95 @@ mod tests {
         let input = serde_json::json!({"query": "cargo", "since": "30d"});
         let result = execute(&db, &input, &config, "test_sess").unwrap();
         assert!(result.contains("cargo") || result.contains("No matching"),);
+    }
+
+    #[test]
+    fn test_execute_knows_today_and_yesterday() {
+        let db = test_db();
+        let today = Local::now().date_naive();
+        let hour = chrono::Duration::hours(1);
+        for (command, day, offset) in [
+            ("docker ps", today, hour),
+            ("docker build", today, -hour),
+            ("docker pull", today.pred_opt().unwrap(), -hour),
+        ] {
+            let midnight = day.and_time(NaiveTime::MIN).and_local_timezone(Local);
+            let started_at = (midnight.earliest().unwrap() + offset).to_utc().to_rfc3339();
+            db.insert_command("s1", command, "/", Some(0), &started_at, None, None, "", "", 0)
+                .unwrap();
+        }
+        let found = |times: serde_json::Value| {
+            let mut input = serde_json::json!({"query": "docker"});
+            input.as_object_mut().unwrap().extend(times.as_object().unwrap().clone());
+            let result = execute(&db, &input, &Config::default(), "s1").unwrap();
+            ["ps", "build", "pull"].map(|name| result.contains(name))
+        };
+
+        assert_eq!(found(serde_json::json!({"since": "today"})), [true, false, false]);
+        assert_eq!(found(serde_json::json!({"since": "Yesterday"})), [true, true, false]);
+        assert_eq!(
+            found(serde_json::json!({"since": "yesterday", "until": "yesterday"})),
+            [false, true, false]
+        );
+        assert_eq!(found(serde_json::json!({"until": "today"})), [true, true, true]);
+    }
+
+    #[test]
+    fn test_execute_rejects_a_time_it_cannot_read() {
+        let db = test_db();
+        insert_test_commands(&db);
+        for time in ["last tuesday", "5x", "abch", "-2h", "99999999999w", "2025-13-01"] {
+            for field in ["since", "until"] {
+                let input = serde_json::json!({"query": "cargo", field: time});
+                let error = execute(&db, &input, &Config::default(), "test_sess")
+                    .expect_err(time)
+                    .to_string();
+                for part in [field, time, "2h", "today"] {
+                    assert!(error.contains(part), "{part} is not in: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_execute_compares_times_from_another_zone() {
+        let db = test_db();
+        db.insert_command("s1", "docker ps", "/", Some(0), "2025-01-01T09:00:00Z", None, None, "", "", 0)
+            .unwrap();
+        let local = |minutes| {
+            let time = Utc.with_ymd_and_hms(2025, 1, 1, 9, 0, 0).unwrap();
+            (time + chrono::Duration::minutes(minutes)).with_timezone(&Local)
+        };
+        for (since, found) in [
+            ("2025-01-01T10:30:00+02:00".to_string(), true),
+            ("2025-01-01T11:30:00+02:00".to_string(), false),
+            (local(-30).format("%Y-%m-%d %H:%M").to_string(), true),
+            (local(30).format("%Y-%m-%dT%H:%M:%S").to_string(), false),
+        ] {
+            let input = serde_json::json!({"query": "docker", "since": since});
+            let result = execute(&db, &input, &Config::default(), "s1").unwrap();
+            assert_eq!(result.contains("docker"), found, "{since}: {result}");
+        }
+        let day = local(0).format("%Y-%m-%d").to_string();
+        let input = serde_json::json!({"query": "docker", "since": day, "until": day});
+        let result = execute(&db, &input, &Config::default(), "s1").unwrap();
+        assert!(result.contains("docker"), "{day}: {result}");
+    }
+
+    #[test]
+    fn test_execute_ignores_empty_text() {
+        let db = test_db();
+        insert_test_commands(&db);
+        for input in [
+            serde_json::json!({"query": "", "exit_code": 0}),
+            serde_json::json!({"query": " ", "regex": "", "since": "", "until": "", "exit_code": 0}),
+        ] {
+            let result = execute(&db, &input, &Config::default(), "test_sess").unwrap();
+            assert!(result.contains("(exit 0)"), "{input}: {result}");
+        }
+        let nothing = serde_json::json!({"query": "", "regex": "", "since": ""});
+        let result = execute(&db, &nothing, &Config::default(), "test_sess").unwrap();
+        assert!(result.contains("No search criteria"), "{result}");
     }
 
     #[test]
