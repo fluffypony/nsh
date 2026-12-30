@@ -402,11 +402,15 @@ mod tests {
                 tv_sec: 0,
                 tv_nsec: 20_000_000,
             };
-            if poll(&mut polled, Some(&wait)).unwrap() > 0 {
-                let mut buf = [0; 4096];
-                let n = rustix::io::read(&terminal.master, &mut buf).unwrap();
-                shown.extend_from_slice(&buf[..n]);
-            } else if let Some(status) = ended {
+            let mut buf = [0; 4096];
+            let n = match poll(&mut polled, Some(&wait)).unwrap() {
+                0 => 0,
+                _ => rustix::io::read(&terminal.master, &mut buf).unwrap(),
+            };
+            shown.extend_from_slice(&buf[..n]);
+            if n == 0
+                && let Some(status) = ended
+            {
                 return (status.code(), String::from_utf8_lossy(&shown).into_owned());
             }
             if start.elapsed() > Duration::from_secs(30) {
@@ -419,11 +423,15 @@ mod tests {
 
     #[test]
     fn the_exit_code_of_the_shell_is_passed_on() {
-        assert_eq!(wrapped("/bin/sh", "exit 7\n").0, Some(7));
-        assert_eq!(wrapped("/bin/sh", "kill -9 $$\n").0, Some(128 + 9));
-        // The shell can be a bare name. What it left in the background does not matter
-        let input = "(while echo tick; do :; done) & exit 3\n";
-        assert_eq!(wrapped("sh", input).0, Some(3));
+        for (shell, input, expected) in [
+            ("/bin/sh", "exit 7\n", 7),
+            ("/bin/sh", "kill -9 $$\n", 128 + 9),
+            // The shell can be a bare name. What it left in the background does not matter
+            ("sh", "(while echo tick; do :; done) & exit 3\n", 3),
+        ] {
+            let (code, shown) = wrapped(shell, input);
+            assert_eq!(code, Some(expected), "{shown}");
+        }
     }
 
     #[test]
