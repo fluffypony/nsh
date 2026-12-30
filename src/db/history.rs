@@ -96,6 +96,8 @@ impl Db {
         max_ttys: usize,
         summaries_per_tty: usize,
     ) -> rusqlite::Result<Vec<OtherSessionSummary>> {
+        // The times are compared as text and last_heartbeat has a 'T' in it, which datetime()
+        // leaves out.
         let mut stmt = self.conn.prepare(
             "SELECT c.command, c.cwd, c.exit_code, c.started_at,
                     c.summary, s.tty, s.shell, c.session_id
@@ -104,7 +106,7 @@ impl Db {
              WHERE c.session_id != ?
                AND s.ended_at IS NULL
                AND (s.last_heartbeat IS NULL
-                    OR s.last_heartbeat > datetime('now', '-5 minutes'))
+                    OR s.last_heartbeat > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-5 minutes'))
              ORDER BY c.started_at DESC
              LIMIT ?",
         )?;

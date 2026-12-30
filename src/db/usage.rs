@@ -49,10 +49,17 @@ impl Db {
         &self,
         period: UsagePeriod,
     ) -> rusqlite::Result<Vec<(String, i64, i64, i64, f64)>> {
+        // The dates are compared as text and created_at has a 'T' in it, which datetime() leaves out.
         let where_clause = match period {
-            UsagePeriod::Today => " WHERE created_at >= datetime('now', '-1 day')",
-            UsagePeriod::Week => " WHERE created_at >= datetime('now', '-7 days')",
-            UsagePeriod::Month => " WHERE created_at >= datetime('now', '-30 days')",
+            UsagePeriod::Today => {
+                " WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 day')"
+            }
+            UsagePeriod::Week => {
+                " WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days')"
+            }
+            UsagePeriod::Month => {
+                " WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 days')"
+            }
             UsagePeriod::All => "",
         };
         let sql = format!(

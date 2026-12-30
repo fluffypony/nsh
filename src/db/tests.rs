@@ -2881,6 +2881,54 @@ use rusqlite::params;
         assert_eq!(*calls, 2);
     }
 
+    /// A moment this long ago, in the format that the program stores.
+    fn stored_time_ago(age: chrono::Duration) -> String {
+        (chrono::Utc::now() - age).to_rfc3339()
+    }
+
+    #[test]
+    fn test_usage_periods_leave_out_older_calls() {
+        for (period, days) in [
+            (UsagePeriod::Today, 1),
+            (UsagePeriod::Week, 7),
+            (UsagePeriod::Month, 30),
+        ] {
+            let db = test_db();
+            let window = chrono::Duration::days(days);
+            let minute = chrono::Duration::minutes(1);
+            for (model, age) in [("inside", window - minute), ("outside", window + minute)] {
+                db.insert_usage("s1", None, model, "openai", None, None, None, None)
+                    .unwrap();
+                db.conn
+                    .execute(
+                        "UPDATE usage SET created_at = ? WHERE model = ?",
+                        params![stored_time_ago(age), model],
+                    )
+                    .unwrap();
+            }
+
+            let stats = db.get_usage_stats(period).unwrap();
+            let models: Vec<&str> = stats.iter().map(|row| row.0.as_str()).collect();
+            assert_eq!(models, ["inside"], "{days} days");
+        }
+    }
+
+    #[test]
+    fn test_other_sessions_need_a_heartbeat_in_the_last_five_minutes() {
+        let db = test_db();
+        db.create_session("me", "/dev/pts/0", "zsh", 1).unwrap();
+        for (id, tty, minutes) in [("active", "/dev/pts/1", 4), ("idle", "/dev/pts/2", 6)] {
+            db.create_session(id, tty, "zsh", 1).unwrap();
+            db.insert_command(id, id, "/", Some(0), "2025-06-01T00:00:00Z", None, None, tty, "zsh", 1)
+                .unwrap();
+            set_session_last_heartbeat(&db, id, &stored_time_ago(chrono::Duration::minutes(minutes)));
+        }
+
+        let others = db.other_sessions_with_summaries("me", 5, 5).unwrap();
+        let commands: Vec<&str> = others.iter().map(|row| row.command.as_str()).collect();
+        assert_eq!(commands, ["active"]);
+    }
+
     #[test]
     fn test_search_history_advanced_fts_with_since() {
         let db = test_db();
