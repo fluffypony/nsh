@@ -243,10 +243,13 @@ impl LlmProvider for AnthropicProvider {
             let mut in_tool_use = false;
             let mut in_server_tool_use = false;
             let mut usage: Option<Usage> = None;
+            let mut finished = false;
 
             loop {
                 let event = match stream.next().await {
                     Some(Ok(event)) => event,
+                    // Some gateways send no message_stop after the stop reason
+                    _ if finished => break,
                     Some(Err(error)) => {
                         let _ = tx.send(StreamEvent::Error(broken_stream(error))).await;
                         break;
@@ -338,9 +341,11 @@ impl LlmProvider for AnthropicProvider {
                             return;
                         }
                         Some("max_tokens" | "model_context_window_exceeded") => {
+                            finished = true;
                             let _ = tx.send(StreamEvent::Truncated).await;
                         }
-                        _ => {}
+                        Some(_) => finished = true,
+                        None => {}
                     },
                     "message_stop" => break,
                     "error" => {
@@ -1722,6 +1727,36 @@ mod tests {
         match rx.recv().await.unwrap() {
             StreamEvent::Refused(text) => assert!(text.contains("Not allowed."), "{text}"),
             other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_message_stop_is_complete_if_it_has_a_stop_reason() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        for (stop_reason, expected) in [
+            (json!("end_turn"), "TextDelta(\"Hi\") Done"),
+            (json!("max_tokens"), "TextDelta(\"Hi\") Truncated Done"),
+            (json!(null), "TextDelta(\"Hi\") Error"),
+        ] {
+            let text = json!({"delta": {"type": "text_delta", "text": "Hi"}});
+            let end = json!({"delta": {"stop_reason": stop_reason}});
+            let body = format!(
+                "event: content_block_delta\ndata: {text}\n\nevent: message_delta\ndata: {end}\n\n"
+            );
+            let server = MockServer::start().await;
+            Mock::given(matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+                .mount(&server)
+                .await;
+
+            let provider = make_provider_with_base_url(&server.uri());
+            let request = make_request(vec![], vec![], ToolChoice::Auto);
+            let mut rx = provider.stream(request).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(format!("{event:?}"));
+            }
+            assert!(events.join(" ").starts_with(expected), "{expected}: {events:?}");
         }
     }
 
