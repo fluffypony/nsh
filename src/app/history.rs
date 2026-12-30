@@ -68,7 +68,9 @@ pub(super) fn handle_export_command(
     format: Option<String>,
     session: Option<String>,
 ) -> anyhow::Result<()> {
-    let session_id = session.unwrap_or_else(|| std::env::var("NSH_SESSION_ID").unwrap_or_default());
+    let session_id = session
+        .or_else(|| std::env::var("NSH_SESSION_ID").ok())
+        .unwrap_or_else(|| "default".into());
     let request = crate::daemon::DaemonRequest::GetConversations {
         session: session_id.clone(),
         limit: 1000,
