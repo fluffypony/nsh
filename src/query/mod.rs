@@ -1383,7 +1383,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     "web_search" => {
                         let ws_config = config.clone();
                         let ws_input = input.clone();
-                        let timeout = tool_timeout(&input, "web_search");
+                        let timeout = tool_timeout(&input, "web_search", config);
                         let extension_timeout = config.execution.tool_timeout_extension_seconds;
                         let unattended = opts.unattended();
                         futs.push(Box::pin(async move {
@@ -1412,7 +1412,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     "github" => {
                         let input_clone = input.clone();
                         let github_config = config.clone();
-                        let timeout = tool_timeout(&input, "github");
+                        let timeout = tool_timeout(&input, "github", config);
                         let extension_timeout = config.execution.tool_timeout_extension_seconds;
                         let unattended = opts.unattended();
                         futs.push(Box::pin(async move {
@@ -1557,7 +1557,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                             let name_exec = name.clone();
                             let id_ret = id;
                             let name_ret = name;
-                            let timeout = tool_timeout(&input, "mcp");
+                            let timeout = tool_timeout(&input, "mcp", config);
                             let extension_timeout = config.execution.tool_timeout_extension_seconds;
                             let unattended = opts.unattended();
                             futs.push(Box::pin(async move {
@@ -1583,7 +1583,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                             let name_for_exec = name.clone();
                             let id_ret = id;
                             let name_ret = name;
-                            let timeout = tool_timeout(&input, &name_for_exec);
+                            let timeout = tool_timeout(&input, &name_for_exec, config);
                             let skill = find_matching_skill(&name_for_exec, &skills);
                             if let Some(skill) = &skill
                                 && crate::skills::tool_name(skill) != name_ret
@@ -1595,7 +1595,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 );
                                 futs.push(Box::pin(async move { (id_ret, name_ret, Err(error)) }));
                             } else if let Some(skill) = skill {
-                                let timeout = tool_timeout(&input, "skill");
+                                let timeout = tool_timeout(&input, "skill", config);
                                 let extension_timeout =
                                     config.execution.tool_timeout_extension_seconds;
                                 let unattended = opts.unattended();
@@ -1766,11 +1766,12 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 }
 
 /// Extract timeout from tool input, falling back to the tool-specific default.
-fn tool_timeout(input: &serde_json::Value, tool_name: &str) -> u64 {
-    input
-        .get("expected_timeout_seconds")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(crate::tools::default_timeout_for_tool(tool_name))
+fn tool_timeout(input: &serde_json::Value, tool_name: &str, config: &Config) -> u64 {
+    let expected = input.get("expected_timeout_seconds");
+    expected.and_then(|v| v.as_u64()).unwrap_or_else(|| match tool_name {
+        "run_command" => config.execution.tool_timeout_seconds.max(30),
+        _ => crate::tools::default_timeout_for_tool(tool_name),
+    })
 }
 
 /// Flatten the nested Ok(Ok)/Ok(Err)/Err pattern from execute_with_timeout.
@@ -2200,6 +2201,17 @@ mod query_loop_tests {
         assert!(!xml.contains("pw123") && !xml.contains("s3cretPw"), "{xml}");
 
         assert_eq!(super::build_relevant_history_xml(&[], &crate::config::Config::default()), "");
+    }
+
+    #[test]
+    fn the_config_limits_run_command() {
+        let mut config = Config::default();
+        config.execution.tool_timeout_seconds = 300;
+        let none = serde_json::json!({});
+        assert_eq!(super::tool_timeout(&none, "run_command", &config), 300);
+        assert_eq!(super::tool_timeout(&none, "read_file", &config), 15);
+        let input = serde_json::json!({"expected_timeout_seconds": 7});
+        assert_eq!(super::tool_timeout(&input, "run_command", &config), 7);
     }
 
     #[tokio::test]
