@@ -722,12 +722,25 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         keywords: &["_auth"],
         case_insensitive: true,
     },
-    // Docker registry login; see is_docker_login
+    // Docker registry login and HTTP basic authentication; see is_login
     SecretPattern {
         id: "docker-registry-auth",
         pattern: r#""auth\\?"\s*:\s*\\?"(?P<login>[a-zA-Z0-9+/]{4,}={0,2})\\?""#,
         keywords: &["\"auth"],
         case_insensitive: false,
+    },
+    SecretPattern {
+        id: "basic-auth",
+        pattern: r#"(?i)authorization\\?['"]?\s*[:=,]\s*\\?['"]?basic\s+(?P<login>[a-z0-9+/]{4,}={0,2})"#,
+        keywords: &["authorization"],
+        case_insensitive: true,
+    },
+    // Azure connection strings
+    SecretPattern {
+        id: "azure-account-key",
+        pattern: r"(?i)(?:Account|SharedAccess)Key=(?P<secret>[a-z0-9+/]{40,}={0,2})",
+        keywords: &["accountkey=", "sharedaccesskey="],
+        case_insensitive: true,
     },
     // A password in a URL
     SecretPattern {
@@ -748,6 +761,12 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         id: "curl-password",
         pattern: r#"\bcurl\b(?:\\\n|[^\n|])*?\s(?:-[a-zA-Z]*[uU]\s*|--(?:proxy-)?user[\s=]+)['"]?[^\s:'"$]*:(?P<secret>[^\s'"$<{*\[/][^\s'"]*)"#,
         keywords: &["curl"],
+        case_insensitive: false,
+    },
+    SecretPattern {
+        id: "command-password",
+        pattern: r#"\b(?:sshpass\s+(?:-[a-zA-Z]+\s+)*-p\s*|redis-cli\s(?:[^\n|;&]*?\s)?(?:-a|--pass)\s+|(?:docker|podman)\s+login\s(?:[^\n|;&]*?\s)?(?:-p|--password)\s+)(?P<secret>'[^'\n]+'|"[^"$\n][^"\n]*"|[^\s'"`$<-][^\s'"`]*)"#,
+        keywords: &["sshpass", "redis-cli", "login"],
         case_insensitive: false,
     },
     // Canva
@@ -778,11 +797,13 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         case_insensitive: true,
     },
     // Upper-case names only, as in .env files. In lower case these words are
-    // mostly ordinary variables, and `PASS: name` is the output of a test.
+    // mostly ordinary variables, and `PASS: name` is the output of a test. A
+    // `..._KEY` can also name a cache entry or a column, so its value must look
+    // random.
     SecretPattern {
         id: "secret-variable",
-        pattern: r#"\b(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS)(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"`\s;,\\\x00]|$)"#,
-        keywords: &["SECRET", "TOKEN", "PASS"],
+        pattern: r#"\b(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS|(?P<key>[A-Z0-9]+_KEY))(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*(?:base64:)?)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"`\s;,\\\x00]|$)"#,
+        keywords: &["SECRET", "TOKEN", "PASS", "_KEY"],
         case_insensitive: false,
     },
     SecretPattern {
@@ -852,18 +873,23 @@ fn is_generic_false_positive(caps: &regex::Captures) -> bool {
     let secret = secret.trim_matches(['"', '\'']);
     MEASURES.iter().any(|word| suffix.starts_with(word))
         || caps.name("type").is_some()
+        || (caps.name("key").is_some() && !looks_random(secret))
         || (assign.as_str().trim() == ":" && secret.bytes().all(|b| b.is_ascii_alphabetic()))
         || (!looks_random(secret) && PLACEHOLDERS.iter().any(|word| secret.contains(word)))
 }
 
+/// Whether a value has a long part with digits, unlike `linux-x86_64-modules`.
 /// One random secret in 200 contains a word such as `key` by chance.
 fn looks_random(secret: &str) -> bool {
-    secret.len() >= 20 && secret.bytes().filter(u8::is_ascii_digit).count() >= 3
+    secret.len() >= 20
+        && secret
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.len() >= 12 && part.bytes().any(|b| b.is_ascii_digit()))
 }
 
-/// A Docker config keeps a login as base64 of `user:password`. Other files use
-/// the same `"auth"` key for ordinary words.
-fn is_docker_login(value: &str) -> bool {
+/// Whether the value is base64 of `user:password`. An ordinary word can stand in
+/// the same place, as in `"auth": "required"`.
+fn is_login(value: &str) -> bool {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(value.trim_end_matches('='))
@@ -928,7 +954,7 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
                     let full = &caps[0];
                     let ordinary_word = caps
                         .name("login")
-                        .is_some_and(|login| !is_docker_login(login.as_str()));
+                        .is_some_and(|login| !is_login(login.as_str()));
                     if is_generic_false_positive(caps) || ordinary_word {
                         return full.to_string();
                     }
@@ -1107,6 +1133,14 @@ YcMMDktXP/tKsf2rcDkdfr==";
         ("JWT_SECRET={}", "k3j4h5k3j4h5kj34h5kj3h45kjh345kjh34"),
         ("SECRET_KEY = '{}'", "#4&wj99iba_^g7=i1mnbqns6p+@uq80id=w3&@706i8j76b2)l"),
         ("  - SMTP_PASS={}", "S3cretPw99"),
+        ("ENCRYPTION_KEY={}", "e80a9c222670bbe4f4c54977656cf2d1"),
+        ("APP_KEY=base64:{}", "B9E8RH4zBR7u+Vpg5WFD1sQ7ytdsAIqbCmtfyTMVSm0="),
+        ("AccountName=shop;AccountKey={};EndpointSuffix=core.windows.net", "5+7nYV7zXzDkm0guFcrnUAcgHhJhew/tp+Fkd5b/AivqjtAqgqF1kw8jN803lMUiCABtaxrwwMvWJWWKrCyfqg=="),
+        ("curl -H 'Authorization: Basic {}' https://example.com", "dXNlcjpzM2NyZXRQdw=="),
+        ("sshpass -p {} ssh root@db", "S3cretPw99"),
+        ("sshpass -p'{}' ssh root@db", "S3cret Pw99"),
+        ("redis-cli -h cache -a {} ping", "S3cretPw99"),
+        ("docker login -u bob --password {} ghcr.io", "S3cretPw99"),
         ("-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----", KEY),
         ("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,7F2A\n\n{}\n-----END RSA PRIVATE KEY-----", KEY),
         ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2.0.22 (GNU/Linux)\n\n{}\n=q8Yh\n-----END PGP PRIVATE KEY BLOCK-----", KEY),
@@ -1247,6 +1281,14 @@ mod tests {
             "SECRET_KEY = os.environ[\"SECRET_KEY\"]",
             "pub const TASK_LOGON_TOKEN: TASK_LOGON_TYPE_2 = TASK_LOGON_TYPE_2(3);",
             "PASS: test-getaddrinfo-2",
+            "PRIMARY_KEY = customer_id_and_order_id",
+            "CACHE_KEY=linux-x86_64-node-modules",
+            "Authorization: Basic authentication",
+            "Authorization: Basic <credentials>",
+            "docker login -u bob --password-stdin ghcr.io",
+            "docker login -u bob -p $REGISTRY_TOKEN ghcr.io",
+            "sshpass -e ssh -p 2222 root@db",
+            "redis-cli -h cache --pass \"$REDIS_PASS\" ping",
             "secret_access_key = var.secret_access_key",
             "The file starts with -----BEGIN PRIVATE KEY----- and has more lines.",
             "if text.contains(\"-----END PRIVATE KEY-----\") {",
