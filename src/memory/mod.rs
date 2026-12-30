@@ -201,6 +201,17 @@ impl MemorySystem {
         privacy::is_ignored_path(&path_str, &self.ignore_patterns)
     }
 
+    /// Makes every later use of the memory database panic.
+    #[cfg(test)]
+    pub(crate) fn poison_db(&self) {
+        let db = Arc::clone(&self.db);
+        let _ = std::thread::spawn(move || {
+            let _guard = db.lock();
+            panic!("poisoning the memory database for a test");
+        })
+        .join();
+    }
+
     #[cfg(test)]
     pub fn set_config(&self, key: &str, value: &str) -> anyhow::Result<()> {
         let conn = self.db.lock().unwrap();

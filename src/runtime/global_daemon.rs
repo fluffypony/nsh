@@ -1933,8 +1933,21 @@ fn run_read_thread(
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         };
-        let resp = execute_read(&db, &memory, &memory_task_tracker, cmd.request);
-        let _ = cmd.reply.send(resp);
+        let ReadCommand { request, reply } = cmd;
+        // There are only a few readers, so one bad row must not end a reader.
+        let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_read(&db, &memory, &memory_task_tracker, request)
+        }))
+        .unwrap_or_else(|panic| {
+            let reason = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown reason");
+            log_daemon("server.read.panic", reason);
+            DaemonResponse::error("internal error in the daemon")
+        });
+        let _ = reply.send(resp);
     }
 }
 
@@ -2760,6 +2773,27 @@ mod tests_lifecycle {
             "the daemon did not stop"
         );
         assert_eq!(remembered_commands(), ["make only"]);
+    }
+
+    #[test]
+    fn panic_in_one_read_request_does_not_stop_the_reader() {
+        let db = crate::db::Db::open_in_memory().expect("open db");
+        let memory = Arc::new(crate::memory::MemorySystem::open_in_memory().expect("open memory"));
+        memory.poison_db();
+        let (read_tx, read_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            run_read_thread(db, Arc::new(Mutex::new(read_rx)), memory, Default::default());
+        });
+        let ask = |request| {
+            let (reply, answer) = mpsc::channel();
+            let _ = read_tx.send(ReadCommand { request, reply });
+            answer.recv_timeout(Duration::from_secs(5))
+        };
+
+        let failed = ask(DaemonRequest::MemoryStats);
+        assert!(matches!(failed, Ok(DaemonResponse::Error { .. })), "{failed:?}");
+        let next = ask(DaemonRequest::CommandCount);
+        assert!(matches!(next, Ok(DaemonResponse::Ok { .. })), "{next:?}");
     }
 
     #[test]
