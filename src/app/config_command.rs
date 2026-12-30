@@ -33,6 +33,7 @@ pub(super) fn handle_config_command(action: Option<ConfigAction>) -> anyhow::Res
             #[cfg(not(unix))]
             let status = std::process::Command::new(&editor).arg(&path).status()?;
             anyhow::ensure!(status.success(), "{editor} ended with {status}");
+            crate::config::Config::load()?;
         }
     }
     Ok(())
@@ -122,6 +123,19 @@ Authorization = "Bearer FAKE-TOKEN-abcdef"
             let _editor = crate::test_support::EnvVarGuard::set("EDITOR", editor);
             assert_eq!(handle_config_command(Some(ConfigAction::Edit)).is_ok(), works, "{editor}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn config_edit_reports_a_mistake() {
+        let _home = crate::test_support::temp_home();
+        let _editor = crate::test_support::EnvVarGuard::set(
+            "EDITOR",
+            r#"printf '[context]\nhistory_limit = "many"\n' > "$1"; true"#,
+        );
+        let error = handle_config_command(Some(ConfigAction::Edit)).unwrap_err();
+        assert!(error.to_string().contains("line 2"), "{error}");
     }
 
     #[test]
