@@ -6,9 +6,11 @@ pub fn build_fts5_query(query: &str) -> String {
     if words.is_empty() {
         return String::new();
     }
+    // Quote the prefix term too. FTS5 reads a bare my-app as a column filter
+    // and a bare AND as an operator, and rejects the whole query.
     words
         .iter()
-        .map(|w| format!("\"{w}\" OR {w}*"))
+        .map(|w| format!("\"{w}\" OR \"{w}\"*"))
         .collect::<Vec<_>>()
         .join(" OR ")
 }
@@ -22,8 +24,8 @@ mod tests {
         let result = build_fts5_query("cargo build");
         assert!(result.contains("\"cargo\""));
         assert!(result.contains("\"build\""));
-        assert!(result.contains("cargo*"));
-        assert!(result.contains("build*"));
+        assert!(result.contains("\"cargo\"*"));
+        assert!(result.contains("\"build\"*"));
     }
 
     #[test]
@@ -51,13 +53,43 @@ mod tests {
     fn build_fts5_query_dashes_preserved() {
         let result = build_fts5_query("my-function");
         assert!(result.contains("\"my-function\""));
-        assert!(result.contains("my-function*"));
+        assert!(result.contains("\"my-function\"*"));
+    }
+
+    #[test]
+    fn build_fts5_query_is_valid_for_hyphens_and_operators() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61');
+             INSERT INTO t VALUES ('deploy my-app with cargo --release AND wait near the door');",
+        )
+        .unwrap();
+        for (word, found) in [
+            ("my-app", true),
+            ("my-ap", true),
+            ("--release", true),
+            ("AND", true),
+            ("NEAR", true),
+            ("built-in", false),
+            ("OR", false),
+            ("NOT", false),
+            ("--", false),
+        ] {
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM t WHERE t MATCH ?",
+                    [build_fts5_query(word)],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("{word}: {e}"));
+            assert_eq!(hits > 0, found, "{word}");
+        }
     }
 
     #[test]
     fn build_fts5_query_single_word() {
         let result = build_fts5_query("cargo");
-        assert_eq!(result, "\"cargo\" OR cargo*");
+        assert_eq!(result, "\"cargo\" OR \"cargo\"*");
     }
 
     #[test]

@@ -10,6 +10,14 @@ pub struct MemoryRetrievalEngine<'a> {
     config: &'a crate::config::MemoryConfig,
 }
 
+/// One failed search must not take core memory and the other tiers with it.
+fn or_empty<T>(tier: &str, found: anyhow::Result<Vec<T>>) -> Vec<T> {
+    found.unwrap_or_else(|e| {
+        tracing::warn!("Search of {tier} memory failed: {e}");
+        Vec::new()
+    })
+}
+
 impl<'a> MemoryRetrievalEngine<'a> {
     pub fn new(
         db: &'a Arc<Mutex<Connection>>,
@@ -38,8 +46,10 @@ impl<'a> MemoryRetrievalEngine<'a> {
             let fade_cutoff =
                 crate::memory::decay::get_fade_cutoff(&conn, self.config.fade_after_days)?;
             let core = crate::memory::store::core::get_all(&conn)?;
-            let recent =
-                crate::memory::store::episodic::list_recent(&conn, 10, Some(&fade_cutoff), since_ref)?;
+            let recent = or_empty(
+                "recent episodic",
+                crate::memory::store::episodic::list_recent(&conn, 10, Some(&fade_cutoff), since_ref),
+            );
             let top_semantic =
                 crate::memory::store::semantic::list_top_accessed(&conn, 5).unwrap_or_default();
             let cwd_resources = if let Some(cwd) = ctx.cwd.as_deref() {
@@ -66,15 +76,21 @@ impl<'a> MemoryRetrievalEngine<'a> {
             && !keywords.is_empty()
         {
             let query_str = keywords.join(" ");
-            memories.relevant_episodic = crate::memory::store::episodic::search_bm25(
-                &conn,
-                &query_str,
-                10,
-                Some(&fade_cutoff),
-                since_ref,
-            )?;
+            memories.relevant_episodic = or_empty(
+                "episodic",
+                crate::memory::store::episodic::search_bm25(
+                    &conn,
+                    &query_str,
+                    10,
+                    Some(&fade_cutoff),
+                    since_ref,
+                ),
+            );
 
-            let bm25_semantic = crate::memory::store::semantic::search_bm25(&conn, &query_str, 10)?;
+            let bm25_semantic = or_empty(
+                "semantic",
+                crate::memory::store::semantic::search_bm25(&conn, &query_str, 10),
+            );
             for item in bm25_semantic {
                 if !memories
                     .semantic
@@ -85,10 +101,15 @@ impl<'a> MemoryRetrievalEngine<'a> {
                 }
             }
 
-            memories.procedural =
-                crate::memory::store::procedural::search_bm25(&conn, &query_str, 5)?;
+            memories.procedural = or_empty(
+                "procedural",
+                crate::memory::store::procedural::search_bm25(&conn, &query_str, 5),
+            );
 
-            let bm25_resources = crate::memory::store::resource::search_bm25(&conn, &query_str, 5)?;
+            let bm25_resources = or_empty(
+                "resource",
+                crate::memory::store::resource::search_bm25(&conn, &query_str, 5),
+            );
             for resource in bm25_resources {
                 if !memories
                     .resource
@@ -99,12 +120,15 @@ impl<'a> MemoryRetrievalEngine<'a> {
                 }
             }
 
-            memories.knowledge = crate::memory::store::knowledge::search_bm25(
-                &conn,
-                &query_str,
-                5,
-                Sensitivity::Medium,
-            )?;
+            memories.knowledge = or_empty(
+                "knowledge",
+                crate::memory::store::knowledge::search_bm25(
+                    &conn,
+                    &query_str,
+                    5,
+                    Sensitivity::Medium,
+                ),
+            );
         }
 
         crate::memory::retrieval::ranker::enforce_budget(&mut memories, 4000);
@@ -326,6 +350,72 @@ mod tests {
             !result.resource.is_empty(),
             "should retrieve resources for matching CWD"
         );
+    }
+
+    #[tokio::test]
+    async fn retrieve_works_in_a_folder_with_a_hyphen() {
+        let (db, config) = setup_memory();
+        with_db(&db, |conn| {
+            crate::memory::store::semantic::store(
+                conn,
+                &crate::memory::store::semantic::SemanticWrite {
+                    name: "my-app deploy",
+                    category: "project",
+                    summary: "Deploys go through staging first",
+                    details: None,
+                    search_keywords: "my-app deploy staging",
+                },
+            )
+            .unwrap();
+        });
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("my-app");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+
+        let engine = MemoryRetrievalEngine::new(&db, &config);
+        let mut ctx = make_query_ctx("fix the built-in cache", InteractionMode::NaturalLanguage);
+        ctx.cwd = Some(project.to_string_lossy().into_owned());
+        let result = engine.retrieve_for_query(&ctx, None).await.unwrap();
+
+        assert_eq!(result.core.len(), 3);
+        assert_eq!(result.keywords, ["my-app", "fix", "built-in", "cache"]);
+        assert!(result.semantic.iter().any(|s| s.name == "my-app deploy"));
+    }
+
+    #[tokio::test]
+    async fn retrieve_keeps_the_other_tiers_when_one_search_fails() {
+        for broken in ["episodic", "semantic", "procedural", "resource", "knowledge"] {
+            let (db, config) = setup_memory();
+            with_db(&db, |conn| {
+                crate::memory::store::semantic::store(
+                    conn,
+                    &crate::memory::store::semantic::SemanticWrite {
+                        name: "deploy region",
+                        category: "project",
+                        summary: "Staging runs in eu-west-1",
+                        details: None,
+                        search_keywords: "deploy staging region",
+                    },
+                )
+                .unwrap();
+                let table = if broken == "knowledge" {
+                    "knowledge_vault_fts".to_string()
+                } else {
+                    format!("{broken}_memory_fts")
+                };
+                conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            });
+
+            let engine = MemoryRetrievalEngine::new(&db, &config);
+            let ctx = make_query_ctx("deploy staging", InteractionMode::NaturalLanguage);
+            let result = engine
+                .retrieve_for_query(&ctx, None)
+                .await
+                .unwrap_or_else(|e| panic!("{broken}: {e}"));
+
+            assert_eq!(result.core.len(), 3, "{broken}");
+            assert_eq!(result.semantic.len(), 1, "{broken}");
+        }
     }
 
     #[tokio::test]
