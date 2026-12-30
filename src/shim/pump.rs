@@ -165,6 +165,9 @@ impl CaptureEngine {
         if self.max_history_lines > 0 && self.history_lines.len() > self.max_history_lines {
             let excess = self.history_lines.len() - self.max_history_lines;
             self.history_lines.drain(0..excess);
+            if let Some((mark, _)) = &mut self.mark_state {
+                *mark = mark.saturating_sub(excess);
+            }
         }
     }
 
@@ -1659,6 +1662,28 @@ mod tests {
             numbered(31..=60)
         );
         assert_eq!(captured(24, &output), expected(&wanted));
+    }
+
+    /// An engine that has shown earlier output when a command starts.
+    fn engine_with_earlier_output(earlier: u32) -> CaptureEngine {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        for i in 0..earlier {
+            eng.process(format!("earlier {i}\r\n").as_bytes());
+        }
+        eng.mark();
+        eng
+    }
+
+    fn stored(eng: &mut CaptureEngine) -> String {
+        eng.capture_since_mark(65536).unwrap()
+    }
+
+    #[test]
+    fn output_is_complete_when_the_history_is_full() {
+        let mut eng = engine_with_earlier_output(1100);
+        eng.process(numbered(1..=100).as_bytes());
+        let output = stored(&mut eng);
+        assert!(output.ends_with(&expected(&numbered(1..=100))), "{output}");
     }
 
     // Only the last rows of a flood are read, and those have to be complete.
