@@ -956,9 +956,10 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     drop(write_tx);
     drop(read_tx);
     drop(memory_tx);
-    // The writer ends when the last open request has its answer.
+    // The writer ends when the last open request has its answer. `stop_global_daemon`
+    // kills after 2 s, and the memory buffer must be saved before that.
     let restarting = restart_pending.load(Ordering::Relaxed);
-    let patience = Duration::from_secs(if restarting { 10 } else { 2 });
+    let patience = Duration::from_secs(if restarting { 10 } else { 1 });
     wait_for_thread(&write_thread, Instant::now() + patience);
     let deadline = Instant::now() + Duration::from_secs(5);
     wait_for_thread(&spawn_final_memory_flush(memory, config.clone()), deadline);
@@ -2934,6 +2935,22 @@ pub(crate) mod tests_lifecycle {
             }),
             "the daemon did not stop"
         );
+        assert_eq!(remembered_commands(), ["make only"]);
+    }
+
+    #[test]
+    #[serial]
+    fn another_version_replaces_the_daemon_without_losing_the_memory_buffer() {
+        let _home = temp_home();
+        let (port, _asked) = start_silent_model();
+        let _daemon = DaemonProcess::start(port);
+        ask_daemon(&failed_command("make only")).expect("record");
+        let _open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
+        // Time for the daemon to accept it.
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert!(crate::daemon_client::stop_global_daemon());
+
         assert_eq!(remembered_commands(), ["make only"]);
     }
 
