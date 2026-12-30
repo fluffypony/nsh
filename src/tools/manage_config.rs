@@ -190,7 +190,7 @@ fn lead_main_chain_with(doc: &mut toml_edit::DocumentMut, model: &str) -> bool {
     true
 }
 
-fn backup_config(path: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn backup_config(path: &std::path::Path) -> anyhow::Result<()> {
     if path.exists() {
         let backup = path.with_extension("toml.bak");
         std::fs::copy(path, &backup)?;
@@ -198,16 +198,20 @@ fn backup_config(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_config(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+/// The file can hold keys, so nobody else can read it from the first byte on. It can be a link.
+pub(crate) fn write_config(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+    std::io::Write::write_all(&mut options.open(path)?, content.as_bytes())?;
     Ok(())
 }
 

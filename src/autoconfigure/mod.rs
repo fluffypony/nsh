@@ -194,35 +194,57 @@ fn configure(keys: &[DetectedKey], interactive: bool) -> Result<()> {
         eprintln!(
             "How should nsh handle suggested commands?\n  \x1b[1m1\x1b[0m) prefill\n  \x1b[1m2\x1b[0m) confirm\n  \x1b[1m3\x1b[0m) autorun"
         );
-        let mode_choice = prompt_choice("Select", 3, Some(0))?;
-        let execution_mode = match mode_choice {
-            0 => "prefill",
-            1 => "confirm",
-            2 => "autorun",
-            _ => "prefill",
+        let now = match crate::config::Config::load().unwrap_or_default().execution.mode {
+            crate::config::ExecutionMode::Prefill => 0,
+            crate::config::ExecutionMode::Confirm => 1,
+            crate::config::ExecutionMode::Autorun => 2,
         };
-        let models = models_for_provider(&option.id);
-        save_config_routing(&option.id, &key, &models, execution_mode, keys, &options)?;
-        eprintln!("\x1b[32m✓ nsh configured successfully!\x1b[0m");
-        eprintln!("  Provider: \x1b[1m{}\x1b[0m", option.display_name);
-        eprintln!("  Model: \x1b[1m{}\x1b[0m", models.default_model);
-        return Ok(());
+        let mode = ["prefill", "confirm", "autorun"][prompt_choice("Select", 3, Some(now))?];
+        return save_choice(&option, &key, Some(mode), keys, &options);
     }
 
     match run_noninteractive_pick(&options) {
-        Some((option, key)) => {
-            let models = models_for_provider(&option.id);
-            save_config_routing(&option.id, &key, &models, "prefill", keys, &options)?;
-            eprintln!("\x1b[32m✓ nsh configured successfully!\x1b[0m");
-            eprintln!("  Provider: \x1b[1m{}\x1b[0m", option.display_name);
-            eprintln!("  Model: \x1b[1m{}\x1b[0m", models.default_model);
-            Ok(())
-        }
+        Some((option, key)) => save_choice(&option, &key, None, keys, &options),
         None => {
             print_no_keys_guidance();
             Ok(())
         }
     }
+}
+
+fn save_choice(
+    option: &ProviderOption,
+    key: &str,
+    execution_mode: Option<&str>,
+    keys: &[DetectedKey],
+    options: &[ProviderOption],
+) -> Result<()> {
+    let path = crate::config::Config::path();
+    let had_config = path.exists();
+    save_config_routing(&option.id, key, &models_for_provider(&option.id), execution_mode, options)?;
+    let config = crate::config::Config::load()?;
+    eprintln!("\x1b[32m✓ nsh configured successfully!\x1b[0m");
+    eprintln!("  Provider: \x1b[1m{}\x1b[0m", option.display_name);
+    if let Some(model) = config.models.main.first() {
+        eprintln!("  Model: \x1b[1m{model}\x1b[0m");
+    }
+    if had_config {
+        eprintln!("  The old settings are in {}", path.with_extension("toml.bak").display());
+    }
+    let saved = config.provider.auth(&option.id).and_then(|auth| auth.api_key.as_deref());
+    let source = keys.iter().find(|found| found.provider == option.id && found.key == key);
+    if let Some(command) = source.and_then(|found| detect::password_manager_command(&found.source))
+        && saved == Some(key)
+    {
+        eprintln!(
+            "\nThe key from your password manager is now in {} as plain text.\n\
+             To keep it only in the password manager, replace the line with api_key under \
+             [provider.{}] by:\n  api_key_cmd = \"{command}\"",
+            path.display(),
+            option.id
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -410,6 +432,7 @@ while (my $client = $server->accept) {
     #[test]
     fn mask_key_short() {
         assert_eq!(mask_key("short"), "****");
+        assert_eq!(mask_key("schlüssel-ключ-1234"), "schlüsse...1234");
     }
 
     #[test]
@@ -516,11 +539,5 @@ fade_after_days = 60
         let memory = parsed.get("memory").expect("memory section exists");
         assert_eq!(memory["enabled"].as_bool(), Some(false));
         assert_eq!(memory["fade_after_days"].as_integer(), Some(60));
-    }
-
-    #[test]
-    fn detect_api_keys_returns_vec() {
-        let keys = detect_api_keys();
-        let _ = keys.len();
     }
 }

@@ -1,14 +1,14 @@
 use anyhow::Result;
 
-use super::detect::DetectedKey;
+use super::detect::password_manager_command;
 use super::options::{CLIPROXY_BACKED, ProviderKind, ProviderModels, ProviderOption};
 
+/// Without an `execution_mode`, nobody chose anything, so what the user set up by hand stays.
 pub(crate) fn save_config_routing(
     chosen_provider: &str,
     chosen_key: &str,
     models: &ProviderModels,
-    execution_mode: &str,
-    _all_keys: &[DetectedKey],
+    execution_mode: Option<&str>,
     all_options: &[ProviderOption],
 ) -> Result<()> {
     let config_path = crate::config::Config::path();
@@ -20,17 +20,20 @@ pub(crate) fn save_config_routing(
     let mut doc = crate::config::parse_config_document(&content)?;
 
     ensure_table(&mut doc, "provider");
-    doc["provider"]["default"] = toml_edit::value(chosen_provider);
-    doc["provider"]["model"] = toml_edit::value(&models.default_model);
-    doc["provider"]["timeout_seconds"] = toml_edit::value(60i64);
-
     ensure_table(&mut doc, "models");
-    doc["models"]["main"] = toml_edit::value(to_toml_array(&models.main));
-    doc["models"]["fast"] = toml_edit::value(to_toml_array(&models.fast));
-    doc["models"]["coding"] = toml_edit::value(to_toml_array(&models.coding));
+    // The names of the models depend on the provider.
+    if doc["provider"].get("default").and_then(|name| name.as_str()) != Some(chosen_provider) {
+        doc["provider"]["default"] = toml_edit::value(chosen_provider);
+        doc["provider"]["model"] = toml_edit::value(&models.default_model);
+        doc["models"]["main"] = toml_edit::value(to_toml_array(&models.main));
+        doc["models"]["fast"] = toml_edit::value(to_toml_array(&models.fast));
+        doc["models"]["coding"] = toml_edit::value(to_toml_array(&models.coding));
+    }
 
-    ensure_table(&mut doc, "execution");
-    doc["execution"]["mode"] = toml_edit::value(execution_mode);
+    if let Some(mode) = execution_mode {
+        ensure_table(&mut doc, "execution");
+        doc["execution"]["mode"] = toml_edit::value(mode);
+    }
 
     ensure_table(&mut doc, "provider_routing");
     let via_sidecar = CLIPROXY_BACKED.contains(&chosen_provider);
@@ -52,13 +55,19 @@ pub(crate) fn save_config_routing(
         doc["provider"][chosen_provider]["base_url"] = toml_edit::value(base_url);
         doc["provider"][chosen_provider]["api_key"] = toml_edit::value("nsh-internal");
     } else if !chosen_key.is_empty() {
-        doc["provider"][chosen_provider]["api_key"] = toml_edit::value(chosen_key);
-        if let Some(option) = all_options
-            .iter()
-            .find(|option| option.id == chosen_provider)
-            && let Some(url) = &option.native_base_url
+        let option = all_options.iter().find(|option| option.id == chosen_provider);
+        let public_url = option.and_then(|option| option.native_base_url.as_deref());
+        let entry = &mut doc["provider"][chosen_provider];
+        let url = entry.get("base_url").and_then(|url| url.as_str());
+        // The key for a gateway or a local server is not the one that the search finds first.
+        let own_setup = entry.get("api_key_cmd").is_some() || url.is_some_and(|url| Some(url) != public_url);
+        if execution_mode.is_some() || !own_setup {
+            entry["api_key"] = toml_edit::value(chosen_key);
+        }
+        if let Some(url) = public_url
+            && entry.get("base_url").is_none()
         {
-            doc["provider"][chosen_provider]["base_url"] = toml_edit::value(url.as_str());
+            entry["base_url"] = toml_edit::value(url);
         }
     }
 
@@ -74,18 +83,21 @@ pub(crate) fn save_config_routing(
         if doc["provider"].get(&option.id).is_none() {
             doc["provider"][&option.id] = toml_edit::Item::Table(toml_edit::Table::new());
         }
+        let entry = &mut doc["provider"][&option.id];
+        let is_set_up = ["api_key", "api_key_cmd", "base_url"].iter().any(|name| entry.get(name).is_some());
         if option.requires_cliproxyapi {
             let base_url = crate::provider::bootstrap::cliproxy_base_url();
-            doc["provider"][&option.id]["base_url"] = toml_edit::value(base_url);
-            doc["provider"][&option.id]["api_key"] = toml_edit::value("nsh-internal");
-        } else if let Some(key) = &option.detected_key {
-            doc["provider"][&option.id]["api_key"] = toml_edit::value(&key.key);
+            entry["base_url"] = toml_edit::value(base_url);
+            entry["api_key"] = toml_edit::value("nsh-internal");
+        } else if let Some(key) = &option.detected_key
+            && !is_set_up
+            && password_manager_command(&key.source).is_none()
+        {
+            entry["api_key"] = toml_edit::value(&key.key);
             if let Some(url) = &option.native_base_url {
-                doc["provider"][&option.id]["base_url"] = toml_edit::value(url.as_str());
+                entry["base_url"] = toml_edit::value(url.as_str());
             }
         }
-        let models = super::options::models_for_provider(&option.id);
-        doc["provider"][&option.id]["model"] = toml_edit::value(&models.default_model);
     }
 
     let mut configured_array = toml_edit::Array::new();
@@ -94,18 +106,8 @@ pub(crate) fn save_config_routing(
     }
     doc["provider_routing"]["configured_providers"] = toml_edit::value(configured_array);
 
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = config_path.with_extension("tmp");
-    std::fs::write(&tmp_path, doc.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp_path, &config_path)?;
-    Ok(())
+    crate::tools::manage_config::backup_config(&config_path)?;
+    crate::tools::manage_config::write_config(&config_path, &doc.to_string())
 }
 
 pub(crate) fn ensure_table(doc: &mut toml_edit::DocumentMut, key: &str) {
@@ -124,6 +126,7 @@ pub(crate) fn to_toml_array(items: &[String]) -> toml_edit::Array {
 
 #[cfg(test)]
 mod tests {
+    use super::super::detect::DetectedKey;
     use super::super::options::build_provider_options;
     use super::*;
     use crate::test_support::EnvVarGuard;
@@ -166,12 +169,95 @@ mod tests {
         let models = crate::autoconfigure::options::models_for_provider("openrouter");
         let options = build_provider_options(&[]);
 
-        save_config_routing("openrouter", "test-key", &models, "normal", &[], &options).unwrap();
+        save_config_routing("openrouter", "test-key", &models, Some("normal"), &options).unwrap();
 
         let content = std::fs::read_to_string(crate::config::Config::path()).unwrap();
         assert!(content.contains("default = \"openrouter\""));
         assert!(content.contains("api_key = \"test-key\""));
         assert!(content.contains("mode = \"normal\""));
         assert!(content.contains("provider_routing"));
+    }
+
+    fn key(provider: &str, key: &str, source: &str) -> DetectedKey {
+        DetectedKey {
+            provider: provider.into(),
+            key: key.into(),
+            source: source.into(),
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn the_wizard_keeps_what_the_user_set_up_by_hand() {
+        let (home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
+        let old = r#"
+[provider]
+default = "anthropic"
+model = "claude-own"
+timeout_seconds = 300
+[provider.anthropic]
+api_key = "corp-key-1234"
+base_url = "https://llm.corp.example/anthropic"
+[provider.openai]
+base_url = "http://127.0.0.1:8080/v1"
+[provider.gemini]
+api_key_cmd = "pass show gemini"
+[models]
+fast = ["claude-small"]
+[execution]
+mode = "confirm"
+"#;
+        let path = home.path().join(".nsh/config.toml");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, old).unwrap();
+        let options = build_provider_options(&[
+            key("anthropic", "sk-ant-public", "env:ANTHROPIC_API_KEY"),
+            key("openai", "sk-public", "env:OPENAI_API_KEY"),
+            key("gemini", "AIza-public", "env:GEMINI_API_KEY"),
+            key("openrouter", "sk-or-vault", "1password:OpenRouter"),
+        ]);
+        let save = |provider: &str, key: &str, mode: Option<&str>| {
+            let models = crate::autoconfigure::options::models_for_provider(provider);
+            save_config_routing(provider, key, &models, mode, &options).unwrap();
+            crate::config::Config::load().unwrap()
+        };
+
+        let config = save("anthropic", "sk-ant-public", None);
+
+        let entry = config.provider.anthropic.as_ref().unwrap();
+        assert_eq!(entry.api_key.as_deref(), Some("corp-key-1234"));
+        assert_eq!(entry.base_url.as_deref(), Some("https://llm.corp.example/anthropic"));
+        assert_eq!(config.provider.model, "claude-own");
+        assert_eq!(config.provider.timeout_seconds, 300);
+        assert_eq!(config.models.main[0], "claude-own");
+        assert_eq!(config.models.fast, ["claude-small"]);
+        assert_eq!(config.execution.mode, crate::config::ExecutionMode::Confirm);
+        assert_eq!(config.provider.openai.as_ref().unwrap().api_key, None);
+        assert_eq!(config.provider.gemini.as_ref().unwrap().api_key, None);
+        assert_eq!(config.provider.openrouter.as_ref().unwrap().api_key, None);
+        let backup = std::fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+        assert_eq!(backup, old);
+
+        // Another provider needs other models, and the key that the user chose counts
+        let config = save("gemini", "AIza-public", Some("prefill"));
+        assert_eq!(config.provider.default, "gemini");
+        assert!(config.models.fast[0].contains("gemini"));
+        assert_eq!(config.execution.mode, crate::config::ExecutionMode::Prefill);
+        assert_eq!(config.provider.gemini.unwrap().api_key.as_deref(), Some("AIza-public"));
+        let entry = config.provider.anthropic.unwrap();
+        assert_eq!(entry.api_key.as_deref(), Some("corp-key-1234"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_new_key_in_the_environment_replaces_the_one_that_the_wizard_wrote() {
+        let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
+        for new_key in ["sk-or-first", "sk-or-second"] {
+            let models = crate::autoconfigure::options::models_for_provider("openrouter");
+            let options = build_provider_options(&[key("openrouter", new_key, "env:X")]);
+            save_config_routing("openrouter", new_key, &models, None, &options).unwrap();
+            let config = crate::config::Config::load().unwrap();
+            assert_eq!(config.provider.openrouter.unwrap().api_key.as_deref(), Some(new_key));
+        }
     }
 }

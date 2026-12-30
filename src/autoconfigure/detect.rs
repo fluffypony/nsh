@@ -6,10 +6,23 @@ pub(crate) struct DetectedKey {
 }
 
 pub(crate) fn mask_key(key: &str) -> String {
-    if key.len() > 12 {
-        format!("{}...{}", &key[..8], &key[key.len() - 4..])
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() > 12 {
+        let part = |chars: &[char]| chars.iter().collect::<String>();
+        format!("{}...{}", part(&chars[..8]), part(&chars[chars.len() - 4..]))
     } else {
         "****".to_string()
+    }
+}
+
+/// The command for `api_key_cmd` that gives a key which was found in a password manager.
+pub(crate) fn password_manager_command(source: &str) -> Option<String> {
+    let (manager, item) = source.split_once(':')?;
+    match manager {
+        "keychain" => Some(format!("security find-generic-password -s {item} -w")),
+        "1password" => Some(format!("op item get '{item}' --fields credential --reveal")),
+        "pass" => Some(format!("pass show {item} | head -n 1")),
+        _ => None,
     }
 }
 
@@ -99,7 +112,7 @@ fn check_1password(keys: &mut Vec<DetectedKey>, item_name: &str, provider: &str)
         return;
     }
     if let Ok(output) = std::process::Command::new("op")
-        .args(["item", "get", item_name, "--fields", "credential"])
+        .args(["item", "get", item_name, "--fields", "credential", "--reveal"])
         .stderr(std::process::Stdio::null())
         .output()
         && output.status.success()
