@@ -38,7 +38,12 @@ pub async fn generate_llm_summary(
     cmd: &crate::db::CommandForSummary,
     config: &crate::config::Config,
 ) -> anyhow::Result<String> {
-    let prompt = build_summary_prompt(cmd);
+    let redact = |text: &str| crate::redact::redact_secrets(text, &config.redaction);
+    let prompt = build_summary_prompt(&CommandForSummary {
+        command: redact(&cmd.command),
+        output: cmd.output.as_deref().map(redact),
+        ..cmd.clone()
+    });
     let provider = crate::provider::ActiveProvider::default_from_config(config)?;
     let model = config
         .models
@@ -68,9 +73,58 @@ pub async fn generate_llm_summary(
     Ok(text.trim().to_string())
 }
 
+/// Has the model summarise the newest commands that still wait for it. If that fails, they
+/// go on waiting: most failures, like a missing connection, pass.
+pub async fn backfill_llm_summaries(config: &crate::config::Config) -> anyhow::Result<()> {
+    use crate::daemon_db::DbAccess;
+    let db = crate::daemon_db::DaemonDb::new();
+    for cmd in db.commands_needing_llm_summary(3)? {
+        let summary = generate_llm_summary(&cmd, config).await?;
+        db.update_summary(cmd.id, &summary)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_gets_no_secrets() {
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let model = MockServer::start().await;
+        let answer = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "Logged in."}}]
+        });
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&model)
+            .await;
+        let config: crate::config::Config = toml::from_str(&format!(
+            "[provider]\ndefault = \"ollama\"\n\
+             [provider.ollama]\nbase_url = \"{}/v1\"\n\
+             [redaction]\npatterns = [\"hunter[0-9]\"]\n",
+            model.uri()
+        ))
+        .unwrap();
+        let cmd = CommandForSummary {
+            id: 1,
+            command: "login hunter2".into(),
+            cwd: Some("/tmp".into()),
+            exit_code: Some(0),
+            output: Some("welcome hunter3, your key is AKIAIOSFODNN7EXAMPLE".into()),
+        };
+
+        let summary = generate_llm_summary(&cmd, &config).await.unwrap();
+
+        assert_eq!(summary, "Logged in.");
+        let requests = model.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("welcome"), "{body}");
+        for secret in ["hunter2", "hunter3", "AKIAIOSFODNN7EXAMPLE"] {
+            assert!(!body.contains(secret), "{secret} in {body}");
+        }
+    }
 
     #[test]
     fn test_trivial_summary_cd() {

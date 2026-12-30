@@ -31,7 +31,7 @@ impl<'a> MemoryIngestionPipeline<'a> {
 
     /// Is memory on? If not, the buffer is emptied as well: nothing that is still
     /// in it may be stored or sent to the model any more.
-    fn is_recording(&self) -> bool {
+    pub fn is_recording(&self) -> bool {
         let recording = self.config.enabled && !self.config.incognito;
         if !recording {
             self.buffer.lock().unwrap().flush();
@@ -39,28 +39,30 @@ impl<'a> MemoryIngestionPipeline<'a> {
         recording
     }
 
-    pub fn record_event(&self, event: ShellEvent) {
+    /// Returns false for an event that memory must not see.
+    pub fn record_event(&self, event: ShellEvent) -> bool {
         if !self.is_recording() {
-            return;
+            return false;
         }
 
         if let Some(cwd) = event.working_dir.as_deref()
             && crate::memory::privacy::is_ignored_path(cwd, self.ignore_patterns)
         {
-            return;
+            return false;
         }
 
         if let Some(output) = event.output.as_deref() {
             if crate::memory::privacy::is_password_prompt(output) {
-                return;
+                return false;
             }
             if crate::memory::privacy::should_skip_output(output) {
-                return;
+                return false;
             }
         }
 
         let mut buffer = self.buffer.lock().unwrap();
         let _ = buffer.push(event);
+        true
     }
 
     pub async fn flush_ingestion(&self, llm: &dyn MemoryLlmClient) -> anyhow::Result<()> {

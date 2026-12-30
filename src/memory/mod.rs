@@ -141,9 +141,16 @@ impl MemorySystem {
         }
     }
 
-    pub fn record_event(&self, event: ShellEvent) {
+    /// Neither switched off nor in incognito mode.
+    pub fn is_recording(&self) -> bool {
         self.ingestion_pipeline(&self.current_config())
-            .record_event(event);
+            .is_recording()
+    }
+
+    /// Returns false for an event that memory must not see.
+    pub fn record_event(&self, event: ShellEvent) -> bool {
+        self.ingestion_pipeline(&self.current_config())
+            .record_event(event)
     }
 
     pub async fn flush_ingestion(

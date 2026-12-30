@@ -1051,6 +1051,16 @@ fn run_memory_thread(
                 )
                 .await
                 {
+                    // Commands can wait for a summary by the model as well.
+                    Ok(Ok(())) if memory.is_recording() => {
+                        let summaries = crate::summary::backfill_llm_summaries(&config);
+                        if let Ok(Err(error)) =
+                            tokio::time::timeout(Duration::from_secs(120), summaries).await
+                        {
+                            tracing::debug!("LLM summary backfill: {error}");
+                        }
+                        Ok(())
+                    }
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(error)) => Err(error.to_string()),
                     Err(_) => Err("timed out after 120s".to_string()),
@@ -1351,7 +1361,12 @@ fn try_execute_write(
                 instruction: None,
                 file_path: None,
             };
-            memory.record_event(event);
+            // What memory must not see is not for the model that writes the summaries either.
+            if !memory.record_event(event)
+                && let Err(error) = db.skip_llm_summary(id)
+            {
+                return Err(rollback_failed_command_record(db, id, error.into()));
+            }
             if memory.should_flush_ingestion() {
                 let _ = memory_tx.send(MemoryTask::FlushIngestion);
             }
@@ -2750,6 +2765,27 @@ pub(crate) mod tests_lifecycle {
         );
     }
 
+    #[test]
+    #[serial]
+    fn commands_from_an_ignored_folder_are_not_queued_for_a_summary() {
+        let _home = temp_home();
+        for (ignored, queued) in [("/tmp", 0), ("/somewhere/else", 1)] {
+            let ignore_file = crate::config::Config::nsh_dir().join("memory_ignore");
+            std::fs::write(ignore_file, ignored).unwrap();
+            let mut writer = Writer::new();
+            writer.memory =
+                crate::memory::MemorySystem::open(Default::default(), ":memory:".into())
+                    .expect("open memory");
+
+            writer.execute(failed_command("make"));
+            let session = "s1".to_string();
+            writer.execute(DaemonRequest::Heartbeat { session });
+
+            let waiting = writer.db.commands_needing_llm_summary(10).unwrap();
+            assert_eq!(waiting.len(), queued, "{ignored} is ignored");
+        }
+    }
+
     fn remembered_commands() -> Vec<String> {
         let path = crate::config::Config::nsh_dir().join("nsh.db");
         let db = rusqlite::Connection::open(path).expect("open database");
@@ -2913,8 +2949,121 @@ pub(crate) mod tests_lifecycle {
         assert!(matches!(next, Ok(DaemonResponse::Ok { .. })), "{next:?}");
     }
 
+    /// A model that finds nothing to remember and has one summary for every command.
+    struct Model {
+        runtime: tokio::runtime::Runtime,
+        server: wiremock::MockServer,
+    }
+
+    impl Model {
+        fn start() -> Self {
+            use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+            let says = |text: &str| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": text}}]
+                }))
+            };
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let server = runtime.block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(matchers::body_string_contains("Summarize this shell command"))
+                    .respond_with(says("The build failed."))
+                    .mount(&server)
+                    .await;
+                Mock::given(matchers::any())
+                    .respond_with(says("[]"))
+                    .mount(&server)
+                    .await;
+                server
+            });
+            Self { runtime, server }
+        }
+
+        fn summary_requests(&self) -> Vec<String> {
+            self.runtime
+                .block_on(self.server.received_requests())
+                .expect("requests")
+                .iter()
+                .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+                .filter(|body| body.contains("Summarize this shell command"))
+                .collect()
+        }
+    }
+
+    fn summaries() -> Vec<(String, String)> {
+        let path = crate::config::Config::nsh_dir().join("nsh.db");
+        let db = rusqlite::Connection::open(path).expect("open database");
+        let mut rows = db
+            .prepare("SELECT command, summary FROM commands WHERE summary IS NOT NULL")
+            .expect("read commands");
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("read commands")
+            .flatten()
+            .collect()
+    }
+
+    /// Has the daemon do what it does every minute, and waits until that is done.
+    fn flush_memory() {
+        // The heartbeat queues the commands that need a summary.
+        let session = "s1".to_string();
+        ask_daemon(&DaemonRequest::Heartbeat { session }).expect("heartbeat");
+        ask_daemon(&DaemonRequest::MemoryFlushIngestion).expect("flush");
+        assert!(wait_until(Duration::from_secs(10), || {
+            let stats = ask_daemon(&DaemonRequest::MemoryStats);
+            matches!(stats, Some(DaemonResponse::Ok { data: Some(stats) })
+                if stats["background_tasks"]["flush_ingestion"]["state"] == "ok")
+        }));
+    }
+
     #[test]
+    #[serial]
+    fn command_waits_for_its_summary_until_the_model_can_be_reached() {
+        let _home = temp_home();
+        let model = Model::start();
+        // Memory stores this one without the model, so only the summary needs it.
+        let mut command = failed_command("echo hello");
+        if let DaemonRequest::Record { exit_code, .. } = &mut command {
+            *exit_code = 0;
+        }
+
+        let offline = DaemonProcess::start(1);
+        ask_daemon(&command).expect("record");
+        flush_memory();
+        assert_eq!(summaries(), []);
+        drop(offline);
+
+        let _online = DaemonProcess::start(model.server.address().port());
+        flush_memory();
+        let expected = [("echo hello".to_string(), "The build failed.".to_string())];
+        assert_eq!(summaries(), expected);
+    }
+
+    #[test]
+    #[serial]
+    fn commands_get_a_summary_but_not_those_from_incognito() {
+        let _home = temp_home();
+        let model = Model::start();
+        let _daemon = DaemonProcess::start(model.server.address().port());
+        ask_daemon(&failed_command("make before")).expect("record");
+
+        let path = crate::config::Config::path();
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{config}\n[memory]\nincognito = true\n")).unwrap();
+        ask_daemon(&failed_command("make secret")).expect("record");
+        flush_memory();
+        assert_eq!(model.summary_requests(), Vec::<String>::new());
+
+        std::fs::write(&path, config).unwrap();
+        flush_memory();
+        let expected = [("make before".to_string(), "The build failed.".to_string())];
+        assert_eq!(summaries(), expected);
+        assert_eq!(model.summary_requests().len(), 1);
+    }
+
+    #[test]
+    #[serial]
     fn memory_buffer_is_flushed_when_no_more_commands_come() {
+        let _home = temp_home();
         let mut config = crate::config::Config::default();
         config.memory.ingestion_buffer_age_secs = 1;
         let memory = Arc::new(

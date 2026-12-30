@@ -524,14 +524,6 @@ async fn initialize_query_session<'a>(
 
 async fn finalize_query_session(session: QuerySession<'_>) {
     session.tools.mcp_client.lock().await.shutdown().await;
-
-    let config_clone = session.config.clone();
-    let session_clone = session.session_id.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = backfill_llm_summaries(&config_clone, &session_clone).await {
-            tracing::debug!("LLM summary backfill: {e}");
-        }
-    });
 }
 
 pub async fn handle_query(
@@ -1945,22 +1937,6 @@ fn validate_tool_input(name: &str, input: &serde_json::Value) -> Result<(), Stri
             return Err(format!(
                 "Missing required field '{field}' for tool '{name}'"
             ));
-        }
-    }
-    Ok(())
-}
-
-async fn backfill_llm_summaries(config: &Config, _session_id: &str) -> anyhow::Result<()> {
-    let db = crate::daemon_db::DaemonDb::new();
-    let commands = db.commands_needing_llm_summary(3)?;
-    for cmd in &commands {
-        match crate::summary::generate_llm_summary(cmd, config).await {
-            Ok(summary) => {
-                let _ = db.update_summary(cmd.id, &summary);
-            }
-            Err(e) => {
-                let _ = db.mark_summary_error(cmd.id, &e.to_string());
-            }
         }
     }
     Ok(())
