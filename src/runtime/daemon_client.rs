@@ -228,7 +228,8 @@ pub fn stop_global_daemon() -> bool {
             // process we own is a well-defined POSIX operation. If the pid is
             // stale, kill() harmlessly returns -1/ESRCH.
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            for _ in 0..20 {
+            // The daemon needs up to 7 s to finish open requests and save its memory buffer.
+            for _ in 0..80 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 // SAFETY: `kill(pid, 0)` checks whether the process is still alive
                 // without delivering a signal. The pid originates from our pid file;

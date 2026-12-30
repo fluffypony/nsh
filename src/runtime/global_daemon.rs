@@ -968,9 +968,9 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     drop(read_tx);
     drop(memory_tx);
     // The writer ends when the last open request has its answer. `stop_global_daemon`
-    // kills after 2 s, and the memory buffer must be saved before that.
+    // kills after 8 s, and the memory buffer must be saved before that.
     let restarting = restart_pending.load(Ordering::Relaxed);
-    let patience = Duration::from_secs(if restarting { 10 } else { 1 });
+    let patience = Duration::from_secs(if restarting { 10 } else { 2 });
     wait_for_thread(&write_thread, Instant::now() + patience);
     let deadline = Instant::now() + Duration::from_secs(5);
     wait_for_thread(&spawn_final_memory_flush(memory, config.clone()), deadline);
