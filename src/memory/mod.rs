@@ -24,10 +24,12 @@ use types::{
     MemoryStats, MemoryType, ReflectionReport, RetrievedMemories, SearchResult, ShellEvent,
 };
 
-/// `memory.enabled` and `memory.incognito` at the last look into the config file.
+/// `memory.enabled`, `memory.incognito` and `memory.ignore_paths` at the last look into the
+/// config file.
 struct MemorySwitches {
     enabled: bool,
     incognito: bool,
+    ignore_paths: Vec<String>,
     file: Option<std::path::PathBuf>,
     /// Time and size of the file at that look.
     seen: Option<(std::time::SystemTime, u64)>,
@@ -38,6 +40,7 @@ impl MemorySwitches {
         Mutex::new(Self {
             enabled: config.enabled,
             incognito: config.incognito,
+            ignore_paths: config.ignore_paths.clone(),
             file: None,
             seen: None,
         })
@@ -67,6 +70,9 @@ impl MemorySwitches {
         };
         self.enabled = switch("enabled", default.enabled);
         self.incognito = switch("incognito", default.incognito);
+        let paths = config.get("memory").and_then(|memory| memory.get("ignore_paths"));
+        let paths = paths.and_then(toml::Value::as_array).into_iter().flatten();
+        self.ignore_paths = paths.filter_map(toml::Value::as_str).map(String::from).collect();
         self.seen = Some(now);
     }
 }
@@ -125,8 +131,8 @@ impl MemorySystem {
         })
     }
 
-    /// For the daemon, which runs for days: `memory.enabled` and `memory.incognito`
-    /// in this file work at once, not after the next start.
+    /// For the daemon, which runs for days: `memory.enabled`, `memory.incognito` and
+    /// `memory.ignore_paths` in this file work at once, not after the next start.
     pub fn follow_config_file(&mut self, file: std::path::PathBuf) {
         self.switches.get_mut().unwrap().file = Some(file);
     }
@@ -137,6 +143,7 @@ impl MemorySystem {
         crate::config::MemoryConfig {
             enabled: switches.enabled,
             incognito: switches.incognito,
+            ignore_paths: switches.ignore_paths.clone(),
             ..self.config.clone()
         }
     }
@@ -798,6 +805,21 @@ mod tests {
             mem.record_event(make_test_event("vim todo.txt", 0));
             assert_eq!(buffered(), 1, "{off}, then on again");
         }
+    }
+
+    #[test]
+    fn a_folder_is_ignored_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "[memory]\nignore_paths = [\"/work/client\"]\n").unwrap();
+        let mut mem = MemorySystem::open_in_memory().unwrap();
+        mem.follow_config_file(file);
+        let mut event = ingestion::make_test_event("vim diary.txt", 0);
+
+        event.working_dir = Some("/work/client/notes".into());
+        assert!(!mem.record_event(event.clone()));
+        event.working_dir = Some("/work".into());
+        assert!(mem.record_event(event));
     }
 
     struct MockLlm;
