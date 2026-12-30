@@ -577,6 +577,27 @@ fn bash_redacts_only_the_command_after_redact_next() {
 }
 
 #[test]
+fn powershell_redacts_only_the_command_after_redact_next() {
+    let is_active = "if (Test-Path ~/.nsh/redact_active_test) { 'act' + 'ive' }";
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, "", "");
+        for autorun in [false, true] {
+            if autorun {
+                shell.suggest("nsh redact-next", true);
+            } else {
+                shell.line("nsh redact-next");
+                shell.line("");
+            }
+            assert!(shell.line(is_active).contains("\nactive"), "{}", shell.screen());
+            assert!(!shell.path(".nsh/redact_active_test").exists());
+            assert!(!shell.line(is_active).contains("\nactive"));
+        }
+        shell.line("$Error.Count > ~/errors");
+        assert_eq!(shell.text("errors"), "0\n", "{}", shell.screen());
+    }
+}
+
+#[test]
 fn bash_works_on_after_ctrl_c_in_the_hooks() {
     // The hooks call this before a command and before a prompt
     let before = r#"

@@ -70,6 +70,8 @@ function global:prompt {
         if ($h -and $h.Id -ne $global:NshLastHistoryId) {
             $global:NshLastHistoryId = $h.Id
             nsh daemon-send record --session "$env:NSH_SESSION_ID" --command "$($h.CommandLine)" --cwd "$pwd" --exit-code $ec --started-at "$([DateTime]::UtcNow.ToString('o'))" --tty "$env:NSH_TTY" --pid $PID --shell "pwsh" 2>$null
+            # Remove redact_active flag, once a command has run
+            Remove-Item (Join-Path $global:NshDir "redact_active_$env:NSH_SESSION_ID") -Force -ErrorAction Ignore
         }
     } catch {}
 
@@ -101,6 +103,12 @@ function global:prompt {
                 }
             } catch {}
         }
+    }
+
+    # Redact-next-command mechanism. An autorun command above can ask for it too.
+    $redactNext = Join-Path $global:NshDir "redact_next_$env:NSH_SESSION_ID"
+    if (Test-Path $redactNext) {
+        Move-Item $redactNext (Join-Path $global:NshDir "redact_active_$env:NSH_SESSION_ID") -Force -ErrorAction Ignore
     }
 
     # --- Update notifications ---
