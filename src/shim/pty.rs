@@ -24,7 +24,16 @@ pub struct PtyPair {
 // PTSNAME_LOCK exists for future-proofing against refactoring that might
 // move PTY creation after thread spawning.
 pub fn create_pty() -> anyhow::Result<PtyPair> {
-    let master = openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)?;
+    let flags = rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY;
+    let mut tries = 0;
+    let master = loop {
+        match openpt(flags) {
+            // Another program got the terminal that macOS had chosen for this one. The error
+            // has no name outside the kernel, where it means "open again"
+            Err(error) if error.raw_os_error() == -6 && tries < 100 => tries += 1,
+            master => break master?,
+        }
+    };
     grantpt(&master)?;
     unlockpt(&master)?;
 
