@@ -80,6 +80,13 @@ pub fn run_wrapped_shell(
         anyhow::bail!("exec failed (already wrapped): {err}");
     }
 
+    // The hooks name the session before they start the wrapper. When the user or the terminal
+    // starts it, the shell inside still has to send its commands to this wrapper
+    if std::env::var("NSH_WRAP_SESSION_ID").map_or(true, |id| id.is_empty()) {
+        // SAFETY: no other threads run yet, as for the fork() below
+        unsafe { std::env::set_var("NSH_WRAP_SESSION_ID", uuid::Uuid::new_v4().to_string()) };
+    }
+
     // Find the shell before the terminal changes, so that an error is easy to see
     let directory = std::env::current_dir().unwrap_or_default();
     let shell_path = which::which_in(shell, std::env::var_os("PATH"), directory)
@@ -440,6 +447,16 @@ mod tests {
         let input = "case $0 in -sh) exit 5;; sh) exit 6;; *) exit 7;; esac\n";
         assert_eq!(wrapped("/bin/sh", input).0, Some(5));
         assert_eq!(wrapped("/bin/sh --no-login", input).0, Some(6));
+    }
+
+    #[test]
+    fn a_wrapper_that_no_hook_started_names_its_session() {
+        // The shell must find the files of its own wrapper, which can be a moment later
+        let input = "for i in 1 2 3 4 5 6 7 8 9; do \
+                     [ -s \"$HOME/.nsh/daemon_$NSH_WRAP_SESSION_ID.pid\" ] && exit 5; sleep 1; \
+                     done; exit 6\n";
+        let (code, shown) = wrapped("/bin/sh", input);
+        assert_eq!(code, Some(5), "{shown}");
     }
 
     #[test]

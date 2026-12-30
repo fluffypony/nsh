@@ -953,9 +953,7 @@ pub fn pump_loop(
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
     }
 
-    let session_id = std::env::var("NSH_WRAP_SESSION_ID")
-        .or_else(|_| std::env::var("NSH_SESSION_ID"))
-        .unwrap_or_else(|_| "default".into());
+    let session_id = std::env::var("NSH_WRAP_SESSION_ID").unwrap_or_else(|_| "default".into());
 
     // Create remote input pipe for remote clients to inject keystrokes
     let (remote_input_read, remote_input_write) = rustix::pipe::pipe().expect("remote input pipe");
