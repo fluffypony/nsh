@@ -29,11 +29,18 @@ impl Db {
             params![cutoff_str],
         )?;
         tx.commit()?;
-        self.conn.execute_batch(
-            "INSERT INTO commands_fts(commands_fts) VALUES('optimize');
-             PRAGMA incremental_vacuum;",
-        )?;
+        self.optimize_fts()?;
+        self.free_unused_pages()?;
         Ok(deleted)
+    }
+
+    /// Shrinks the file by the pages that hold no data. SQLite frees one page for each row read.
+    fn free_unused_pages(&self) -> rusqlite::Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        // Until a checkpoint, the change is only in the WAL file.
+        self.conn.query_row("PRAGMA wal_checkpoint", [], |_| Ok(()))
     }
 
     pub fn rebuild_fts(&self) -> rusqlite::Result<()> {
@@ -348,9 +355,25 @@ impl Db {
         // 9. Vacuum
         if !no_vacuum {
             let vacuumed = self
-                .conn
-                .execute_batch("PRAGMA incremental_vacuum")
-                .map(|()| "OK".into());
+                .free_unused_pages()
+                .and_then(|()| {
+                    self.conn.query_row(
+                        "SELECT freelist_count * page_size \
+                         FROM pragma_freelist_count, pragma_page_size",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                })
+                .map(|unused| match unused {
+                    0 => "OK".into(),
+                    // Only a full VACUUM changes that, and it blocks the daemon while it copies
+                    // the whole file.
+                    _ => format!(
+                        "a database file from an older nsh cannot shrink, \
+                         but new data will use the {:.1} MB that are free in it",
+                        unused as f64 / 1_048_576.0
+                    ),
+                });
             writeln!(out, "  Incremental vacuum... {}", outcome(&mut failed, vacuumed))?;
         } else {
             writeln!(out, "  Vacuum... skipped (--no-vacuum)")?;

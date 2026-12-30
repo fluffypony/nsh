@@ -12,12 +12,18 @@ pub(crate) const INCLUDE_IMPORTED_SQL: &str = "c.session_id LIKE 'imported_%'";
 pub fn init_db(conn: &Connection, busy_timeout_ms: u64) -> rusqlite::Result<()> {
     conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))?;
 
+    // Lets the file shrink. It can be turned on only before the first write, which is WAL mode.
+    let is_new: bool =
+        conn.query_row("SELECT COUNT(*) = 0 FROM sqlite_master", [], |row| row.get(0))?;
+    if is_new {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
+    }
+
     conn.execute_batch(
         "
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
-    PRAGMA auto_vacuum = INCREMENTAL;
     PRAGMA wal_autocheckpoint = 1000;
     PRAGMA journal_size_limit = 6144000;
     PRAGMA temp_store = MEMORY;

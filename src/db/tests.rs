@@ -1848,6 +1848,50 @@ use rusqlite::params;
         assert_eq!(count(&db.conn, "SELECT COUNT(*) FROM conversations"), 1);
     }
 
+    /// 50 commands from 2020 with 50 KB of output each.
+    fn insert_old_outputs(db: &Db) {
+        let output = "lorem ipsum ".repeat(4_200);
+        for _ in 0..50 {
+            db.insert_command("s1", "make", "/tmp", Some(0), "2020-01-01T00:00:00Z", None, Some(&output), "", "", 0)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_prune_shrinks_a_new_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nsh.db");
+        let conn = Connection::open(&file).unwrap();
+        init_db(&conn, 1000).unwrap();
+        let db = Db { conn, max_output_bytes: 65_536 };
+        insert_old_outputs(&db);
+        let before = std::fs::metadata(&file).unwrap().len();
+
+        assert_eq!(db.prune(30).unwrap(), 50);
+
+        let after = std::fs::metadata(&file).unwrap().len();
+        assert!(after < before / 3, "{before} bytes before, {after} bytes after");
+        assert_eq!(count(&db.conn, "PRAGMA freelist_count"), 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_doctor_says_that_the_file_of_an_older_database_cannot_shrink() {
+        let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("nsh.db")).unwrap();
+        // Older versions turned WAL on first, and after that auto_vacuum stays off.
+        conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+        init_db(&conn, 1000).unwrap();
+        let db = Db { conn, max_output_bytes: 65_536 };
+        insert_old_outputs(&db);
+
+        let report = db.run_doctor(30, false, false, &crate::config::Config::default()).unwrap();
+
+        assert!(report.text.contains("cannot shrink"), "{}", report.text);
+        assert!(!report.failed, "{}", report.text);
+    }
+
     #[test]
     fn test_search_history_advanced_fts_with_regex_filter() {
         let db = test_db();
