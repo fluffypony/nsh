@@ -451,7 +451,27 @@ api_key = "ull_..."
 # or: api_key_cmd = "op read 'op://Vault/MartLLM/credential'"
 ```
 
-Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
+Or use [Opper](https://opper.ai) as your provider:
+
+```toml
+[provider]
+default = "opper"
+model = "gemini-3-flash-preview"
+fallback_model = "claude-sonnet-4-6"
+
+[provider.opper]
+api_key = "..."
+# or: api_key_cmd = "op read 'op://Vault/Opper/credential'"
+
+[models]
+main = ["gemini-3-flash-preview", "gemini-3.1-flash-lite", "claude-sonnet-4-6"]
+fast = ["gemini-3.1-flash-lite", "claude-haiku-4-5"]
+coding = ["claude-opus-4-6", "claude-sonnet-4-6"]
+```
+
+Opper model names have no vendor prefix, so this sets `fallback_model` and `[models]` to Opper's names for nsh's default models.
+
+Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `OPPER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
 
 ### 2. Enable shell integration
 
@@ -598,6 +618,11 @@ timeout_seconds = 120
 # api_key = "ull_..."
 # api_key_cmd = "..."
 # base_url = "https://api.martllm.com/v1"
+
+[provider.opper]
+# api_key = "..."
+# api_key_cmd = "..."
+# base_url = "https://api.opper.ai/v3/compat"
 
 [provider.anthropic]
 # api_key = "..."

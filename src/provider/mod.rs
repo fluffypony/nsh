@@ -4,6 +4,7 @@ pub mod chain;
 pub mod openai;
 pub mod openai_compat;
 pub mod openrouter;
+pub mod opper;
 pub mod policy;
 pub mod requesty;
 pub mod routing;

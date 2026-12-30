@@ -420,6 +420,7 @@ pub struct ProviderConfig {
     pub openrouter: Option<ProviderAuth>,
     pub requesty: Option<ProviderAuth>,
     pub martllm: Option<ProviderAuth>,
+    pub opper: Option<ProviderAuth>,
     pub anthropic: Option<ProviderAuth>,
     pub openai: Option<ProviderAuth>,
     pub ollama: Option<ProviderAuth>,
@@ -451,6 +452,7 @@ impl Default for ProviderConfig {
             openrouter: Some(ProviderAuth::default()),
             requesty: None,
             martllm: None,
+            opper: None,
             anthropic: None,
             openai: None,
             ollama: None,
@@ -508,6 +510,7 @@ impl ProviderAuth {
             "openrouter" => "OPENROUTER_API_KEY",
             "requesty" => "REQUESTY_API_KEY",
             "martllm" => "MARTLLM_API_KEY",
+            "opper" => "OPPER_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
             "openai" => "OPENAI_API_KEY",
             "gemini" => "GEMINI_API_KEY",
@@ -1494,6 +1497,7 @@ fn append_provider_section(x: &mut String, config: &Config) {
         ("openrouter", &config.provider.openrouter),
         ("requesty", &config.provider.requesty),
         ("martllm", &config.provider.martllm),
+        ("opper", &config.provider.opper),
         ("anthropic", &config.provider.anthropic),
         ("openai", &config.provider.openai),
         ("ollama", &config.provider.ollama),
@@ -2700,6 +2704,33 @@ base_url = "https://api.martllm.com/v1"
             Some("printf martllm-provider-key")
         );
         assert_eq!(ul.base_url.as_deref(), Some("https://api.martllm.com/v1"));
+    }
+
+    #[test]
+    fn test_opper_provider_config_parses() {
+        let toml_str = r#"
+[provider]
+default = "opper"
+model = "gemini-3-flash-preview"
+
+[provider.opper]
+api_key_cmd = "printf opper-provider-key"
+base_url = "https://api.opper.ai/v3/compat"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.provider.default, "opper");
+        assert_eq!(config.provider.model, "gemini-3-flash-preview");
+
+        let opper = config.provider.opper.unwrap();
+        assert!(opper.api_key.is_none());
+        assert_eq!(
+            opper.api_key_cmd.as_deref(),
+            Some("printf opper-provider-key")
+        );
+        assert_eq!(
+            opper.base_url.as_deref(),
+            Some("https://api.opper.ai/v3/compat")
+        );
     }
 
     #[test]
