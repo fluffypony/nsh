@@ -115,7 +115,7 @@ pub(crate) fn build_provider_options(detected_keys: &[DetectedKey]) -> Vec<Provi
         "qwen",
         "iflow",
     ] {
-        if by_provider.contains_key(provider_id) {
+        if by_provider.contains_key(provider_id) || crate::cliproxyapi::has_login(provider_id) {
             options.insert(
                 0,
                 ProviderOption {
@@ -211,6 +211,25 @@ mod tests {
         assert_eq!(options[0].id, "copilot");
         assert_eq!(options[0].kind, ProviderKind::Subscription);
         assert!(options[0].requires_cliproxyapi);
+    }
+
+    #[test]
+    #[serial]
+    fn a_login_of_the_sidecar_is_offered_under_its_own_name() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let logins = crate::cliproxyapi::auth_dir();
+        std::fs::create_dir_all(&logins).unwrap();
+        std::fs::write(logins.join("codex-me@example.com.json"), r#"{"type": "codex"}"#).unwrap();
+
+        let options = build_provider_options(&[]);
+
+        let subscriptions: Vec<&str> = options
+            .iter()
+            .filter(|option| option.kind == ProviderKind::Subscription)
+            .map(|option| option.id.as_str())
+            .collect();
+        assert_eq!(subscriptions, ["codex_sub"]);
     }
 
     #[test]

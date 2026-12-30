@@ -431,6 +431,24 @@ pub fn login_flag_for_provider(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether the sidecar holds a login for this provider. The type is in the file, because a
+/// Gemini login has the name of the account.
+pub fn has_login(provider: &str) -> bool {
+    let vendor = provider.trim_end_matches("_sub");
+    let Ok(files) = std::fs::read_dir(auth_dir()) else {
+        return false;
+    };
+    files
+        .flatten()
+        .filter_map(|file| std::fs::read(file.path()).ok())
+        .filter_map(|login| serde_json::from_slice::<serde_json::Value>(&login).ok())
+        .any(|login| {
+            login["type"]
+                .as_str()
+                .is_some_and(|kind| kind.to_lowercase().contains(vendor))
+        })
+}
+
 pub fn run_oauth_login(provider: &str) -> Result<bool> {
     let exe = exe_path();
     if !exe.exists() {
@@ -438,18 +456,24 @@ pub fn run_oauth_login(provider: &str) -> Result<bool> {
     }
     let flag = login_flag_for_provider(provider)
         .ok_or_else(|| anyhow::anyhow!("No login flow defined for provider '{provider}'"))?;
+    // The config names the folder for the login
+    let config = match config_file() {
+        path if path.exists() => path,
+        _ => generate_config(8317)?,
+    };
     let mut child = Command::new(&exe)
         .arg(flag)
         .arg("--no-browser")
+        .arg("--config")
+        .arg(&config)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .context("Failed to spawn CLIProxyAPI login")?;
-    match child.wait() {
-        Ok(s) if s.success() => Ok(true),
-        _ => Ok(false),
-    }
+    child.wait()?;
+    // The exit code is 0 after a cancelled login too
+    Ok(has_login(provider))
 }
 
 #[derive(Debug, Clone)]
@@ -478,7 +502,9 @@ pub fn detect_existing_oauth_tokens() -> Vec<DetectedOAuthProvider> {
                 if !name.ends_with(".json") {
                     continue;
                 }
-                let provider = if name.starts_with("codex-") || name.starts_with("copilot-") {
+                let provider = if name.starts_with("codex-") {
+                    "codex_sub"
+                } else if name.starts_with("copilot-") {
                     "copilot"
                 } else if name.starts_with("claude-") {
                     "claude_sub"

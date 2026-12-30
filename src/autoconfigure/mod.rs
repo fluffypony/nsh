@@ -41,7 +41,7 @@ fn run_interactive_flow(
             .iter()
             .filter(|key| key.provider == chosen.id)
             .collect();
-        if chosen.kind == ProviderKind::Subscription && provider_keys.is_empty() {
+        if chosen.kind == ProviderKind::Subscription {
             if !crate::cliproxyapi::is_installed() {
                 eprintln!(
                     "\x1b[33m{}. Choose another option.\x1b[0m\n",
@@ -49,45 +49,27 @@ fn run_interactive_flow(
                 );
                 continue;
             }
-            eprintln!("Starting OAuth login for {}...", chosen.display_name);
-            match crate::cliproxyapi::run_oauth_login(&chosen.id) {
-                Ok(true) => {
-                    let port = crate::cliproxyapi::ensure_running().unwrap_or(8317);
-                    let models = models_for_provider(&chosen.id);
-                    let test_model = models.fast.first().unwrap_or(&models.default_model).clone();
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build();
-                    if let Ok(runtime) = runtime {
-                        let ok = runtime.block_on(async move {
-                            crate::cliproxyapi::test_provider(port, &test_model)
-                                .await
-                                .unwrap_or(false)
-                        });
-                        if !ok {
-                            eprintln!(
-                                "\x1b[33mProvider test failed after login. Choose another option.\x1b[0m\n"
-                            );
-                            continue;
-                        }
-                    }
-                    return Ok((chosen, "nsh-internal".to_string()));
-                }
-                _ => {
+            // A login can expire, so an old one counts only if the provider still answers
+            if !(crate::cliproxyapi::has_login(&chosen.id) && provider_answers(&chosen.id)) {
+                eprintln!("Starting OAuth login for {}...", chosen.display_name);
+                if !crate::cliproxyapi::run_oauth_login(&chosen.id).unwrap_or(false) {
                     eprintln!("\x1b[33mLogin failed or cancelled. Choose another option.\x1b[0m\n");
                     continue;
                 }
+                if !provider_answers(&chosen.id) {
+                    eprintln!(
+                        "\x1b[33mProvider test failed after login. Choose another option.\x1b[0m\n"
+                    );
+                    continue;
+                }
             }
+            return Ok((chosen, "nsh-internal".to_string()));
         }
 
         let key = if provider_keys.is_empty() {
-            if chosen.kind == ProviderKind::Byok {
-                eprint!("Enter your {} API key: ", chosen.display_name);
-                io::stderr().flush()?;
-                read_line_from_tty()?
-            } else {
-                "nsh-internal".to_string()
-            }
+            eprint!("Enter your {} API key: ", chosen.display_name);
+            io::stderr().flush()?;
+            read_line_from_tty()?
         } else if provider_keys.len() == 1 {
             provider_keys[0].key.clone()
         } else {
@@ -107,22 +89,50 @@ fn run_interactive_flow(
     }
 }
 
+/// Sends a short request to the provider through the sidecar.
+fn provider_answers(provider: &str) -> bool {
+    let models = models_for_provider(provider);
+    let model = models.fast.first().unwrap_or(&models.default_model);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let (Ok(port), Ok(runtime)) = (crate::cliproxyapi::ensure_running(), runtime) else {
+        return false;
+    };
+    runtime.block_on(async {
+        // The sidecar needs a moment to start and to notice a new login
+        for _ in 0..5 {
+            if let Ok(true) = crate::cliproxyapi::test_provider(port, model).await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        false
+    })
+}
+
+/// A detected API key, or else a subscription that the sidecar has a login for. The files of
+/// Claude Code or Codex are not enough, because the sidecar cannot use their logins.
 fn run_noninteractive_pick(options: &[ProviderOption]) -> Option<(ProviderOption, String)> {
-    for option in options {
-        if let Some(key) = &option.detected_key {
-            return Some((option.clone(), key.key.clone()));
-        }
-        if option.requires_cliproxyapi {
-            return Some((option.clone(), "nsh-internal".into()));
-        }
-    }
-    None
+    let with_key = options
+        .iter()
+        .filter(|option| option.kind == ProviderKind::Byok)
+        .find_map(|option| Some((option.clone(), option.detected_key.as_ref()?.key.clone())));
+    with_key.or_else(|| {
+        let option = options.iter().find(|option| {
+            option.requires_cliproxyapi && crate::cliproxyapi::has_login(&option.id)
+        })?;
+        Some((option.clone(), "nsh-internal".into()))
+    })
 }
 
 fn print_no_keys_guidance() {
     eprintln!("\x1b[33mNo API keys found.\x1b[0m\n");
     eprintln!(
         "You can set one of these environment variables:\n  export OPENROUTER_API_KEY=...\n  export ANTHROPIC_API_KEY=...\n  export OPENAI_API_KEY=...\n"
+    );
+    eprintln!(
+        "Or enter a key or log in with a subscription: \x1b[1mnsh autoconfigure --interactive\x1b[0m"
     );
     eprintln!("Or edit the config manually: \x1b[1mnsh config edit\x1b[0m");
 }
@@ -238,6 +248,116 @@ mod tests {
 
     fn answer(answers: &[&str]) {
         ANSWERS.set(answers.iter().map(|text| text.to_string()).collect());
+    }
+
+    fn detected(provider: &str, key: &str) -> DetectedKey {
+        DetectedKey {
+            provider: provider.into(),
+            key: key.into(),
+            source: "fixture".into(),
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_subscription_is_picked_only_if_the_sidecar_has_a_login_and_there_is_no_key() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let claude_code = detected("claude_sub", "oauth:claude-code");
+        let openrouter = detected("openrouter", "sk-or-1234");
+        let pick = |keys: &[&DetectedKey]| {
+            let keys: Vec<DetectedKey> = keys.iter().copied().cloned().collect();
+            run_noninteractive_pick(&build_provider_options(&keys))
+                .map(|(option, key)| format!("{} {key}", option.id))
+        };
+
+        assert_eq!(
+            pick(&[&claude_code, &openrouter]).as_deref(),
+            Some("openrouter sk-or-1234")
+        );
+        assert_eq!(pick(&[&claude_code]), None);
+
+        // The sidecar names a Gemini login after the account and the project
+        let logins = crate::cliproxyapi::auth_dir();
+        std::fs::create_dir_all(&logins).unwrap();
+        let login = r#"{"type": "gemini", "token": {}}"#;
+        std::fs::write(logins.join("me@example.com-project.json"), login).unwrap();
+
+        assert_eq!(
+            pick(&[&claude_code]).as_deref(),
+            Some("gemini_sub nsh-internal")
+        );
+        assert_eq!(
+            pick(&[&claude_code, &openrouter]).as_deref(),
+            Some("openrouter sk-or-1234")
+        );
+    }
+
+    /// Keeps its logins in the folder that its config names. A cancelled login exits with 0 too,
+    /// as it does with the real program. Requests need a fresh login and a Claude model.
+    #[cfg(unix)]
+    const SIDECAR: &str = r#"#!/usr/bin/env perl
+use IO::Socket::INET;
+$SIG{PIPE} = "IGNORE";
+my ($config) = "@ARGV" =~ /--config (\S+)/ or exit 1;
+open(my $file, "<", $config) or exit 1;
+my ($logins) = join("", <$file>) =~ /auth-dir: "(.*)"/;
+if (grep { $_ eq "--claude-login" } @ARGV) {
+    open(my $count, ">>", "$ENV{HOME}/count");
+    print $count "x";
+    exit 0 if -e "$ENV{HOME}/cancel";
+    open(my $login, ">", "$logins/claude-me.json");
+    print $login '{"type": "claude", "token": "fresh"}';
+    exit 0;
+}
+my ($port) = "@ARGV" =~ /--port (\d+)/;
+my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $port, Listen => 5) or die;
+while (my $client = $server->accept) {
+    my $length = 0;
+    while (my $line = <$client>) {
+        last unless $line =~ /\S/;
+        $length = $1 if $line =~ /^content-length: (\d+)/i;
+    }
+    read($client, my $body, $length);
+    open(my $login, "<", "$logins/claude-me.json");
+    my $works = <$login> =~ /fresh/ && $body =~ /"model":"claude-/;
+    my $status = $works ? "200 OK" : "503 Unavailable";
+    print $client "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+}
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn the_wizard_accepts_a_subscription_only_with_a_login_that_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let sidecar = crate::cliproxyapi::exe_path();
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, SIDECAR).unwrap();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _stop = scopeguard::guard((), |_| crate::cliproxyapi::stop_sidecar().unwrap());
+
+        let keys = [detected("claude_sub", "oauth:claude-code")];
+        let options = build_provider_options(&keys);
+        let manual = options.len().to_string();
+        let choose = |answers: &[&str]| {
+            answer(answers);
+            let (option, _) = run_interactive_flow(&options, &keys).unwrap();
+            let logins = std::fs::read_to_string(home.path().join("count")).unwrap_or_default();
+            (option.id, logins.len())
+        };
+
+        let cancel = home.path().join("cancel");
+        std::fs::write(&cancel, "").unwrap();
+        assert_eq!(choose(&["1", &manual]), ("manual".into(), 1), "a cancelled login");
+        std::fs::remove_file(&cancel).unwrap();
+        assert_eq!(choose(&["1"]), ("claude_sub".into(), 2), "a new login");
+        assert_eq!(choose(&["1"]), ("claude_sub".into(), 2), "a login that works stays");
+        let login = crate::cliproxyapi::auth_dir().join("claude-me.json");
+        std::fs::write(login, r#"{"type": "claude", "token": "old"}"#).unwrap();
+        assert_eq!(choose(&["1"]), ("claude_sub".into(), 3), "a login that has expired");
     }
 
     #[test]
