@@ -76,6 +76,10 @@ fn run_interactive_flow(
             let key_choice = prompt_choice("Select key", provider_keys.len(), Some(0))?;
             provider_keys[key_choice].key.clone()
         };
+        if key.is_empty() {
+            eprintln!("\x1b[33mNo key entered. Choose again.\x1b[0m\n");
+            continue;
+        }
         return Ok((chosen, key));
     }
 }
@@ -372,6 +376,23 @@ while (my $client = $server->accept) {
         configure(&[], true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), content);
+    }
+
+    #[test]
+    #[serial]
+    fn the_wizard_does_not_accept_an_empty_key() {
+        let options = build_provider_options(&[]);
+        let manual = options.len().to_string();
+        let byok = options
+            .iter()
+            .position(|option| option.kind == ProviderKind::Byok)
+            .unwrap();
+        let byok = (byok + 1).to_string();
+        answer(&[&byok, "", &byok, "sk-1234"]);
+        assert_eq!(run_interactive_flow(&options, &[]).unwrap().1, "sk-1234");
+        answer(&[&byok, "", &manual]);
+        let (chosen, _) = run_interactive_flow(&options, &[]).unwrap();
+        assert_eq!(chosen.kind, ProviderKind::Manual);
     }
 
     #[test]
