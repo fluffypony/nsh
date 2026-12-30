@@ -15,7 +15,7 @@ pub(super) async fn handle_query_command(
     }
 
     if !super::daemon_runtime::ensure_daemon_ready(json)? {
-        return Ok(());
+        std::process::exit(1);
     }
 
     if crate::history_import::import_in_progress() {
@@ -72,12 +72,15 @@ pub(super) async fn handle_query_command(
     )
     .await;
     if let Err(ref error) = result
-        && error.to_string().contains("interrupted")
+        && error.to_string() == "interrupted"
     {
         eprint!("\x1b[?25h\x1b[0m");
         std::io::Write::flush(&mut std::io::stderr()).ok();
         std::process::exit(130);
     }
-    result?;
+    if let Err(error) = result {
+        eprintln!("\x1b[33mnsh: {error}\x1b[0m");
+        std::process::exit(1);
+    }
     Ok(())
 }

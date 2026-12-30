@@ -579,7 +579,6 @@ pub async fn handle_query(
 
 enum IterationDecision {
     Continue,
-    ReturnOk,
     Response(Message),
 }
 
@@ -673,11 +672,12 @@ async fn stream_iteration_response(
         Err(error) => {
             let msg = error.to_string();
             let is_retryable = crate::provider::chain::is_retryable_error(&error);
-            if msg.contains("401") || msg.contains("403") || msg.contains("Unauthorized") {
-                eprintln!(
-                    "\x1b[33mnsh: authentication error — check your API key: nsh config edit\x1b[0m"
+            let provider = &session.config.provider.default;
+            let display_msg = crate::util::truncate(&msg, 1000);
+            if matches!(error_status(&error), Some(401 | 403)) {
+                anyhow::bail!(
+                    "{provider} refused the request. Check your API key with `nsh config edit`: {display_msg}"
                 );
-                return Ok(IterationDecision::ReturnOk);
             }
             if is_retryable && iteration < max_iterations - 1 {
                 let backoff = std::time::Duration::from_secs(2u64.pow(iteration.min(4) as u32));
@@ -703,15 +703,9 @@ async fn stream_iteration_response(
                 }
             }
 
-            let display_msg = crate::util::truncate(&msg, 300);
-            eprintln!(
-                "\x1b[33mnsh: couldn't reach {}: {}\x1b[0m",
-                session.config.provider.default, display_msg
+            anyhow::bail!(
+                "the request to {provider} failed: {display_msg}\n  If this persists, report at: https://github.com/fluffypony/nsh/issues/new"
             );
-            eprintln!(
-                "  If this persists, report at: https://github.com/fluffypony/nsh/issues/new"
-            );
-            return Ok(IterationDecision::ReturnOk);
         }
     };
 
@@ -726,7 +720,7 @@ async fn stream_iteration_response(
     .await
     {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) if error.to_string().contains("interrupted") => {
+        Ok(Err(error)) if error.to_string() == "interrupted" => {
             eprintln!("\nnsh: interrupted");
             return Err(error);
         }
@@ -932,10 +926,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         .await?
         {
             IterationDecision::Continue => continue,
-            IterationDecision::ReturnOk => {
-                mcp_client.lock().await.shutdown().await;
-                return Ok(());
-            }
             IterationDecision::Response(response) => response,
         };
         let response =
@@ -1374,7 +1364,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
 
         if has_terminal_tool {
-            break;
+            loop_state.flush_deferred_chat_renders(session)?;
+            return Ok(());
         }
 
         if loop_state.abort_tool_loop {
@@ -1698,7 +1689,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 eprintln!("\x1b[2mnsh: model unable to produce tool calls after 5 attempts\x1b[0m");
                 messages.push(Message { role: Role::User, content: vec![ContentBlock::Text { text: "You have failed to produce tool calls multiple times. Use the 'chat' tool NOW to provide your best answer, or use 'command' to suggest a shell command. This is your last chance.".to_string() }] });
                 if loop_state.no_tool_call_streak >= 8 {
-                    break;
+                    anyhow::bail!("the model did not answer");
                 }
                 continue;
             }
@@ -1717,8 +1708,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
     }
 
     loop_state.flush_deferred_chat_renders(session)?;
-
-    Ok(())
+    anyhow::bail!("stopped after {max_iterations} steps, the limit in execution.max_tool_iterations")
 }
 
 /// Extract timeout from tool input, falling back to the tool-specific default.
@@ -2009,13 +1999,16 @@ mod query_loop_tests {
         QueryPromptState, QuerySession, QueryToolRuntime,
     };
     use crate::config::Config;
+    use crate::provider::openai_compat::{OpenAICompatProvider, OpenAICompatProviderConfig};
     use crate::provider::{
         ActiveProvider, ChatRequest, ContentBlock, LlmProvider, Message, Role, StreamEvent,
     };
+    use serde_json::json;
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct MockProvider {
         streams: Mutex<VecDeque<Vec<StreamEvent>>>,
@@ -2333,6 +2326,106 @@ mod query_loop_tests {
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].response_type, "chat");
         assert_eq!(conversations[0].response, "hello from tool");
+    }
+
+    /// One reply as a server sends it: text, tool calls as (name, arguments), finish reason.
+    fn reply(text: &str, calls: &[(&str, &str)], finish: &str) -> ResponseTemplate {
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                json!({
+                    "index": index,
+                    "id": uuid::Uuid::new_v4().to_string(),
+                    "function": {"name": name, "arguments": arguments},
+                })
+            })
+            .collect();
+        sse(&[json!({
+            "id": "gen-1",
+            "choices": [{
+                "delta": {"content": text, "tool_calls": calls},
+                "finish_reason": finish,
+            }],
+        })])
+    }
+
+    fn sse(chunks: &[serde_json::Value]) -> ResponseTemplate {
+        let body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        ResponseTemplate::new(200).set_body_raw(body + "data: [DONE]\n\n", "text/event-stream")
+    }
+
+    /// Runs one query against a server that gives these replies in order and then
+    /// repeats the last one. Returns the outcome and the requests it received.
+    async fn run_script(
+        db: &crate::db::Db,
+        replies: Vec<ResponseTemplate>,
+    ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+        let server = MockServer::start().await;
+        let replies = Mutex::new(VecDeque::from(replies));
+        Mock::given(wiremock::matchers::any())
+            .respond_with(move |_: &wiremock::Request| {
+                let mut replies = replies.lock().unwrap();
+                if replies.len() > 1 {
+                    replies.pop_front().unwrap()
+                } else {
+                    replies[0].clone()
+                }
+            })
+            .mount(&server)
+            .await;
+        db.create_session("s1", "tty0", "zsh", 1234).unwrap();
+        let mut config = Config::default();
+        config.execution.max_tool_iterations = 10;
+        let mut session = build_test_session(&config, db, "s1", vec![]);
+        session.opts.json_output = false;
+        session.opts.force_autorun = true;
+        session.display = streaming::StreamDisplay::new(&config.display, false);
+        session.llm.provider = ActiveProvider::new(
+            Box::new(
+                OpenAICompatProvider::new(OpenAICompatProviderConfig {
+                    api_key: zeroize::Zeroizing::new("key".into()),
+                    base_url: server.uri(),
+                    strip_provider_prefix: false,
+                    fallback_model: None,
+                    extra_headers: vec![],
+                    timeout_seconds: 10,
+                    debug_provider_name: "test".into(),
+                })
+                .unwrap(),
+            ),
+            None,
+        );
+        let result = run_agent_tool_loop(&mut session).await;
+        let requests = server.received_requests().await.unwrap();
+        (
+            result,
+            requests.iter().map(|r| r.body_json().unwrap()).collect(),
+        )
+    }
+
+    fn test_db() -> crate::db::Db {
+        crate::db::Db::open_in_memory().expect("in-memory db")
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_fails_the_query() {
+        for (status, text) in [(401, "no such key"), (400, "about 214031 tokens")] {
+            let error = ResponseTemplate::new(status).set_body_string(text);
+            let (result, _) = run_script(&test_db(), vec![error]).await;
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains(text), "{message}");
+            assert_eq!(message.contains("API key"), status == 401, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_that_reaches_the_step_limit_fails() {
+        let look = reply("", &[("list_directory", r#"{"path":"."}"#)], "tool_calls");
+        let (result, requests) = run_script(&test_db(), vec![look]).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("10 steps"), "{message}");
+        assert_eq!(requests.len(), 10);
     }
 }
 
