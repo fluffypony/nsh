@@ -182,7 +182,10 @@ fn install_repo_skill(request: &RepoInstallRequest) -> anyhow::Result<String> {
     let reset = "\x1b[0m";
 
     let already_existed = dest.exists();
-    eprintln!("{bold_yellow}Install skill from repo:{reset} {repo_url}");
+    eprintln!(
+        "{bold_yellow}Install skill from repo:{reset} {}",
+        crate::util::visible_line(&repo_url)
+    );
     eprintln!("{dim}Destination: {}{reset}", dest.display());
     if already_existed {
         eprintln!(
@@ -314,10 +317,13 @@ fn install_manual_skill(request: &ManualSkillRequest) -> anyhow::Result<String> 
     let dim = "\x1b[2m";
     let reset = "\x1b[0m";
 
-    eprintln!("{bold_yellow}Install skill:{reset} {}", request.name);
+    eprintln!(
+        "{bold_yellow}Install skill:{reset} {}",
+        crate::util::visible_line(&request.name)
+    );
     eprintln!("{dim}Path: {}{reset}", skill_path.display());
     eprintln!();
-    eprintln!("{cyan}{toml_content}{reset}");
+    eprintln!("{cyan}{}{reset}", crate::util::visible(&toml_content));
 
     if skill_path.exists() {
         eprintln!(

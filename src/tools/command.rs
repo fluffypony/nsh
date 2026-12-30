@@ -31,6 +31,12 @@ struct CommandRequest {
     risk_reason: Option<&'static str>,
 }
 
+impl CommandRequest {
+    fn shown(&self) -> String {
+        crate::util::visible(&self.command)
+    }
+}
+
 struct CommandExecutionPlan {
     auto_execute_pending: bool,
     should_execute_immediately: bool,
@@ -132,7 +138,7 @@ fn execute(
     }
 
     if matches!(request.risk, RiskLevel::Safe) && plan.auto_execute_pending && !json_output {
-        eprintln!("\x1b[2m  $ {}\x1b[0m", request.command);
+        eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
     }
 
     if plan.should_execute_immediately && request.pending {
@@ -214,7 +220,7 @@ fn build_command_request(
     }
     CommandRequest {
         command,
-        explanation: input["explanation"].as_str().unwrap_or("").to_string(),
+        explanation: crate::util::visible(input["explanation"].as_str().unwrap_or("")),
         pending: input["pending"].as_bool().unwrap_or(false),
         risk,
         risk_reason,
@@ -242,7 +248,7 @@ fn confirm_command_request(
                 .risk_reason
                 .unwrap_or("potentially destructive command");
             eprintln!("\x1b[1;31m⚠ DANGEROUS: {reason_str}\x1b[0m");
-            eprintln!("\x1b[1;31mCommand: {}\x1b[0m", request.command);
+            eprintln!("\x1b[1;31mCommand: {}\x1b[0m", request.shown());
             eprint!("\x1b[1;31mType 'yes' to proceed: \x1b[0m");
             let stdin_is_terminal = std::io::stdin().is_terminal();
             let input_line = match crate::tools::read_terminal_line_with(stdin_is_terminal, || {
@@ -302,10 +308,10 @@ fn emit_command_preview(request: &CommandRequest, json_output: bool) -> anyhow::
             if !request.explanation.is_empty() {
                 eprintln!("\x1b[2m  {}\x1b[0m", request.explanation);
             }
-            eprintln!("\x1b[2m  $ {}\x1b[0m", request.command);
+            eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
         }
         RiskLevel::Dangerous => {
-            display_command_preview(&request.command, &request.explanation, &request.risk);
+            display_command_preview(&request.shown(), &request.explanation, &request.risk);
             eprintln!("\x1b[2m  ↵ Enter to run · Edit first · Ctrl-C to cancel\x1b[0m");
         }
     }
@@ -347,7 +353,7 @@ fn plan_command_execution(
         || asks && {
             let safe = request.risk == RiskLevel::Safe;
             if safe {
-                eprintln!("\x1b[2m  $ {}\x1b[0m", request.command);
+                eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
             }
             let what = if request.pending {
                 "step now"

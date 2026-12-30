@@ -166,16 +166,7 @@ fn describe(request: &InstallMcpRequest, replaced: Option<&toml_edit::Item>) -> 
 
     let mut description = String::new();
     for line in lines {
-        description.push_str("  ");
-        for c in line.chars() {
-            // A control character could hide a part of the text from the user.
-            if c.is_control() {
-                description.extend(c.escape_default());
-            } else {
-                description.push(c);
-            }
-        }
-        description.push('\n');
+        description.push_str(&format!("  {}\n", crate::util::visible_line(line)));
     }
     description
 }

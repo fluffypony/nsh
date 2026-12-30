@@ -20,6 +20,31 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Writes everything that could hide or move text in the terminal as an escape, so that
+/// people see what they are asked to allow. Line breaks and tabs stay.
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c.to_string(),
+            // Control characters, and characters without a width or with a text direction
+            _ if c.is_control()
+                || matches!(c,
+                    '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0E}'
+                    | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E01EF}') =>
+            {
+                c.escape_unicode().to_string()
+            }
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+/// Like [`visible`], for a name or a path: a line break in it is shown as `\n`.
+pub fn visible_line(text: impl std::fmt::Display) -> String {
+    visible(&text.to_string()).replace('\n', "\\n")
+}
+
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let parse = |s: &str| -> Vec<u32> {
         s.split('.')
@@ -156,7 +181,21 @@ pub fn xml_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{compare_versions, levenshtein_distance, truncate, truncate_bytes};
+    use super::*;
+
+    #[test]
+    fn hidden_text_becomes_visible() {
+        let command = "touch hidden.txt #\r\u{1b}[2K  $ uname -a";
+        assert_eq!(
+            visible(command),
+            r"touch hidden.txt #\u{d}\u{1b}[2K  $ uname -a"
+        );
+        assert_eq!(visible("a\u{8}\u{202e}b\u{200b}"), r"a\u{8}\u{202e}b\u{200b}");
+        for ordinary in ["for f in *; do\n\techo \"$f\"\ndone", "Cafe\u{301} हिन्दी 日本 ✓️"] {
+            assert_eq!(visible(ordinary), ordinary);
+        }
+        assert_eq!(visible_line("a\nb"), r"a\nb");
+    }
 
     #[test]
     fn test_truncate_multibyte() {

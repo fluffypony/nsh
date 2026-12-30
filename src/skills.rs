@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::tools::ToolDefinition;
+use crate::util::visible_line as visible;
 
 static APPROVED_SKILLS: Mutex<Option<HashSet<SkillApprovalKey>>> = Mutex::new(None);
 
@@ -496,16 +497,6 @@ fn project_skill_approval_key(skill: &Skill) -> Option<SkillApprovalKey> {
     })
 }
 
-/// Writes the characters that could hide or move text in the terminal as escapes.
-fn visible(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\t' | '\'' | '"' | '\\' => c.to_string(),
-            _ => c.escape_debug().to_string(),
-        })
-        .collect()
-}
-
 /// Says what the user is asked to allow. It shows what `run_skill` will run, and says how
 /// much of a long script it leaves out.
 fn approval_text(skill: &Skill, scope: &Path) -> String {
@@ -525,7 +516,7 @@ fn approval_text(skill: &Skill, scope: &Path) -> String {
     let mut text = format!(
         "nsh: project skill '{}' from '{}' {action}",
         visible(&skill.name),
-        visible(&scope.to_string_lossy()),
+        visible(scope.display()),
     );
     for line in code.lines().take(MAX_LINES) {
         let shown: String = line.chars().take(MAX_LINE_CHARS).collect();
@@ -866,7 +857,7 @@ mod tests {
         let hidden = "rm x\r\u{1b}[2Kls \u{202e}\u{200b}\u{8}é";
         let mut skill = shell_skill(hidden);
         skill.name = "a\nb\u{1b}[1A".into();
-        let shown = r"rm x\r\u{1b}[2Kls \u{202e}\u{200b}\u{8}é";
+        let shown = r"rm x\u{d}\u{1b}[2Kls \u{202e}\u{200b}\u{8}é";
 
         let text = approval_text(&skill, Path::new("/p"));
         assert!(text.starts_with(r"nsh: project skill 'a\nb\u{1b}[1A' from"), "{text}");

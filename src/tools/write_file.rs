@@ -152,21 +152,38 @@ pub(crate) fn backup_to_trash(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 pub(crate) fn print_diff(old: &str, new: &str) {
-    let diff = similar::TextDiff::from_lines(old, new);
-    let mut printed = 0;
-    for change in diff.iter_all_changes() {
-        if printed >= 100 {
-            eprintln!("  ... (diff truncated)");
-            break;
+    eprint!("{}", diff_text(old, new));
+}
+
+/// The changed lines with three lines around them, and how much of a long diff is left out.
+fn diff_text(old: &str, new: &str) -> String {
+    const MAX_LINES: usize = 100;
+
+    // TextDiff::from_lines would also split at a lone carriage return and hide it.
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
+    let new: Vec<&str> = new.split_inclusive('\n').collect();
+    let diff = similar::TextDiff::from_slices(&old, &new);
+    let mut lines = Vec::new();
+    for (i, group) in diff.grouped_ops(3).iter().enumerate() {
+        if i > 0 {
+            lines.push("  ...".to_string());
         }
-        let (color, sign) = match change.tag() {
-            similar::ChangeTag::Delete => ("\x1b[31m", "- "),
-            similar::ChangeTag::Insert => ("\x1b[32m", "+ "),
-            similar::ChangeTag::Equal => ("\x1b[0m", "  "),
-        };
-        eprint!("{}{}{}\x1b[0m", color, sign, change);
-        printed += 1;
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let (color, sign) = match change.tag() {
+                similar::ChangeTag::Delete => ("\x1b[31m", "- "),
+                similar::ChangeTag::Insert => ("\x1b[32m", "+ "),
+                similar::ChangeTag::Equal => ("\x1b[0m", "  "),
+            };
+            let line = change.value().trim_end_matches(['\r', '\n']);
+            lines.push(format!("{color}{sign}{}\x1b[0m", crate::util::visible(line)));
+        }
     }
+    let left_out = lines.len().saturating_sub(MAX_LINES);
+    lines.truncate(MAX_LINES);
+    if left_out > 0 {
+        lines.push(format!("  ... ({left_out} more lines)"));
+    }
+    lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
 fn print_preview(content: &str) {
@@ -179,7 +196,7 @@ fn print_preview(content: &str) {
             eprintln!("  ... ({} more lines)", total - 50);
             break;
         }
-        eprintln!("{green}+ {line}{reset}");
+        eprintln!("{green}+ {}{reset}", crate::util::visible(line));
     }
 }
 
@@ -245,10 +262,10 @@ fn execute_asking(
     let reset = "\x1b[0m";
 
     if !reason.is_empty() {
-        eprintln!("{cyan_italic}{reason}{reset}");
+        eprintln!("{cyan_italic}{}{reset}", crate::util::visible(reason));
     }
 
-    eprintln!("{bold}File:{reset} {}", path.display());
+    eprintln!("{bold}File:{reset} {}", crate::util::visible_line(path.display()));
     eprintln!();
 
     let existing = if path.exists() {
@@ -319,6 +336,27 @@ mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn the_diff_shows_the_change_and_not_the_start_of_the_file() {
+        let old: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 200\n", "line 200\r\u{1b}[2Kls\n");
+
+        let diff = diff_text(&old, &new);
+
+        assert_eq!(diff.lines().count(), 8, "{diff}");
+        assert!(diff.contains("- line 200\x1b[0m\n"), "{diff}");
+        assert!(diff.contains(r"+ line 200\u{d}\u{1b}[2Kls"), "{diff}");
+        assert!(!diff.contains("line 196"), "{diff}");
+    }
+
+    #[test]
+    fn a_long_diff_says_how_much_it_leaves_out() {
+        let new: String = (1..=130).map(|i| format!("line {i}\n")).collect();
+        let diff = diff_text("", &new);
+        assert_eq!(diff.lines().count(), 101);
+        assert!(diff.ends_with("  ... (30 more lines)\n"), "{diff}");
+    }
 
     fn temp_home_env() -> (tempfile::TempDir, EnvVarGuard, EnvVarGuard, EnvVarGuard) {
         let home = tempfile::tempdir().unwrap();

@@ -74,13 +74,13 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
             }
 
             eprintln!("{bold_yellow}nsh config change:{reset}");
-            eprintln!("  Key: {key}");
+            eprintln!("  Key: {}", crate::util::visible_line(&key));
             if let Some(old) = &old_value {
                 eprintln!("  {red}Old: {old}{reset}");
             } else {
                 eprintln!("  {dim}(new key){reset}");
             }
-            eprintln!("  {green}New: {toml_value}{reset}");
+            eprintln!("  {green}New: {}{reset}", crate::util::visible(&toml_value.to_string()));
             if chain_updated {
                 eprintln!("  {green}Also moves it to the front of models.main{reset}");
             }
@@ -114,7 +114,7 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
             }
 
             eprintln!("{bold_yellow}nsh config removal:{reset}");
-            eprintln!("  {red}Remove key: {key}{reset}");
+            eprintln!("  {red}Remove key: {}{reset}", crate::util::visible_line(&key));
             eprintln!();
             if !crate::tools::prompt_tty_confirmation(&format!(
                 "{bold_yellow}Apply? [y/N]{reset} "

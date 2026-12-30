@@ -89,7 +89,7 @@ pub fn execute_outcome(
                     th.reset,
                     reason.unwrap_or("")
                 );
-                eprintln!("  $ {cmd}");
+                eprintln!("  $ {}", crate::util::visible(cmd));
                 eprint!("  {}Type 'yes' to proceed: {}", th.error, th.reset);
                 let _ = std::io::Write::flush(&mut std::io::stderr());
                 if !crate::tools::read_tty_yes_confirmation() {
@@ -104,7 +104,7 @@ pub fn execute_outcome(
                     "\n  {}⚡ Agent wants to run a background command:{}",
                     th.warning, th.reset
                 );
-                eprintln!("  $ {cmd}");
+                eprintln!("  $ {}", crate::util::visible(cmd));
                 eprint!("  {}Allow? [y/N]{} ", th.warning, th.reset);
                 let _ = std::io::Write::flush(&mut std::io::stderr());
                 if !crate::tools::read_tty_confirmation() {
@@ -115,7 +115,12 @@ pub fn execute_outcome(
             }
             crate::security::RiskLevel::Safe => {
                 let th = crate::tui::theme::current_theme();
-                eprintln!("\n  {}Agent wants to run:{} $ {}", th.dim, th.reset, cmd);
+                eprintln!(
+                    "\n  {}Agent wants to run:{} $ {}",
+                    th.dim,
+                    th.reset,
+                    crate::util::visible(cmd)
+                );
                 eprint!("  {}Allow? [Y/n]{} ", th.warning, th.reset);
                 let _ = std::io::Write::flush(&mut std::io::stderr());
                 if !crate::tools::read_tty_confirmation_default_yes() {

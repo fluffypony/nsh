@@ -76,8 +76,10 @@ pub fn validate_read_path_with_access(
                 if sensitive_file_access == SensitiveFileAccess::Ask {
                     let th = crate::tui::theme::current_theme();
                     eprintln!(
-                        "{}⚠ '{raw_path}' is in a sensitive directory{}",
-                        th.warning, th.reset
+                        "{}⚠ '{}' is in a sensitive directory{}",
+                        th.warning,
+                        crate::util::visible_line(raw_path),
+                        th.reset
                     );
                     eprint!("{}Allow access? [y/N]{} ", th.warning, th.reset);
                     let _ = std::io::Write::flush(&mut std::io::stderr());

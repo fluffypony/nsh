@@ -110,17 +110,18 @@ pub fn execute(
     let reset = "\x1b[0m";
 
     if !reason.is_empty() {
-        eprintln!("{cyan_italic}{reason}{reset}");
+        eprintln!("{cyan_italic}{}{reset}", crate::util::visible(reason));
     }
 
-    eprintln!("{dim}--- {}{reset}", path.display());
-    eprintln!("{dim}+++ {}{reset}", path.display());
+    let shown_path = crate::util::visible_line(path.display());
+    eprintln!("{dim}--- {shown_path}{reset}");
+    eprintln!("{dim}+++ {shown_path}{reset}");
 
     for line in search.lines() {
-        eprintln!("{red}-{line}{reset}");
+        eprintln!("{red}-{}{reset}", crate::util::visible(line));
     }
     for line in replace.lines() {
-        eprintln!("{green}+{line}{reset}");
+        eprintln!("{green}+{}{reset}", crate::util::visible(line));
     }
 
     if occurrences > 1 {
