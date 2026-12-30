@@ -483,7 +483,9 @@ if [[ -z "${NSH_SESSION_ID:-}" ]]; then
     nsh session start --session "$NSH_SESSION_ID" --tty "$NSH_TTY" --shell "zsh" --pid "$$" >/dev/null 2>&1 &!
 fi
 
-trap __nsh_cleanup EXIT
+# Not an EXIT trap: a reload runs inside __nsh_precmd, and zsh would run that trap when it returns
+add-zsh-hook -d zshexit __nsh_cleanup 2>/dev/null
+add-zsh-hook zshexit __nsh_cleanup
 
 # ── Post-init hook integrity check ──────────────────────
 for _nsh_fn in __nsh_preexec __nsh_precmd __nsh_check_pending; do

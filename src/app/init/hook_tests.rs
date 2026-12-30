@@ -585,6 +585,18 @@ fn bash_offers_a_suggestion_at_the_prompt() {
 }
 
 #[test]
+fn zsh_stays_in_its_session_after_a_reload() {
+    for program in installed("zsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.line_with_reload("true");
+        shell.line("true");
+        assert_eq!(shell.called("session end").len(), 0);
+        assert_eq!(shell.exit("exit 5"), Some(5));
+        assert_eq!(shell.called("session end").len(), 1);
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
