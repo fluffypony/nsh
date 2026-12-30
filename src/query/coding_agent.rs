@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use crate::config::{Config, SensitiveFileAccess};
 use crate::daemon_db::DbAccess;
 use crate::provider::chain;
-use crate::provider::{ActiveProvider, ChatRequest, ContentBlock, Message, Role, ToolChoice};
+use crate::provider::{
+    ActiveProvider, ChatRequest, ContentBlock, Message, ProviderError, Role, ToolChoice,
+    error_status,
+};
 use crate::tools::ToolDefinition;
 use crate::tools::patch_file::apply_patch_with_access;
 use crate::tools::runtime::path_access::validate_read_path_with_access;
@@ -276,10 +279,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                 reply.message
             }
             Err(e) => {
-                if e.to_string().contains("interrupted") {
-                    anyhow::bail!("interrupted");
-                }
-                if step == max_iterations || is_permanent_failure(&e) {
+                // Otherwise the user stopped the agent, or the model refused to answer.
+                let from_provider = e.is::<ProviderError>();
+                if step == max_iterations || !from_provider || is_permanent_failure(&e) {
                     return Err(e);
                 }
                 eprintln!("\x1b[33m⚠ Stream error: {e}\x1b[0m");
@@ -494,15 +496,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
 /// Whether the same request would fail again: every model of the chain refused it with a 4xx
 /// status. 408 and 429 pass with time.
 fn is_permanent_failure(error: &anyhow::Error) -> bool {
-    static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"API error \((?:\w+ )?(\d{3})\b").unwrap()
-    });
-    // The chain joins the failures of its models with " | "
-    error.to_string().split(" | ").all(|failure| {
-        STATUS.captures(failure).is_some_and(|found| {
-            found[1].starts_with('4') && !matches!(&found[1], "408" | "429")
-        })
-    })
+    error_status(error).is_some_and(|status| status / 100 == 4 && status != 408 && status != 429)
 }
 
 fn build_coding_system_prompt(
@@ -1332,26 +1326,30 @@ mod tests {
     }
 
     #[test]
-    fn test_only_a_refusal_by_every_model_is_permanent() {
-        let chain = |failures: &str| {
-            anyhow::anyhow!(
-                "All models in chain exhausted (attempted models: a, b). Failures: {failures}"
-            )
+    fn test_only_a_refused_request_is_permanent() {
+        let is_permanent = |status| {
+            let message = "API error 400".into();
+            is_permanent_failure(&ProviderError { status, message }.into())
         };
-        let refused = "a attempt 1: API error (primary 400 Bad Request): bad schema";
-        let unknown = "b attempt 1: Anthropic API error (404 Not Found): no such model";
-        assert!(is_permanent_failure(&chain(refused)));
-        assert!(is_permanent_failure(&chain(&format!("{refused} | {unknown}"))));
-        for other in [
-            "b attempt 1: API error (fallback 429 Too Many Requests): slow down",
-            "b attempt 1: API error (primary 408 Request Timeout): ",
-            "b attempt 2: API error (primary 503 Service Unavailable): code 400",
-            "b attempt 1: error sending request for url (http://localhost/v1)",
-        ] {
-            assert!(!is_permanent_failure(&chain(other)), "{other}");
-            let both = format!("{refused} | {other}");
-            assert!(!is_permanent_failure(&chain(&both)), "{both}");
+        for status in [400, 401, 404, 422] {
+            assert!(is_permanent(Some(status)), "{status}");
         }
+        for status in [None, Some(408), Some(429), Some(500), Some(503)] {
+            assert!(!is_permanent(status), "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_ends_when_the_model_refuses_to_answer() {
+        let event = json!({"choices": [{"delta": {}, "finish_reason": "content_filter"}]});
+        let refusal = ResponseTemplate::new(200)
+            .set_body_raw(format!("data: {event}\n\n"), "text/event-stream");
+
+        let (result, requests) = run_agent(vec![refusal]).await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("content filter"), "{error}");
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test]
