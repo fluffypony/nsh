@@ -150,39 +150,24 @@ impl Db {
         write!(out, "  Shell hooks... ")?;
         let shell = std::env::var("SHELL").unwrap_or_default();
         let shell_name = shell.rsplit('/').next().unwrap_or("");
-        let rc_path = match shell_name {
-            "zsh" => Some(dirs::home_dir().unwrap_or_default().join(".zshrc")),
-            "bash" => {
-                let bashrc = dirs::home_dir().unwrap_or_default().join(".bashrc");
-                let bash_profile = dirs::home_dir().unwrap_or_default().join(".bash_profile");
-                if bashrc.exists() {
-                    Some(bashrc)
-                } else if bash_profile.exists() {
-                    Some(bash_profile)
-                } else {
-                    Some(bashrc)
-                }
-            }
-            "fish" => Some(
-                dirs::config_dir()
-                    .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))
-                    .join("fish/conf.d/nsh.fish"),
-            ),
-            _ => None,
+        let rc_files: &[&str] = match shell_name {
+            "zsh" => &[".zshrc"],
+            "bash" => &[".bashrc", ".bash_profile", ".profile"],
+            // Also on macOS, which has its config folder elsewhere.
+            "fish" => &[".config/fish/conf.d/nsh.fish", ".config/fish/config.fish"],
+            _ => &[],
         };
-        if let Some(ref path) = rc_path {
-            if path.exists() {
-                let content = std::fs::read_to_string(path).unwrap_or_default();
-                if content.contains("nsh init") || content.contains("nsh wrap") {
-                    writeln!(out, "OK ({})", path.display())?;
-                } else {
-                    writeln!(out, "MISSING — nsh init not found in {}", path.display())?;
-                }
-            } else {
-                writeln!(out, "rc file not found: {}", path.display())?;
-            }
-        } else {
+        let home = dirs::home_dir().unwrap_or_default();
+        let has_nsh = rc_files.iter().map(|file| home.join(file)).find(|path| {
+            let content = std::fs::read_to_string(path).unwrap_or_default();
+            content.contains("nsh init") || content.contains("nsh wrap")
+        });
+        if let Some(path) = has_nsh {
+            writeln!(out, "OK ({})", path.display())?;
+        } else if rc_files.is_empty() {
             writeln!(out, "unknown shell: {shell_name}")?;
+        } else {
+            writeln!(out, "MISSING: no nsh init in ~/{}", rc_files.join(" or ~/"))?;
         }
 
         // 3. DB size report

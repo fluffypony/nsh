@@ -8349,6 +8349,34 @@ use rusqlite::params;
 
     #[test]
     #[serial_test::serial]
+    fn test_doctor_finds_the_start_line_of_each_shell() {
+        let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
+        let db = test_db();
+        let report = |shell: &str| {
+            let _shell = EnvVarGuard::set("SHELL", shell);
+            db.run_doctor(30, true, true, &crate::config::Config::default()).unwrap().text
+        };
+        std::fs::write(home.path().join(".bashrc"), "alias ll='ls -l'\n").unwrap();
+
+        for (shell, file) in [
+            ("/bin/zsh", ".zshrc"),
+            ("/bin/bash", ".bash_profile"),
+            ("/opt/homebrew/bin/fish", ".config/fish/conf.d/nsh.fish"),
+            ("/usr/bin/fish", ".config/fish/config.fish"),
+        ] {
+            assert!(report(shell).contains("Shell hooks... MISSING"), "{shell}");
+            let path = home.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "nsh init ... | source\n").unwrap();
+            let found = format!("Shell hooks... OK ({})", path.display());
+            assert!(report(shell).contains(&found), "{shell}");
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(report("/bin/tcsh").contains("unknown shell: tcsh"));
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_doctor_repairs_search_indexes_that_miss_rows() {
         let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
         let db = test_db();
