@@ -203,6 +203,10 @@ fn detect_shell_from_content(path: &Path) -> Shell {
             }
         }
     }
+    // Without EXTENDED_HISTORY, only the path shows that a file is from zsh.
+    if path.to_string_lossy().contains("zsh") {
+        return Shell::Zsh;
+    }
     Shell::Bash
 }
 
@@ -318,9 +322,22 @@ fn parse_bash(path: &Path, file_mtime: DateTime<Utc>) -> Vec<(String, DateTime<U
     results
 }
 
+/// zsh writes some bytes, which are common in UTF-8 text, as 0x83 and the byte XOR 0x20.
+fn unmetafy(bytes: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut bytes = bytes.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            0x83 => plain.extend(bytes.next().map(|next| next ^ 0x20)),
+            _ => plain.push(byte),
+        }
+    }
+    plain
+}
+
 fn parse_zsh(path: &Path, file_mtime: DateTime<Utc>) -> Vec<(String, DateTime<Utc>)> {
     let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+        Ok(b) => unmetafy(&b),
         Err(_) => return Vec::new(),
     };
     let content = String::from_utf8_lossy(&bytes);
@@ -372,24 +389,34 @@ fn parse_zsh_plain(content: &str, file_mtime: DateTime<Utc>) -> Vec<(String, Dat
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
     let mut results: Vec<(String, DateTime<Utc>)> = Vec::new();
+    let mut cmd = String::new();
 
     for (idx, line) in lines.iter().enumerate() {
-        if line.is_empty() {
+        cmd.push_str(line);
+        // zsh puts a backslash before each line break inside a command.
+        if cmd.ends_with('\\') && idx + 1 < total {
+            cmd.pop();
+            cmd.push('\n');
+            continue;
+        }
+        if cmd.is_empty() {
             continue;
         }
         let remaining = total.saturating_sub(idx + 1);
         let ts = file_mtime - chrono::Duration::seconds(remaining as i64);
-        results.push((line.to_string(), ts));
+        results.push((std::mem::take(&mut cmd), ts));
     }
 
     results
 }
 
 fn parse_fish(path: &Path, _file_mtime: DateTime<Utc>) -> Vec<(String, DateTime<Utc>)> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(s) => s,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(_) => return Vec::new(),
     };
+    let content = String::from_utf8_lossy(&bytes);
+    let escape = Regex::new(r"\\(\\|n)").unwrap();
 
     let mut results: Vec<(String, DateTime<Utc>)> = Vec::new();
     let mut current_cmd: Option<String> = None;
@@ -401,7 +428,10 @@ fn parse_fish(path: &Path, _file_mtime: DateTime<Utc>) -> Vec<(String, DateTime<
                 let ts = current_when.take().unwrap_or_else(Utc::now);
                 results.push((prev_cmd, ts));
             }
-            current_cmd = Some(cmd.to_string());
+            let cmd = escape.replace_all(cmd, |found: &regex::Captures| {
+                if &found[1] == "n" { "\n" } else { "\\" }
+            });
+            current_cmd = Some(cmd.into_owned());
             current_when = None;
         } else if let Some(rest) = line.trim_start().strip_prefix("when: ")
             && let Ok(ts_val) = rest.trim().parse::<i64>()
@@ -447,9 +477,9 @@ mod tests {
     use tempfile::NamedTempFile;
     use tempfile::TempDir;
 
-    fn write_temp(content: &str) -> NamedTempFile {
+    fn write_temp(content: impl AsRef<[u8]>) -> NamedTempFile {
         let mut f = NamedTempFile::new().unwrap();
-        f.write_all(content.as_bytes()).unwrap();
+        f.write_all(content.as_ref()).unwrap();
         f.flush().unwrap();
         f
     }
@@ -589,6 +619,72 @@ mod tests {
         let results = parse_fish(f.path(), fixed_mtime());
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, "pwd");
+    }
+
+    fn commands(entries: Vec<(String, DateTime<Utc>)>) -> Vec<String> {
+        entries.into_iter().map(|(command, _)| command).collect()
+    }
+
+    // The next two tests use the bytes that zsh 5.9 and fish 4.9 write for these commands.
+    #[test]
+    fn parse_zsh_restores_the_typed_commands() {
+        let entries: [&[u8]; 5] = [
+            b"cd ~/M\xc3\xbcller/\xc3\x83\x80-faire\n",
+            b"echo \xe6\xbc\x83\x82\xe5\xad\x83\xb7\xe3\x83\xa3\x83\xa6\xe3\x82\xb9\xe3\x83\xa3\x83\xa8\n",
+            b"for f in *.txt; do\\\n  wc -l \"$f\"\\\ndone\n",
+            b"echo one \\\\\n  two\n",
+            b"ls -la\n",
+        ];
+        let typed = [
+            "cd ~/Müller/à-faire",
+            "echo 漢字テスト",
+            "for f in *.txt; do\n  wc -l \"$f\"\ndone",
+            "echo one \\\n  two",
+            "ls -la",
+        ];
+
+        let plain = write_temp(entries.concat());
+        assert_eq!(commands(parse_zsh(plain.path(), fixed_mtime())), typed);
+
+        let extended = write_temp(
+            entries
+                .map(|entry| [b": 1798628901:0;", entry].concat())
+                .concat(),
+        );
+        assert_eq!(commands(parse_zsh(extended.path(), fixed_mtime())), typed);
+    }
+
+    #[test]
+    fn parse_fish_restores_the_typed_commands() {
+        let f = write_temp(
+            b"- cmd: grep \"\\\\.rs$\" files.txt\n  when: 1798628902\n\
+              - cmd: printf \"a\\\\nb\"\n  when: 1798628902\n\
+              - cmd: for i in 1 2\\n  echo $i\\nend\n  when: 1798628902\n\
+              - cmd: ls caf\xe9\n  when: 1798628902\n",
+        );
+        assert_eq!(
+            commands(parse_fish(f.path(), fixed_mtime())),
+            [
+                r#"grep "\.rs$" files.txt"#,
+                r#"printf "a\nb""#,
+                "for i in 1 2\n  echo $i\nend",
+                "ls caf\u{FFFD}",
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn discover_knows_an_exported_zsh_histfile() {
+        let home = temp_home();
+        let history = home.path().join(".zsh_history");
+        fs::write(&history, "ls\n").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let _histfile = EnvVarGuard::set("HISTFILE", &history);
+        let _xdg_data = EnvVarGuard::remove("XDG_DATA_HOME");
+
+        let files = discover_history_files();
+        assert_eq!(files, [(history.canonicalize().unwrap(), Shell::Zsh)]);
     }
 
     #[test]
