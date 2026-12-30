@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
+# Cargo writes the programs here, also when a cargo config names another folder.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 
 DEFAULT_TARGETS=(
   "aarch64-apple-darwin"
@@ -40,6 +42,7 @@ Options:
 
 Environment:
   NSH_BUILD_BACKEND        Same as --backend
+  CARGO_TARGET_DIR         Where cargo writes the programs (default: ./target)
 
 Artifacts (default packaging):
   dist/nsh-<target>.tar.gz
@@ -177,16 +180,16 @@ EOF_ERR
 
     local env_key
     env_key="$(target_env_key "${target}")"
-    echo "==> cargo build --release --target ${target} (CC=${cc})"
+    echo "==> cargo build --locked --release --target ${target} (CC=${cc})"
     env \
       "CC_${target}=${cc}" \
       "CARGO_TARGET_${env_key}_LINKER=${cc}" \
-      cargo build --release --target "${target}"
+      cargo build --locked --release --target "${target}"
     return
   fi
 
-  echo "==> cargo build --release --target ${target}"
-  cargo build --release --target "${target}"
+  echo "==> cargo build --locked --release --target ${target}"
+  cargo build --locked --release --target "${target}"
 }
 
 build_target() {
@@ -204,8 +207,8 @@ build_target() {
       ;;
     cross)
       have cross || error "backend 'cross' selected but 'cross' is not installed"
-      echo "==> cross build --release --target ${target}"
-      cross build --release --target "${target}"
+      echo "==> cross build --locked --release --target ${target}"
+      cross build --locked --release --target "${target}"
       ;;
     zigbuild)
       have cargo-zigbuild || error "backend 'zigbuild' selected but 'cargo-zigbuild' is not installed"
@@ -216,8 +219,8 @@ build_target() {
         riscv64gc-*-linux-gnu) zig_target="${target}.2.27" ;;
         *-linux-gnu) zig_target="${target}.2.17" ;;
       esac
-      echo "==> cargo zigbuild --release --target ${zig_target}"
-      cargo zigbuild --release --target "${zig_target}"
+      echo "==> cargo zigbuild --locked --release --target ${zig_target}"
+      cargo zigbuild --locked --release --target "${zig_target}"
       ;;
     *)
       error "unknown backend: ${chosen}"
@@ -234,8 +237,8 @@ package_target() {
   # Both binaries are built by cargo: shim (nsh) and core (nsh-core)
   local exe=""
   [[ "${target}" == *"windows"* ]] && exe=".exe"
-  local bin_shim="${ROOT_DIR}/target/${target}/release/nsh${exe}"
-  local bin_core="${ROOT_DIR}/target/${target}/release/nsh-core${exe}"
+  local bin_shim="${CARGO_TARGET_DIR}/${target}/release/nsh${exe}"
+  local bin_core="${CARGO_TARGET_DIR}/${target}/release/nsh-core${exe}"
   [[ -x "${bin_shim}" ]] || error "shim binary not found for ${target}: ${bin_shim}"
   [[ -x "${bin_core}" ]] || error "core binary not found for ${target}: ${bin_core}"
 
@@ -363,7 +366,7 @@ done
 
 if (( NO_PACKAGE )); then
   rm -f "${MANIFEST}"
-  echo "Done. Binaries are in target/<triple>/release/nsh"
+  echo "Done. Binaries are in ${CARGO_TARGET_DIR}/<triple>/release/nsh"
 else
   echo "Done. Artifacts in ${DIST_DIR}:"
   ls -1 "${DIST_DIR}" | sed 's/^/  - /'
