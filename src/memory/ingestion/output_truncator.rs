@@ -9,7 +9,7 @@ pub fn truncate_output(output: &str, exit_code: Option<i32>, budget_chars: usize
     let (head_count, tail_count) = if is_error { (30, 20) } else { (20, 10) };
 
     if lines.len() <= head_count + tail_count {
-        return output.to_string();
+        return crate::util::keep_ends(output, budget_chars);
     }
 
     let head: Vec<&str> = lines[..head_count].to_vec();
@@ -92,6 +92,14 @@ mod tests {
         let result = truncate_output(&output, Some(101), 2000);
         assert!(result.ends_with("\nerror: could not compile"), "{result}");
         assert!(result.len() <= 2100);
+    }
+
+    #[test]
+    fn one_very_long_line_is_cut_too() {
+        let output = format!("[{}]\nerror: no such key", "{\"id\": 1}, ".repeat(5000));
+        let result = truncate_output(&output, Some(1), 2000);
+        assert!(result.ends_with("\nerror: no such key"), "{result}");
+        assert!(result.len() <= 2100, "{} bytes", result.len());
     }
 
     #[test]
