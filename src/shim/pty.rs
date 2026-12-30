@@ -7,9 +7,10 @@
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{self, Termios};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::pump::{CaptureEngine, pump_loop};
+use crate::pump::{CaptureEngine, exit_code, pump_loop};
 
 static RESTORE_TERMIOS: OnceLock<(libc::c_int, Termios)> = OnceLock::new();
 static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
@@ -68,6 +69,9 @@ pub fn run_wrapped_shell(
         anyhow::bail!("exec failed (already wrapped): {err}");
     }
 
+    // Find the shell first. An error in the new terminal would vanish together with it
+    let shell_path = which::which(shell)
+        .map_err(|error| anyhow::anyhow!("cannot start the shell {shell}: {error}"))?;
     let pty = create_pty()?;
 
     // Save original terminal state
@@ -149,7 +153,9 @@ pub fn run_wrapped_shell(
         );
     }
     let argv0_cstr = std::ffi::CString::new(format!("-{basename}")).expect("valid shell name");
-    let shell_cstr = std::ffi::CString::new(shell.to_owned()).expect("valid shell path");
+    let shell_cstr =
+        std::ffi::CString::new(shell_path.as_os_str().as_bytes()).expect("valid shell path");
+    let exec_error = format!("nsh wrap error: cannot start the shell {shell}\n");
     const NSH_ENV_FILTER: &[&str] = &[
         "NSH_ORIG_TTY",
         "NSH_PTY_ACTIVE",
@@ -213,11 +219,12 @@ pub fn run_wrapped_shell(
 
             // SAFETY: post-fork child process. shell_cstr and argv0_cstr are
             // valid NUL-terminated CStrings; argv and env_ptrs are null-terminated
-            // pointer arrays. execve replaces the process image; _exit is the
+            // pointer arrays. execve replaces the process image; write and _exit are the
             // async-signal-safe fallback if exec fails.
             unsafe {
                 let argv = [argv0_cstr.as_ptr(), std::ptr::null()];
                 libc::execve(shell_cstr.as_ptr(), argv.as_ptr(), env_ptrs.as_ptr());
+                libc::write(2, exec_error.as_ptr().cast(), exec_error.len());
                 libc::_exit(127);
             }
         }
@@ -233,7 +240,7 @@ pub fn run_wrapped_shell(
 
             let pid = rustix::process::Pid::from_raw(child_pid).expect("invalid child pid");
 
-            pump_loop(
+            let mut code = pump_loop(
                 real_stdin,
                 real_stdout,
                 pty.master.as_fd(),
@@ -245,7 +252,17 @@ pub fn run_wrapped_shell(
             // Restore terminal
             termios::tcsetattr(real_stdin, termios::OptionalActions::Now, &original_termios).ok();
 
-            std::process::exit(0);
+            // The shell closes the terminal a moment before it ends. A shell that is still
+            // there because the real terminal was closed gets a hang-up now
+            drop(pty.master);
+            for _ in 0..1000 {
+                code = code.or_else(|| exit_code(pid));
+                if code.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            std::process::exit(code.unwrap_or(1));
         }
     }
 }
@@ -317,6 +334,84 @@ mod exec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not a test: the wrapper that `wrapped` starts in a terminal.
+    #[test]
+    #[ignore]
+    fn the_wrapper_itself() {
+        if let Ok(shell) = std::env::var("NSH_TEST_SHELL") {
+            run_wrapped_shell(&shell, &crate::shim::ShimWrapConfig::default(), None).unwrap();
+        }
+    }
+
+    /// Runs the wrapper in a terminal of its own and types `input`. Returns the exit code of
+    /// the wrapper and what the terminal showed.
+    fn wrapped(shell: &str, input: &str) -> (Option<i32>, String) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let terminal = create_pty().unwrap();
+        let mut wrapper = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "the_wrapper_itself"])
+            .env("NSH_TEST_SHELL", shell)
+            .env("HOME", home.path())
+            .env_remove("NSH_PTY_ACTIVE")
+            .stdin(terminal.slave.try_clone().unwrap())
+            .stdout(terminal.slave.try_clone().unwrap())
+            .stderr(terminal.slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        rustix::io::write(&terminal.master, input.as_bytes()).unwrap();
+
+        let start = Instant::now();
+        let mut shown = Vec::new();
+        loop {
+            let ended = wrapper.try_wait().unwrap();
+            let mut polled = [PollFd::new(&terminal.master, PollFlags::IN)];
+            let wait = Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
+            if poll(&mut polled, Some(&wait)).unwrap() > 0 {
+                let mut buf = [0; 4096];
+                let n = rustix::io::read(&terminal.master, &mut buf).unwrap();
+                shown.extend_from_slice(&buf[..n]);
+            } else if let Some(status) = ended {
+                return (status.code(), String::from_utf8_lossy(&shown).into_owned());
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                wrapper.kill().unwrap();
+                wrapper.wait().unwrap();
+                panic!("the wrapper goes on: {}", String::from_utf8_lossy(&shown));
+            }
+        }
+    }
+
+    #[test]
+    fn the_exit_code_of_the_shell_is_passed_on() {
+        assert_eq!(wrapped("/bin/sh", "exit 7\n").0, Some(7));
+        assert_eq!(wrapped("/bin/sh", "kill -9 $$\n").0, Some(128 + 9));
+        // The shell can be a bare name. What it left in the background does not matter
+        let input = "(while echo tick; do :; done) & exit 3\n";
+        assert_eq!(wrapped("sh", input).0, Some(3));
+    }
+
+    #[test]
+    fn a_shell_that_cannot_be_started_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken");
+        std::fs::write(&broken, "\x7fELF").unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for shell in ["/nonexistent/shell", broken.to_str().unwrap()] {
+            let (code, shown) = wrapped(shell, "");
+            assert_ne!(code, Some(0), "{shown}");
+            let error = format!("cannot start the shell {shell}");
+            assert!(shown.contains(&error), "{shown}");
+        }
+    }
 
     #[test]
     fn test_execvp_null_byte_in_command() {

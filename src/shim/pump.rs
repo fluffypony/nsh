@@ -786,13 +786,17 @@ fn write_all(fd: &BorrowedFd, mut data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The exit code of the shell once it has ended, and 128 + the signal when it was killed.
 #[cfg(unix)]
-fn child_exited(pid: rustix::process::Pid) -> bool {
+pub fn exit_code(pid: rustix::process::Pid) -> Option<i32> {
     match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
-        Ok(Some(_status)) => true,
-        Ok(None) => false,
-        Err(e) if e == rustix::io::Errno::INTR => false,
-        Err(_) => true,
+        Ok(Some((_, status))) => status
+            .exit_status()
+            .or_else(|| status.terminating_signal().map(|signal| 128 + signal)),
+        Ok(None) => None,
+        Err(e) if e == rustix::io::Errno::INTR => None,
+        // The system does not keep the code when it was told to ignore the end of children
+        Err(_) => Some(0),
     }
 }
 
@@ -879,7 +883,7 @@ pub fn pump_loop(
     wrap_config: &crate::shim::ShimWrapConfig,
     capture: Arc<Mutex<CaptureEngine>>,
     child_pid: rustix::process::Pid,
-) {
+) -> Option<i32> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use std::os::fd::AsRawFd;
 
@@ -981,6 +985,7 @@ pub fn pump_loop(
     // When to look next whether the shell has ended, and how often to read after that
     let mut shell_check = Instant::now();
     let mut reads_left: Option<u32> = None;
+    let mut code = None;
 
     loop {
         if winch_pending.swap(false, Ordering::Relaxed) {
@@ -1100,7 +1105,8 @@ pub fn pump_loop(
             Some(0) => break,
             Some(reads) => *reads -= 1,
             None if Instant::now() >= shell_check => {
-                reads_left = child_exited(child_pid).then_some(64);
+                code = exit_code(child_pid);
+                reads_left = code.map(|_| 64);
                 shell_check = Instant::now() + Duration::from_millis(100);
             }
             None => {}
@@ -1111,6 +1117,7 @@ pub fn pump_loop(
     let _ = std::fs::remove_file(&daemon_socket_path);
     let _ = std::fs::remove_file(&pid_path);
     let _ = std::fs::remove_file(&scrollback_path);
+    code
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1932,8 +1939,12 @@ mod tests {
         })
     }
 
-    /// Runs the pump for `shell` until it ends, and returns what the terminal showed.
-    fn pumped(master: std::os::fd::OwnedFd, shell: std::process::Child) -> Option<String> {
+    /// Runs the pump for `shell` until it ends. Returns the exit code, if the pump knows it,
+    /// and what the terminal showed.
+    fn pumped(
+        master: std::os::fd::OwnedFd,
+        shell: std::process::Child,
+    ) -> Option<(Option<i32>, String)> {
         use std::io::{Read, Seek};
         use std::os::fd::AsFd;
 
@@ -1944,7 +1955,7 @@ mod tests {
         let stdout = terminal.try_clone().unwrap();
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            pump_loop(
+            let code = pump_loop(
                 stdin.as_fd(),
                 stdout.as_fd(),
                 master.as_fd(),
@@ -1952,14 +1963,14 @@ mod tests {
                 Arc::new(Mutex::new(engine_with_earlier_output(0))),
                 rustix::process::Pid::from_child(&shell),
             );
-            ended.send(()).unwrap();
+            ended.send(code).unwrap();
         });
-        end.recv_timeout(Duration::from_secs(20)).ok()?;
+        let code = end.recv_timeout(Duration::from_secs(20)).ok()?;
 
         let mut shown = Vec::new();
         terminal.rewind().unwrap();
         terminal.read_to_end(&mut shown).unwrap();
-        Some(String::from_utf8_lossy(&shown).into_owned())
+        Some((code, String::from_utf8_lossy(&shown).into_owned()))
     }
 
     fn shell(script: &str, terminal: std::os::fd::OwnedFd) -> std::process::Child {
@@ -2042,7 +2053,7 @@ mod tests {
     fn the_pump_ends_with_the_shell() {
         let pty = crate::pty::create_pty().unwrap();
         let script = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo line $i; done";
-        let shown = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
+        let (_, shown) = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
         // macOS throws away what was not read when the last program closes the terminal
         assert!(cfg!(target_os = "macos") || shown.ends_with("line 3000\r\n"));
     }
@@ -2056,9 +2067,10 @@ mod tests {
             let terminal = pty.slave.try_clone().unwrap();
             std::thread::spawn(move || while rustix::io::write(&terminal, b"tick\n").is_ok() {});
         }
-        let script = "sleep 0.3; echo last words";
-        let shown = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
+        let script = "sleep 0.3; echo last words; exit 7";
+        let (code, shown) = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
         assert!(shown.contains("last words"));
+        assert_eq!(code, Some(7));
     }
 
     // A client that writes late and reads slowly gets the whole reply, although the
