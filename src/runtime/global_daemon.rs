@@ -1009,15 +1009,17 @@ fn run_write_thread(
         }
 
         for cmd in batch {
-            let resp = execute_write(
-                &db,
-                cmd.request,
-                &memory,
-                &memory_task_tracker,
-                &memory_tx,
-                &queue_guards,
-                &mut session_project_roots,
-            );
+            let resp = answer_or_report_panic(|| {
+                execute_write(
+                    &db,
+                    cmd.request,
+                    &memory,
+                    &memory_task_tracker,
+                    &memory_tx,
+                    &queue_guards,
+                    &mut session_project_roots,
+                )
+            });
             let _ = cmd.reply.send(resp);
         }
     }
@@ -1912,33 +1914,28 @@ fn run_read_thread(
     memory_task_tracker: MemoryTaskTracker,
 ) {
     loop {
-        let cmd = loop {
-            let maybe = {
-                let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                guard.try_recv()
-            };
-            match maybe {
-                Ok(cmd) => break cmd,
-                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
+        // One reader waits for a request, and the others wait for the lock.
+        let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        let Ok(ReadCommand { request, reply }) = next else {
+            return;
         };
-        let ReadCommand { request, reply } = cmd;
-        // There are only a few readers, so one bad row must not end a reader.
-        let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reply.send(answer_or_report_panic(|| {
             execute_read(&db, &memory, &memory_task_tracker, request)
-        }))
-        .unwrap_or_else(|panic| {
-            let reason = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown reason");
-            log_daemon("server.read.panic", reason);
-            DaemonResponse::error("internal error in the daemon")
-        });
-        let _ = reply.send(resp);
+        }));
     }
+}
+
+/// There is one writer and there are only a few readers, so one bad row must not end them.
+fn answer_or_report_panic(answer: impl FnOnce() -> DaemonResponse) -> DaemonResponse {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        log_daemon("server.request.panic", reason);
+        DaemonResponse::error("internal error in the daemon")
+    })
 }
 
 fn execute_read(
