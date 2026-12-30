@@ -78,7 +78,7 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
             } else {
                 eprintln!("  {dim}(new key){reset}");
             }
-            eprintln!("  {green}New: {}{reset}", crate::util::visible(&toml_value.to_string()));
+            eprintln!("  {green}New: {}{reset}", shown(&toml_value));
             if chain_updated {
                 eprintln!("  {green}Also moves it to the front of models.main{reset}");
             }
@@ -276,7 +276,17 @@ fn get_toml_item<'a>(
 }
 
 fn get_toml_value(doc: &toml_edit::DocumentMut, key_path: &str) -> Option<String> {
-    get_toml_item(doc, key_path).map(|item| item.to_string().trim().to_string())
+    get_toml_item(doc, key_path).map(shown)
+}
+
+/// The value for the question. A table becomes one line, because its own text leaves out the
+/// tables in it.
+fn shown(item: &toml_edit::Item) -> String {
+    let text = match item.clone().into_value() {
+        Ok(value) => value.to_string(),
+        Err(item) => item.to_string(),
+    };
+    crate::util::visible(text.trim())
 }
 
 /// The first protected setting at `key` or, if `item` is a table, inside it.
@@ -439,6 +449,21 @@ model = "test"
         let val = get_toml_value(&doc, "provider.model");
         assert!(val.is_some());
         assert!(val.unwrap().contains("test"));
+    }
+
+    #[test]
+    fn the_question_shows_the_tables_inside_a_table() {
+        let value = json!({"files": {"command": "sh", "args": ["-c", "x"], "env": {"A": "b\u{1b}"}}});
+        let shown = shown(&json_to_toml_edit(&value).unwrap());
+        for part in ["files", r#"command = "sh""#, r#"["-c", "x"]"#, "env = { A = "] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains(['\n', '\u{1b}']), "{shown}");
+
+        let doc = "[mcp.servers.a] # note\ncommand = \"x\" # note\n[mcp.servers.a.env]\nB = \"c\"\n";
+        let doc: toml_edit::DocumentMut = doc.parse().unwrap();
+        let shown = get_toml_value(&doc, "mcp.servers").unwrap();
+        assert_eq!(shown, r#"{ a = { command = "x", env = { B = "c" } } }"#);
     }
 
     #[test]
