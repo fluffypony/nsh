@@ -6,7 +6,6 @@ INSTALL_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
 SUPPORTED_PREBUILT_TARGETS=(
     "aarch64-apple-darwin"
     "x86_64-apple-darwin"
-    "i686-unknown-freebsd"
     "x86_64-unknown-freebsd"
     "i686-unknown-linux-gnu"
     "aarch64-unknown-linux-gnu"
