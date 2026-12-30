@@ -300,10 +300,6 @@ impl<'a> QuerySession<'a> {
             response_format: None,
         }
     }
-
-    fn render_chat_response(&self, response: &str) -> anyhow::Result<()> {
-        tools::chat::render_response(response, self.display.json_output_enabled())
-    }
 }
 
 /// Providers refuse a higher limit to some accounts.
@@ -319,7 +315,6 @@ struct QueryLoopState {
     warned_of_limit: bool,
     /// The user has ended the query, so the next reply is the last one.
     last_reply: bool,
-    deferred_chat_renders: Vec<String>,
     answer_saved: bool,
     repeat_guard: RepeatGuard,
     abort_tool_loop: bool,
@@ -338,7 +333,6 @@ impl QueryLoopState {
             ),
             warned_of_limit: false,
             last_reply: false,
-            deferred_chat_renders: Vec::new(),
             answer_saved: false,
             repeat_guard: RepeatGuard::default(),
             abort_tool_loop: false,
@@ -346,13 +340,6 @@ impl QueryLoopState {
             failures_in_a_row: 0,
             cut_replies: 0,
         }
-    }
-
-    fn flush_deferred_chat_renders(&mut self, session: &QuerySession<'_>) -> anyhow::Result<()> {
-        for response in self.deferred_chat_renders.drain(..) {
-            session.render_chat_response(&response)?;
-        }
-        Ok(())
     }
 }
 
@@ -896,7 +883,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         eprintln!("\x1b[2mnsh: thinking mode has no effect for {model}\x1b[0m");
     }
     for _ in 0..max_iterations {
-        loop_state.flush_deferred_chat_renders(session)?;
         if loop_state.last_reply {
             return Ok(());
         }
@@ -1071,11 +1057,9 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         }
                     },
                     "chat" => {
-                        let chat_ctx = public_tool_ctx.with_render_output(false);
+                        let chat_ctx = public_tool_ctx.with_render_output(true);
                         tools::chat::invoke(input, &chat_ctx)?;
                         loop_state.answer_saved = true;
-                        let response = input["response"].as_str().unwrap_or("").to_string();
-                        loop_state.deferred_chat_renders.push(response);
                         push_wrapped_tool_result(
                             &mut tool_results,
                             id.clone(),
@@ -1727,7 +1711,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             for (id, _) in &done_calls {
                 tool_results.log(id, false);
             }
-            loop_state.flush_deferred_chat_renders(session)?;
             if !loop_state.answer_saved {
                 // The next question can refer to what the user saw
                 let text = message_text_content(&response);
@@ -1745,7 +1728,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             return Ok(());
         }
         if has_terminal_tool {
-            loop_state.flush_deferred_chat_renders(session)?;
             return Ok(());
         }
         for (id, _) in done_calls {
@@ -1778,7 +1760,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
     }
 
-    loop_state.flush_deferred_chat_renders(session)?;
     anyhow::bail!("stopped after {max_iterations} steps, the limit in execution.max_tool_iterations")
 }
 
@@ -2458,6 +2439,26 @@ mod query_loop_tests {
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].response_type, "chat");
         assert_eq!(conversations[0].response, "hello from tool");
+    }
+
+    #[tokio::test]
+    async fn the_text_of_a_chat_is_shown_before_the_next_call() {
+        let config = Config::default();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let calls = [
+            ("chat", json!({"response": "Two folders are empty."})),
+            ("command", json!({"command": "echo hi", "explanation": "x", "pending": true})),
+        ];
+        let streams = vec![tool_events(&calls), done_tool_events("finished")];
+        let mut session = build_test_session(&config, &db, "s1", streams);
+        session.opts.force_autorun = true;
+        run_agent_tool_loop(&mut session).await.unwrap();
+
+        let mut shown = crate::json_display::TEST_EVENTS.take();
+        shown.retain(|event| event["type"] == "chat" || event["type"] == "command");
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!(shown[0]["response"], "Two folders are empty.");
+        assert_eq!(shown[1]["command"], "echo hi");
     }
 
     /// One reply as a server sends it: text, tool calls as (name, arguments), finish reason.

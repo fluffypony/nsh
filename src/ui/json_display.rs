@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static JSON_MODE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// What `emit` got on this thread.
+    pub(crate) static TEST_EVENTS: std::cell::RefCell<Vec<serde_json::Value>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// From now on stdout is for events, and stderr gets text without terminal codes.
 pub fn turn_on() {
     JSON_MODE.store(true, Ordering::Relaxed);
@@ -15,6 +22,8 @@ pub fn is_on() -> bool {
 
 /// Writes one event as a line on stdout.
 pub fn emit(event: &serde_json::Value) {
+    #[cfg(test)]
+    TEST_EVENTS.with_borrow_mut(|events| events.push(event.clone()));
     // The reader can stop early, like `head` does.
     let _ = writeln!(std::io::stdout(), "{event}");
 }

@@ -2,7 +2,7 @@ use crate::daemon_db::DbAccess;
 use crate::tools::{ToolInvocationContext, ToolInvocationResult};
 use std::io::Write;
 
-pub fn render_response(response: &str, json_output: bool) -> anyhow::Result<()> {
+fn render_response(response: &str, json_output: bool) -> anyhow::Result<()> {
     if json_output {
         crate::json_display::emit(&serde_json::json!({
             "type": "chat",
