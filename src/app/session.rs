@@ -99,18 +99,14 @@ pub(super) fn handle_session_command(action: SessionAction) -> anyhow::Result<()
 
 pub(super) fn handle_reset_command() -> anyhow::Result<()> {
     let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());
-    match send_to_global_or_fallback(&crate::daemon::DaemonRequest::ClearConversations {
+    let request = crate::daemon::DaemonRequest::ClearConversations {
         session: session_id,
         caller: crate::daemon::current_caller_context(),
-    }) {
-        Ok(crate::daemon::DaemonResponse::Error { message }) => {
-            eprintln!("nsh: failed to clear conversations: {message}");
-        }
-        _ => {
-            // Ok response or daemon not available (no-op) — both are fine
-            eprintln!("nsh: conversation context cleared");
-        }
-    }
+    };
+    // The conversations are in the database, so this starts the daemon if it does not run.
+    optional_global_daemon_payload::<serde_json::Value>(&request)
+        .map_err(|error| anyhow::anyhow!("failed to clear conversations: {error}"))?;
+    eprintln!("nsh: conversation context cleared");
     Ok(())
 }
 
@@ -124,4 +120,29 @@ pub(super) fn handle_redact_next_command() -> anyhow::Result<()> {
     std::fs::write(&flag_path, "")?;
     eprintln!("nsh: next command output will not be captured");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::daemon::{DaemonRequest, DaemonResponse};
+
+    #[test]
+    #[serial_test::serial]
+    fn reset_succeeds_only_if_the_daemon_clears_the_conversations() {
+        for (reply, cleared) in [
+            (DaemonResponse::ok(), true),
+            (DaemonResponse::error("database is locked"), false),
+        ] {
+            let _home = crate::test_support::temp_home();
+            let requests = crate::test_support::fake_global_daemon(reply);
+
+            assert_eq!(super::handle_reset_command().is_ok(), cleared);
+
+            assert!(
+                requests
+                    .try_iter()
+                    .any(|request| matches!(request, DaemonRequest::ClearConversations { .. }))
+            );
+        }
+    }
 }
