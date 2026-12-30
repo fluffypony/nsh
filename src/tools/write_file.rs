@@ -305,9 +305,11 @@ fn execute_asking(
         }
     }
 
+    let mut outcome = "File written successfully.".to_string();
     if existing.is_some() {
         let backup = backup_to_trash(&path)?;
         eprintln!("  Backup: {}", backup.display());
+        outcome.push_str(&format!(" Backup of the old file: {}", backup.display()));
     }
 
     if let Some(parent) = path.parent() {
@@ -340,7 +342,7 @@ fn execute_asking(
         },
     )?;
 
-    Ok(ToolInvocationOutcome::success("File written successfully."))
+    Ok(ToolInvocationOutcome::success(outcome))
 }
 
 #[cfg(test)]
@@ -881,9 +883,12 @@ mod tests {
         assert_eq!(declined.into_parts(), ("Write declined by user.".to_string(), true));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
 
-        let written = execute_asking(&input, &ctx, |_| Ok(true)).unwrap();
-        assert_eq!(written.into_parts(), ("File written successfully.".to_string(), false));
+        let (outcome, is_error) = execute_asking(&input, &ctx, |_| Ok(true)).unwrap().into_parts();
+        assert!(!is_error);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        // The model can undo it
+        let backup = outcome.split_once("Backup of the old file: ").unwrap().1;
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "original");
     }
 
     #[test]

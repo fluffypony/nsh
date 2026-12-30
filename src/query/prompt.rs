@@ -154,8 +154,8 @@ Make the default_response a reasonable, conservative choice.
 ## Self-Healing and Recovery
 - If a file edit (write_file/patch_file) or a destructive command breaks the system
   or causes test failures, do not just "fix forward" by blindly editing again.
-  You can restore from the backup path (e.g. /tmp/nsh-backup-...) that was printed
-  in the tool's output, then devise a new approach.
+  You can restore the old file from the backup path in the tool's result, then devise
+  a new approach.
 - If you have failed with the same tool 3+ times, switch to a COMPLETELY different
   tool or approach.
 

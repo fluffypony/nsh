@@ -190,7 +190,10 @@ pub fn execute(
         },
     )?;
 
-    Ok(ToolInvocationOutcome::success("Patch applied successfully."))
+    Ok(ToolInvocationOutcome::success(format!(
+        "Patch applied successfully. Backup of the old file: {}",
+        backup.display()
+    )))
 }
 
 #[cfg(test)]
