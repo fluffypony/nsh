@@ -718,7 +718,7 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     // npm registry credentials in .npmrc
     SecretPattern {
         id: "npm-registry-auth",
-        pattern: r#"(?im)(?:_authToken|(?:^|:)_auth)\s*=\s*['"]?(?P<secret>[a-z0-9+/=_-]{8,})(?:['"\s]|$)"#,
+        pattern: r#"(?im)(?:_authToken|(?:^|:)_auth)\s*=\s*['"]?(?P<secret>[a-z0-9+/=_-]{8,})(?:['"`\s\\]|$)"#,
         keywords: &["_auth"],
         case_insensitive: true,
     },
@@ -761,19 +761,19 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     // `regex` crate rejects; `is_generic_false_positive` holds those rules instead.
     SecretPattern {
         id: "api-key",
-        pattern: r#"(?i)api[-_](?:key|token)(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/_-]{6,128})(?:['"\s;,\]})]|$)"#,
+        pattern: r#"(?i)api[-_](?:key|token)(?P<suffix>[a-z0-9_ .,-]{0,25})\\?['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*\\?['"]?)(?P<secret>[a-z0-9+/_-]{6,128})(?:['"`\s;,\]})\\]|$)"#,
         keywords: &["api-key", "api_key", "api-token", "api_token"],
         case_insensitive: true,
     },
     SecretPattern {
         id: "webhook-secret",
-        pattern: r#"(?i)webhook[-_]secret(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"\s;,\]})]|$)"#,
+        pattern: r#"(?i)webhook[-_]secret(?P<suffix>[a-z0-9_ .,-]{0,25})\\?['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*\\?['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"`\s;,\]})\\]|$)"#,
         keywords: &["webhook-secret", "webhook_secret"],
         case_insensitive: true,
     },
     SecretPattern {
         id: "password",
-        pattern: r#"(?i)password(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"\s;,\]})]|$)"#,
+        pattern: r#"(?i)password(?P<suffix>[a-z0-9_ .,-]{0,25})\\?['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*\\?['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"`\s;,\]})\\]|$)"#,
         keywords: &["password"],
         case_insensitive: true,
     },
@@ -781,7 +781,7 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     // mostly ordinary variables, and `PASS: name` is the output of a test.
     SecretPattern {
         id: "secret-variable",
-        pattern: r#"\b(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS)(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"\s;,]|$)"#,
+        pattern: r#"\b(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS)(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"`\s;,\\]|$)"#,
         keywords: &["SECRET", "TOKEN", "PASS"],
         case_insensitive: false,
     },
@@ -1155,6 +1155,32 @@ mod tests {
             let output = redact_secrets(&text, &test_config());
             if samples::leak(&output, secret).is_some() {
                 leaks.push(output);
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
+    }
+
+    #[test]
+    fn a_secret_at_the_end_of_a_quoted_text_is_redacted() {
+        let mut samples = samples::all();
+        for (name, secret) in [
+            ("export STRIPE_API_KEY=", "a8f5f167f44f4964e6c9"),
+            ("export DB_PASSWORD=", "hunter22"),
+            ("webhook_secret=", "9f8e7d6c5b4a"),
+            (r#"curl -d "{\"password\": \""#, "hunter22"),
+        ] {
+            samples.push((format!("{name}{secret}"), secret));
+        }
+        let mut leaks = Vec::new();
+        for (text, secret) in samples {
+            for text in [
+                format!("Ran `{text}` (exit 0, no output)"),
+                format!(r#"{{"output":"{text}\nnext line"}}"#),
+            ] {
+                let output = redact_secrets(&text, &test_config());
+                if samples::leak(&output, secret).is_some() {
+                    leaks.push(output);
+                }
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
