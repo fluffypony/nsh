@@ -16,8 +16,9 @@ if not set -q NSH_PTY_ACTIVE; and not set -q NSH_NO_WRAP
         if not set -q NSH_WRAP_SESSION_ID
             set -gx NSH_WRAP_SESSION_ID "__SESSION_ID__"
         end
-        # Wrap this shell, not $SHELL
-        exec nsh wrap --shell (status fish-path) <&1
+        # Wrap this shell, not $SHELL. The new one must read the same start-up files.
+        status is-login; or set -l _nsh_login --no-login
+        exec nsh wrap --shell (status fish-path) $_nsh_login <&1
     end
 end
 

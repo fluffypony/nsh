@@ -12,7 +12,10 @@ if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" && -t 0 && -t 1 ]]; then
     _nsh_shell="$ZSH_ARGZERO"
     [[ "$_nsh_shell" == -* ]] && _nsh_shell="$SHELL"
     [[ "$_nsh_shell" == /* && "${_nsh_shell:t}" == *zsh* ]] || _nsh_shell="${commands[zsh]}"
-    exec nsh wrap ${_nsh_shell:+--shell} $_nsh_shell
+    # The wrapped shell must read the same start-up files as this one
+    _nsh_login=--no-login
+    [[ -o login ]] && _nsh_login=""
+    exec nsh wrap ${_nsh_shell:+--shell} $_nsh_shell ${_nsh_shell:+$_nsh_login}
     return 0
 fi
 

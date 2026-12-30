@@ -32,6 +32,7 @@ case "$1 $2 $3" in
     "session last-cwd "*) echo "$HOME/last" ;;
     "parse-pending-json "*) cat "$HOME/$2" ;;
     "redact-next "*) : > "$HOME/.nsh/redact_next_test" ;;
+    "query -- fail") echo "no answer"; exit 5 ;;
     "query "*) echo "an answer" ;;
 esac
 "#;
@@ -140,6 +141,7 @@ impl Shell {
         };
         termios::tcsetwinsize(&pty.master, size).unwrap();
         match command.get_program().to_str().unwrap().rsplit('/').next() {
+            _ if command.get_args().len() > 0 => &mut command,
             Some("bash") => {
                 let file = home.path().join(".bashrc");
                 command
@@ -264,6 +266,13 @@ impl Shell {
         None
     }
 
+    /// The words of the call that wraps the shell
+    fn wrap_call(&mut self) -> Vec<String> {
+        self.wait("wrapper", |shell| !shell.called("wrap").is_empty());
+        let mut calls = self.calls().into_iter();
+        calls.find(|call| call[0] == "wrap").unwrap()
+    }
+
     fn screen(&self) -> String {
         self.display.screen().contents()
     }
@@ -339,12 +348,9 @@ fn every_shell_wraps_itself() {
             let (home, mut command) = prepare(&program, "", "");
             command.env_remove("NSH_NO_WRAP").env("SHELL", "/bin/sh");
             let mut shell = Shell::spawn((home, command));
-            shell.wait("wrapper", |shell| !shell.called("wrap").is_empty());
-            let wrap = shell.calls().into_iter().find(|call| call[0] == "wrap");
-            let [_, option, path] = &wrap.unwrap()[..] else {
-                panic!("{name}: no shell for nsh wrap");
-            };
-            assert_eq!(option, "--shell");
+            let wrap = shell.wrap_call();
+            assert_eq!(wrap[1], "--shell");
+            let path = &wrap[2];
             if name == "pwsh" {
                 // The pwsh of Homebrew is a script that starts the real one
                 assert!(path.starts_with('/') && path.ends_with("/pwsh"), "{path}");
@@ -353,7 +359,43 @@ fn every_shell_wraps_itself() {
                     Path::new(path).canonicalize().ok(),
                     program.canonicalize().ok()
                 );
+                assert_eq!(wrap[3..], ["--no-login"], "{name}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_login_shell_stays_one_in_the_wrapper() {
+    for name in ["bash", "zsh", "fish"] {
+        for program in installed(name) {
+            // The system's files for login shells can put other folders in front
+            let path = match name {
+                "fish" => "set -gx PATH ~/bin $PATH",
+                _ => "PATH=~/bin:$PATH",
+            };
+            let (home, mut command) = prepare(&program, path, "");
+            if name == "bash" {
+                let [file, login_file] = [".bashrc", ".bash_profile"].map(|f| home.path().join(f));
+                std::fs::rename(file, login_file).unwrap();
+            }
+            command.env_remove("NSH_NO_WRAP").args(["-l", "-i"]);
+            let mut shell = Shell::spawn((home, command));
+            assert_eq!(shell.wrap_call().len(), 3, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_query_gives_no_hint() {
+    for name in ["bash", "zsh", "fish"] {
+        for program in installed(name) {
+            let mut shell = Shell::open(&program, "", "");
+            let output = shell.line("? fail");
+            assert!(output.contains("no answer"), "{name}: {output}");
+            assert!(!output.contains("command exited"), "{name}: {output}");
+            let output = shell.line("sh -c 'exit 4'");
+            assert!(output.contains("command exited 4"), "{name}: {output}");
         }
     }
 }

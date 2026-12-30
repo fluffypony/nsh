@@ -12,7 +12,10 @@ if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" ]] && [[ -t 0 && -t 1 ]]
     for _nsh_shell in "$BASH" "${SHELL:-}" "$(type -P bash)"; do
         [[ "${_nsh_shell##*/}" == *bash* ]] && break
     done
-    exec nsh wrap ${_nsh_shell:+--shell "$_nsh_shell"}
+    # The wrapped shell must read the same start-up files as this one
+    _nsh_login=--no-login
+    shopt -q login_shell && _nsh_login=""
+    exec nsh wrap ${_nsh_shell:+--shell "$_nsh_shell" $_nsh_login}
     return 0
 fi
 
