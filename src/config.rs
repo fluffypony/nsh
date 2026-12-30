@@ -3031,6 +3031,7 @@ mode = "autorun"
     }
 
     #[test]
+    #[serial_test::serial]
     fn mistake_in_the_users_config_names_the_file_and_the_line() {
         let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
         let path = home.path().join(".nsh/config.toml");
