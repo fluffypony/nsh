@@ -76,10 +76,20 @@ fn loggable(value: &Value, hidden: bool, redaction: &RedactionConfig) -> Value {
         Value::String(text) => {
             crate::util::truncate(&crate::redact::redact_secrets(text, redaction), 2000).into()
         }
-        Value::Array(items) => items
-            .iter()
-            .map(|item| loggable(item, hidden, redaction))
-            .collect(),
+        Value::Array(items) => {
+            // The value of a command line option can be the next item: ["--api-key", "..."]
+            let mut after_option = false;
+            items
+                .iter()
+                .map(|item| {
+                    let hidden = hidden || after_option;
+                    after_option = item
+                        .as_str()
+                        .is_some_and(|text| text.starts_with('-') && is_hidden_argument(text));
+                    loggable(item, hidden, redaction)
+                })
+                .collect()
+        }
         Value::Object(fields) => fields
             .iter()
             .map(|(name, value)| {
@@ -91,6 +101,7 @@ fn loggable(value: &Value, hidden: bool, redaction: &RedactionConfig) -> Value {
                 (name.clone(), loggable(value, hidden, redaction))
             })
             .collect(),
+        other if hidden => format!("({} bytes)", other.to_string().len()).into(),
         other => other.clone(),
     }
 }
@@ -308,6 +319,8 @@ mod tests {
             "data": { "caption": "bank", "secret_value": "hunter2" },
             "steps": [{ "Authorization": "Bearer hunter2" }, "deploy"],
             "headers": { "X-Custom": "hunter2" },
+            "password": 12345678,
+            "args": ["-y", "server", "--api-key", "hunter2", "--port", "80"],
         });
 
         let logged = loggable(&input, false, &RedactionConfig::default());
@@ -317,6 +330,9 @@ mod tests {
         assert_eq!(logged["lines"], 3);
         assert_eq!(logged["data"]["caption"], "bank");
         assert_eq!(logged["steps"][1], "deploy");
+        assert_eq!(logged["password"], "(8 bytes)");
+        assert_eq!(logged["args"][2], "--api-key");
+        assert_eq!(logged["args"][5], "80");
         let command = logged["command"].as_str().unwrap();
         assert!(command.starts_with("export API_KEY=[REDACTED:"), "{command}");
         assert!(command.len() < 2100, "{}", command.len());
