@@ -19,12 +19,14 @@ pub fn current_caller_context() -> CallerContext {
 }
 
 pub fn current_caller_context_with_request(explicit_user_request: Option<&str>) -> CallerContext {
+    // Without the shell hooks, every client records its work under "default".
     let session = std::env::var("NSH_SESSION_ID")
         .ok()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".into());
     CallerContext {
-        session,
+        session: Some(session),
         explicit_user_request: explicit_user_request
             .map(str::trim)
             .filter(|value| !value.is_empty())
