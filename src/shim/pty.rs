@@ -163,9 +163,10 @@ pub fn run_wrapped_shell(
         "NSH_TTY",
         "NSH_WRAP_SESSION_ID",
     ];
-    let mut env_vec: Vec<std::ffi::CString> = std::env::vars()
-        .filter(|(k, _)| !NSH_ENV_FILTER.contains(&k.as_str()))
-        .filter_map(|(k, v)| std::ffi::CString::new(format!("{k}={v}")).ok())
+    let mut env_vec: Vec<std::ffi::CString> = std::env::vars_os()
+        .filter(|(k, _)| !NSH_ENV_FILTER.iter().any(|name| k == name))
+        .map(|(k, v)| [k.as_bytes(), v.as_bytes()].join(&b'='))
+        .filter_map(|var| std::ffi::CString::new(var).ok())
         .collect();
     env_vec.push(std::ffi::CString::new("NSH_PTY_ACTIVE=1").unwrap());
     if let Some(ref orig_tty) = orig_tty
@@ -355,6 +356,7 @@ mod tests {
         let mut wrapper = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--nocapture", "the_wrapper_itself"])
             .env("NSH_TEST_SHELL", shell)
+            .env("LEGACY_NAME", std::ffi::OsStr::from_bytes(b"Jos\xe9"))
             .env("HOME", home.path())
             .env_remove("NSH_PTY_ACTIVE")
             .stdin(terminal.slave.try_clone().unwrap())
@@ -395,6 +397,13 @@ mod tests {
         // The shell can be a bare name. What it left in the background does not matter
         let input = "(while echo tick; do :; done) & exit 3\n";
         assert_eq!(wrapped("sh", input).0, Some(3));
+    }
+
+    #[test]
+    fn a_variable_that_is_not_utf8_is_passed_on() {
+        let input = "[ \"$LEGACY_NAME\" = \"$(printf 'Jos\\351')\" ] && exit 5; exit 6\n";
+        let (code, shown) = wrapped("/bin/sh", input);
+        assert_eq!(code, Some(5), "{shown}");
     }
 
     #[test]
