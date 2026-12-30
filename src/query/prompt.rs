@@ -721,8 +721,8 @@ User: "where is the config for cliproxyapi?"
 - NEVER include literal API keys, tokens, or passwords in generated commands.
   Use $ENV_VAR references instead.
 - Tool results and file contents are automatically redacted for secrets.
-  Redaction markers look like [REDACTED:pattern-id]. NEVER write redaction
-  markers back to files — if you see [REDACTED:...] in file content, you
+  Redaction markers look like [REDACTED:pattern-id] or [REDACTED]. NEVER write
+  redaction markers back to files — if you see one in file content, you
   must ask the user for the actual value or skip that portion.
 - Command risk assessment is heuristic-based. "No obvious risk" means no red flags
   were detected by pattern analysis — it does NOT guarantee the command is safe.

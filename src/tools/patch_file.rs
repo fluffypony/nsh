@@ -74,18 +74,17 @@ pub fn execute(
     let search = input["search"].as_str().unwrap_or("");
     let replace = input["replace"].as_str().unwrap_or("");
 
-    let redact_re = regex::Regex::new(r"\[REDACTED:[a-zA-Z0-9_-]+\]").unwrap();
-    if redact_re.is_match(search) {
-        return Ok(ToolInvocationOutcome::failure(
-            "search text contains redaction markers ([REDACTED:...]). \
-             Use a different edit anchor that doesn't span redacted content.",
-        ));
+    if let Some(marker) = crate::redact::find_marker(search, &config.redaction) {
+        return Ok(ToolInvocationOutcome::failure(format!(
+            "search text contains redaction markers ({marker}). \
+             Use a different edit anchor that doesn't span redacted content."
+        )));
     }
-    if redact_re.is_match(replace) {
-        return Ok(ToolInvocationOutcome::failure(
-            "replacement text contains redaction markers ([REDACTED:...]). \
-             Cannot write redacted content. Use the actual values.",
-        ));
+    if let Some(marker) = crate::redact::find_marker(replace, &config.redaction) {
+        return Ok(ToolInvocationOutcome::failure(format!(
+            "replacement text contains redaction markers ({marker}). \
+             Cannot write redacted content. Use the actual values."
+        )));
     }
 
     let reason = input["reason"].as_str().unwrap_or("");
@@ -303,15 +302,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&backup_path);
-    }
-
-    #[test]
-    fn test_redaction_marker_in_search() {
-        let re = regex::Regex::new(r"\[REDACTED:[a-zA-Z0-9_-]+\]").unwrap();
-        assert!(re.is_match("[REDACTED:api-key]"));
-        assert!(re.is_match("[REDACTED:github_pat]"));
-        assert!(!re.is_match("normal text"));
-        assert!(!re.is_match("[NOTREDACTED:foo]"));
     }
 
     #[test]
@@ -565,6 +555,22 @@ mod tests {
             execute(&input, &ctx)
         }.unwrap();
         assert_failure_contains(result, "replacement text contains redaction markers");
+    }
+
+    #[test]
+    fn test_execute_rejects_the_plain_redaction_marker() {
+        let db = test_db();
+        let config = test_config();
+        let ctx =
+            crate::tools::ToolInvocationContext::query("query", &db, "sess", false, &config, false);
+        for (search, replace, expected) in [
+            ("DB_[REDACTED]", "x", "search text contains redaction markers"),
+            ("x", "DB_[REDACTED]", "replacement text contains redaction markers"),
+        ] {
+            let input =
+                serde_json::json!({"path": "/tmp/test.txt", "search": search, "replace": replace});
+            assert_failure_contains(execute(&input, &ctx).unwrap(), expected);
+        }
     }
 
     #[test]

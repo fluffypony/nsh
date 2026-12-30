@@ -202,12 +202,9 @@ pub fn execute(input: &serde_json::Value, ctx: &ToolInvocationContext) -> anyhow
     let raw_path = input["path"].as_str().unwrap_or("");
     let content = input["content"].as_str().unwrap_or("");
 
-    if regex::Regex::new(r"\[REDACTED:[a-zA-Z0-9_-]+\]")
-        .unwrap()
-        .is_match(content)
-    {
+    if let Some(marker) = crate::redact::find_marker(content, &config.redaction) {
         anyhow::bail!(
-            "write_file: content contains redaction markers ([REDACTED:...]). \
+            "write_file: content contains redaction markers ({marker}). \
              Cannot write redacted content to disk. Identify the actual values needed."
         );
     }
@@ -769,6 +766,7 @@ mod tests {
             "[REDACTED:token]",
             "[REDACTED:github-pat]",
             "[REDACTED:my_secret_123]",
+            "[REDACTED]",
         ] {
             let input = serde_json::json!({
                 "path": "/tmp/nsh_test_redact2.txt",
@@ -780,6 +778,20 @@ mod tests {
                 "marker {marker} should be rejected, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_execute_rejects_the_configured_replacement() {
+        let db = test_db();
+        let mut config = test_config();
+        config.redaction.replacement = "<hidden>".into();
+        let ctx = ToolInvocationContext::query("q", &db, "s", false, &config, false);
+        let input = serde_json::json!({
+            "path": "/tmp/nsh_test_redact3.txt",
+            "content": "DB_<hidden>\nPORT=8080\n",
+        });
+        let err = execute(&input, &ctx).unwrap_err();
+        assert!(err.to_string().contains("(<hidden>)"), "{err}");
     }
 
     #[test]

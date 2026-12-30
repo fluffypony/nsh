@@ -953,6 +953,17 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
     result
 }
 
+/// The first mark in `text` that `redact_secrets` could have put there.
+/// A tool that wrote it to a file would overwrite the real secret.
+pub fn find_marker<'a>(text: &'a str, config: &'a RedactionConfig) -> Option<&'a str> {
+    static MARKER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\[REDACTED(:[a-zA-Z0-9_-]+)?\]").unwrap());
+    let configured = config.replacement.as_str();
+    MARKER.find(text).map(|found| found.as_str()).or_else(|| {
+        (!configured.is_empty() && text.contains(configured)).then_some(configured)
+    })
+}
+
 #[cfg(test)]
 const SENSITIVE_URL_PARAMS: &[&str] = &[
     "token",
@@ -1210,6 +1221,26 @@ mod tests {
         ] {
             assert_eq!(redact_secrets(text, &test_config()), text);
         }
+    }
+
+    #[test]
+    fn find_marker_knows_every_replacement() {
+        let mut config = test_config();
+        for (text, expected) in [
+            ("key = [REDACTED:api-key]", Some("[REDACTED:api-key]")),
+            ("key = [REDACTED:github_pat]", Some("[REDACTED:github_pat]")),
+            ("DB_[REDACTED]", Some("[REDACTED]")),
+            ("DB_<hidden>", None),
+            ("normal text", None),
+            ("[NOTREDACTED:foo]", None),
+        ] {
+            assert_eq!(find_marker(text, &config), expected);
+        }
+
+        config.replacement = "<hidden>".into();
+        assert_eq!(find_marker("DB_<hidden>", &config), Some("<hidden>"));
+        config.replacement = String::new();
+        assert_eq!(find_marker("normal text", &config), None);
     }
 
     #[test]

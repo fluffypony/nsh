@@ -373,10 +373,20 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                 .await
                 .map_err(|_| anyhow::anyhow!("glob timed out after 20s"))??,
                 "write_file" => Ok(crate::tools::ToolInvocationOutcome::from_result(
-                    execute_write_file_tool(input, &working_dir, &mut modified_files),
+                    execute_write_file_tool(
+                        input,
+                        &config.redaction,
+                        &working_dir,
+                        &mut modified_files,
+                    ),
                 )),
                 "patch_file" => Ok(crate::tools::ToolInvocationOutcome::from_result(
-                    execute_patch_file_tool(input, &working_dir, &mut modified_files),
+                    execute_patch_file_tool(
+                        input,
+                        &config.redaction,
+                        &working_dir,
+                        &mut modified_files,
+                    ),
                 )),
                 "bash" => Ok(crate::tools::ToolInvocationOutcome::from_result(
                     execute_bash(input, config, cancelled, &working_dir).await,
@@ -504,7 +514,7 @@ You complete delegated coding tasks end-to-end by exploring, editing, and verify
 - Always read relevant files before editing.
 - Make minimal, targeted changes — prefer the smallest change that satisfies the explicit ask.
 - No unrelated refactors or speculative architecture rewrites.
-- Never write [REDACTED:...] markers to files.
+- Never write [REDACTED:...] or [REDACTED] markers to files.
 - Do not install dependencies unless explicitly requested.
 - Use built-in file tools over bash equivalents for code discovery.
 - For bash, omit timeout_seconds unless a fixed timeout is specifically needed.
@@ -541,14 +551,9 @@ You complete delegated coding tasks end-to-end by exploring, editing, and verify
     )
 }
 
-fn contains_redacted_markers(content: &str) -> bool {
-    regex::Regex::new(r"\[REDACTED:[a-zA-Z0-9_-]+\]")
-        .map(|r| r.is_match(content))
-        .unwrap_or(false)
-}
-
 fn execute_write_file_tool(
     input: &serde_json::Value,
+    redaction: &crate::config::RedactionConfig,
     working_dir: &Path,
     modified_files: &mut HashSet<String>,
 ) -> anyhow::Result<String> {
@@ -558,11 +563,10 @@ fn execute_write_file_tool(
     let content = input["content"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("content is required"))?;
-    if contains_redacted_markers(content) {
-        return Ok(
-            "Error: content contains [REDACTED:...] marker(s). You must provide actual content."
-                .into(),
-        );
+    if let Some(marker) = crate::redact::find_marker(content, redaction) {
+        return Ok(format!(
+            "Error: content contains {marker} marker(s). You must provide actual content."
+        ));
     }
 
     let path = expand_tilde(raw_path);
@@ -590,6 +594,7 @@ fn execute_write_file_tool(
 
 fn execute_patch_file_tool(
     input: &serde_json::Value,
+    redaction: &crate::config::RedactionConfig,
     working_dir: &Path,
     modified_files: &mut HashSet<String>,
 ) -> anyhow::Result<String> {
@@ -602,10 +607,13 @@ fn execute_patch_file_tool(
     let replace = input["replace"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("replace is required"))?;
-    if contains_redacted_markers(search) || contains_redacted_markers(replace) {
-        return Ok(
-            "Error: patch content contains [REDACTED:...] marker(s). Provide actual values.".into(),
-        );
+    if let Some(marker) = [search, replace]
+        .into_iter()
+        .find_map(|text| crate::redact::find_marker(text, redaction))
+    {
+        return Ok(format!(
+            "Error: patch content contains {marker} marker(s). Provide actual values."
+        ));
     }
 
     let prepared = match apply_patch_with_access(raw_path, search, replace, crate::config::SensitiveFileAccess::Block) {
@@ -1297,6 +1305,27 @@ mod tests {
             describe_coding_tool_action("bash", &json!({"command": "cargo test"})),
             "running cargo test"
         );
+    }
+
+    #[test]
+    fn test_file_tools_refuse_the_plain_redaction_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "DB_PASSWORD=hunter2\n").unwrap();
+        let redaction = crate::config::RedactionConfig::default();
+        let mut modified = HashSet::new();
+
+        let input = json!({"path": path, "content": "DB_[REDACTED]\n"});
+        let written =
+            execute_write_file_tool(&input, &redaction, dir.path(), &mut modified).unwrap();
+        assert!(written.starts_with("Error: "), "{written}");
+
+        let input = json!({"path": path, "search": "DB_PASSWORD", "replace": "DB_[REDACTED]"});
+        let patched =
+            execute_patch_file_tool(&input, &redaction, dir.path(), &mut modified).unwrap();
+        assert!(patched.starts_with("Error: "), "{patched}");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "DB_PASSWORD=hunter2\n");
     }
 
     #[test]
