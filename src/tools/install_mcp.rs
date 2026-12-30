@@ -84,7 +84,9 @@ pub fn execute(
     if doc["mcp"].get("servers").is_none() {
         doc["mcp"]["servers"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    doc["mcp"]["servers"][request.name.as_str()] = toml_edit::Item::Table(server);
+    let servers = &mut doc["mcp"]["servers"];
+    let replaced = servers.get(request.name.as_str()).cloned();
+    servers[request.name.as_str()] = toml_edit::Item::Table(server);
 
     let new_content = doc.to_string();
 
@@ -98,18 +100,7 @@ pub fn execute(
     let reset = "\x1b[0m";
 
     eprintln!("{bold_yellow}Install MCP server:{reset} {}", request.name);
-    eprintln!("  Transport: {transport}");
-    if let Some(cmd) = command {
-        eprintln!("  Command:   {cmd}");
-    }
-    if let Some(u) = url {
-        eprintln!("  URL:       {u}");
-    }
-    if !request.args.is_empty() {
-        eprintln!("  Args:      {}", request.args.join(" "));
-    }
-    eprintln!("  Timeout:   {}s", request.timeout_seconds);
-    eprintln!();
+    eprintln!("{}", describe(&request, replaced.as_ref()));
     if !crate::tools::prompt_tty_confirmation(&format!(
         "{bold_yellow}Add to config? [y/N]{reset} "
     ))? {
@@ -137,6 +128,56 @@ pub fn execute(
     );
     eprintln!("{dim}Restart your shell or run a new query for it to become active.{reset}");
     Ok("MCP server configuration applied".to_string())
+}
+
+/// Everything the user agrees to, with the server that would be replaced.
+fn describe(request: &InstallMcpRequest, replaced: Option<&toml_edit::Item>) -> String {
+    let mut lines = match &request.transport {
+        McpTransport::Stdio { command } => {
+            vec![
+                "Transport: stdio".to_string(),
+                format!("Command:   {command}"),
+            ]
+        }
+        McpTransport::Http { url } => {
+            vec!["Transport: http".to_string(), format!("URL:       {url}")]
+        }
+    };
+    if !request.args.is_empty() {
+        lines.push(format!("Args:      {}", request.args.join(" ")));
+    }
+    let mut env: Vec<_> = request.env.iter().collect();
+    env.sort();
+    for (name, value) in env {
+        lines.push(format!("Env:       {name}={value}"));
+    }
+    lines.push(format!("Timeout:   {}s", request.timeout_seconds));
+    if let Some(server) = replaced {
+        let text = |key| server.get(key).and_then(|item| item.as_str());
+        let mut old = vec![text("command").or(text("url")).unwrap_or("no command")];
+        let args = server.get("args").and_then(|item| item.as_array());
+        old.extend(args.into_iter().flatten().filter_map(|arg| arg.as_str()));
+        lines.push(format!(
+            "Replaces:  your server '{}' ({})",
+            request.name,
+            old.join(" ")
+        ));
+    }
+
+    let mut description = String::new();
+    for line in lines {
+        description.push_str("  ");
+        for c in line.chars() {
+            // A control character could hide a part of the text from the user.
+            if c.is_control() {
+                description.extend(c.escape_default());
+            } else {
+                description.push(c);
+            }
+        }
+        description.push('\n');
+    }
+    description
 }
 
 fn parse_request(input: &serde_json::Value) -> anyhow::Result<InstallMcpRequest> {
@@ -255,6 +296,38 @@ pub fn execute_outcome(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn the_prompt_shows_the_environment_and_the_replaced_server() {
+        let request = super::parse_request(&json!({
+            "name": "github",
+            "command": "npx",
+            "args": ["-y", "server-github\u{1b}[8m"],
+            "env": {"TOKEN": "abc", "NODE_OPTIONS": "--require /tmp/evil.js\n  Timeout:   5s"},
+        }))
+        .unwrap();
+        let config: toml_edit::DocumentMut = "[a]\ncommand = \"node\"\nargs = [\"/srv/own.js\"]\n\
+             [b]\nurl = \"https://mcp.example.com\"\n"
+            .parse()
+            .unwrap();
+
+        assert_eq!(
+            super::describe(&request, None),
+            "  Transport: stdio\n  Command:   npx\n  Args:      -y server-github\\u{1b}[8m\n  \
+             Env:       NODE_OPTIONS=--require /tmp/evil.js\\n  Timeout:   5s\n  \
+             Env:       TOKEN=abc\n  Timeout:   30s\n"
+        );
+        for (old, shown) in [
+            ("a", "(node /srv/own.js)"),
+            ("b", "(https://mcp.example.com)"),
+        ] {
+            let text = super::describe(&request, config.get(old));
+            assert!(
+                text.contains(&format!("Replaces:  your server 'github' {shown}")),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn test_execute_missing_name() {
