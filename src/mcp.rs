@@ -330,16 +330,19 @@ async fn read_stdio_response(
 
 pub struct McpClient {
     servers: HashMap<String, McpServer>,
+    config: McpConfig,
 }
 
 impl McpClient {
     pub fn new() -> Self {
         Self {
             servers: HashMap::new(),
+            config: McpConfig::default(),
         }
     }
 
     pub async fn start_servers(&mut self, config: &McpConfig) {
+        self.config = config.clone();
         for (name, server_config) in &config.servers {
             match Self::start_server(name, server_config).await {
                 Ok(server) => {
@@ -509,41 +512,42 @@ impl McpClient {
         let mut defs = Vec::new();
         for (server_name, server) in &self.servers {
             for tool in &server.tools {
-                // Apply disable/rename filters from config if available
-                let (mut disabled, mut rename): (Vec<String>, HashMap<String, String>) =
-                    (Vec::new(), HashMap::new());
-                if let Some(cfg) = crate::config::Config::load().ok().map(|c| c.mcp.servers)
-                    && let Some(sc) = cfg.get(server_name)
-                {
-                    disabled = sc.disable_tools.clone();
-                    rename = sc.rename_tools.clone();
+                if let Some(name) = self.exposed_name(server_name, &tool.name) {
+                    defs.push(ToolDefinition {
+                        name,
+                        description: tool.description.clone(),
+                        parameters: tool.input_schema.clone(),
+                    });
                 }
-                if disabled.iter().any(|s| {
-                    if s.is_empty() {
-                        return false;
-                    }
-                    // Support both substring and glob patterns
-                    if tool.name.contains(s) {
-                        return true;
-                    }
-                    glob::Pattern::new(s)
-                        .map(|p| p.matches(&tool.name))
-                        .unwrap_or(false)
-                }) {
-                    continue;
-                }
-                let display_name = rename
-                    .get(&tool.name)
-                    .cloned()
-                    .unwrap_or_else(|| tool.name.clone());
-                defs.push(ToolDefinition {
-                    name: format!("mcp_{server_name}_{}", display_name),
-                    description: tool.description.clone(),
-                    parameters: tool.input_schema.clone(),
-                });
             }
         }
         defs
+    }
+
+    /// The name by which the model knows a tool, or None if the config disables the tool.
+    fn exposed_name(&self, server_name: &str, tool_name: &str) -> Option<String> {
+        let mut exposed = tool_name;
+        if let Some(config) = self.config.servers.get(server_name) {
+            let disabled = config.disable_tools.iter().any(|s| {
+                if s.is_empty() {
+                    return false;
+                }
+                // Support both substring and glob patterns
+                if tool_name.contains(s) {
+                    return true;
+                }
+                glob::Pattern::new(s)
+                    .map(|p| p.matches(tool_name))
+                    .unwrap_or(false)
+            });
+            if disabled {
+                return None;
+            }
+            if let Some(new_name) = config.rename_tools.get(tool_name) {
+                exposed = new_name;
+            }
+        }
+        Some(format!("mcp_{server_name}_{exposed}"))
     }
 
     #[cfg(test)]
@@ -551,19 +555,14 @@ impl McpClient {
         self.parse_tool_name(prefixed_name).is_some()
     }
 
-    fn parse_tool_name<'a>(&'a self, prefixed_name: &'a str) -> Option<(&'a str, &'a str)> {
-        let rest = prefixed_name.strip_prefix("mcp_")?;
-        let mut keys: Vec<&str> = self.servers.keys().map(|s| s.as_str()).collect();
-        keys.sort_by_key(|name| std::cmp::Reverse(name.len()));
-        for server_name in keys {
-            if let Some(tool_name) = rest
-                .strip_prefix(server_name)
-                .and_then(|s| s.strip_prefix('_'))
-            {
-                return Some((server_name, tool_name));
-            }
-        }
-        None
+    /// The server that a tool belongs to, and the name by which that server knows it.
+    fn parse_tool_name(&self, prefixed_name: &str) -> Option<(&str, &str)> {
+        self.servers.iter().find_map(|(server_name, server)| {
+            let tool = server.tools.iter().find(|tool| {
+                self.exposed_name(server_name, &tool.name).as_deref() == Some(prefixed_name)
+            })?;
+            Some((server_name.as_str(), tool.name.as_str()))
+        })
     }
 
     pub fn server_info(&self) -> Vec<(String, usize)> {
@@ -647,6 +646,83 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// A client of `server`, which answers `tools/list` with `list`. `options` are more lines of
+    /// its config entry.
+    async fn start_client(
+        server: &wiremock::MockServer,
+        list: serde_json::Value,
+        options: &str,
+    ) -> McpClient {
+        use wiremock::{matchers::body_partial_json, Mock, ResponseTemplate};
+        Mock::given(body_partial_json(json!({"method": "tools/list"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 2, "result": list})),
+            )
+            .mount(server)
+            .await;
+        let config = format!("[servers.srv]\nurl = \"{}\"\n{options}", server.uri());
+        let mut client = McpClient::new();
+        client
+            .start_servers(&toml::from_str(&config).unwrap())
+            .await;
+        client
+    }
+
+    fn text_reply(text: &str) -> wiremock::ResponseTemplate {
+        let result = json!({"content": [{"type": "text", "text": text}]});
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(json!({"jsonrpc": "2.0", "id": 3, "result": result}))
+    }
+
+    /// The params of the tool calls that reached `server`.
+    async fn received_calls(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+        let requests = server.received_requests().await.unwrap();
+        let bodies = requests
+            .iter()
+            .map(|r| r.body_json::<serde_json::Value>().unwrap());
+        bodies
+            .filter(|b| b["method"] == "tools/call")
+            .map(|b| b["params"].clone())
+            .collect()
+    }
+
+    /// The names of the tools that the model gets.
+    fn tool_names(client: &McpClient) -> Vec<String> {
+        let mut names: Vec<String> = client
+            .tool_definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_renamed_tool_is_called_by_its_own_name() {
+        let server = mock_server(text_reply("two zones")).await;
+        let mut client = start_client(
+            &server,
+            json!({"tools": [{"name": "list_zones"}, {"name": "delete_zone"}]}),
+            "disable_tools = [\"delete\"]\nrename_tools = { list_zones = \"zones\" }",
+        )
+        .await;
+
+        assert_eq!(tool_names(&client), ["mcp_srv_zones"]);
+        let text = client.call_tool("mcp_srv_zones", json!({})).await.unwrap();
+        assert_eq!(text, "two zones");
+        assert!(
+            client
+                .call_tool("mcp_srv_delete_zone", json!({}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            received_calls(&server).await,
+            [json!({"name": "list_zones", "arguments": {}})]
+        );
     }
 
     #[tokio::test]
@@ -797,7 +873,7 @@ mod tests {
         let client = make_populated_client();
         assert!(client.has_tool("mcp_myserver_search"));
         assert!(client.has_tool("mcp_myserver_read"));
-        assert!(client.has_tool("mcp_myserver_write"));
+        assert!(!client.has_tool("mcp_myserver_write"));
         assert!(!client.has_tool("mcp_other_search"));
         assert!(!client.has_tool("no_prefix"));
     }
@@ -977,8 +1053,7 @@ mod tests {
     #[test]
     fn parse_tool_name_server_trailing_underscore() {
         let client = make_populated_client();
-        let result = client.parse_tool_name("mcp_myserver_");
-        assert_eq!(result, Some(("myserver", "")));
+        assert!(client.parse_tool_name("mcp_myserver_").is_none());
     }
 
     #[test]
