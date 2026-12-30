@@ -168,7 +168,7 @@ fn execute(
                 config,
                 true,
                 false,
-            )?;
+            );
         }
         if result.is_error {
             eprintln!(
@@ -201,7 +201,7 @@ fn execute(
             config,
             false,
             request.pending,
-        )?;
+        );
     }
 
     eprint!("\x1b[0m");
@@ -589,7 +589,7 @@ fn record_command_execution(
     config: &crate::config::Config,
     executed: bool,
     pending: bool,
-) -> anyhow::Result<()> {
+) {
     let risk = request.risk.to_string();
     crate::tools::record_tool_conversation(
         db,
@@ -605,7 +605,7 @@ fn record_command_execution(
             pending,
             audit_risk: Some(risk.as_str()),
         },
-    )
+    );
 }
 
 fn format_execution_output(

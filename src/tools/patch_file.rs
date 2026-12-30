@@ -156,7 +156,7 @@ pub fn execute(
                     pending: false,
                     audit_risk: None,
                 },
-            )?;
+            );
             return Ok(ToolInvocationOutcome::failure("Patch declined."));
         }
     }
@@ -188,7 +188,7 @@ pub fn execute(
             pending: false,
             audit_risk: None,
         },
-    )?;
+    );
 
     Ok(ToolInvocationOutcome::success(format!(
         "Patch applied successfully. Backup of the old file: {}",

@@ -340,7 +340,7 @@ fn execute_asking(
             pending: false,
             audit_risk: None,
         },
-    )?;
+    );
 
     Ok(ToolInvocationOutcome::success(outcome))
 }

@@ -13,15 +13,26 @@ pub(crate) struct ToolConversationRecord<'a> {
     pub audit_risk: Option<&'a str>,
 }
 
+/// Stores a step or an answer. A failure is only shown, because the step is done: as an error
+/// it would take the place of the result, and the model would do the step again.
 pub(crate) fn record_tool_conversation(
     db: &dyn DbAccess,
     config: &Config,
     private: bool,
     record: ToolConversationRecord<'_>,
-) -> anyhow::Result<()> {
-    record_tool_conversation_with_audit(db, config, private, record, |session, query, tool, response, risk| {
-        crate::audit::audit_log(session, query, tool, response, risk)
-    })
+) {
+    let recorded = record_tool_conversation_with_audit(
+        db,
+        config,
+        private,
+        record,
+        |session, query, tool, response, risk| {
+            crate::audit::audit_log(session, query, tool, response, risk)
+        },
+    );
+    if let Err(error) = recorded {
+        eprintln!("  \x1b[33m↳ cannot save this step in the history: {error:#}\x1b[0m");
+    }
 }
 
 fn record_tool_conversation_with_audit<F>(

@@ -1061,10 +1061,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     },
                     "chat" => {
                         let chat_ctx = public_tool_ctx.with_render_output(false);
-                        if let Err(e) = tools::chat::invoke(input, &chat_ctx) {
-                            let warning = format!("cannot save this answer: {e:#}");
-                            display_tool_error(&warning, opts.json_output);
-                        }
+                        tools::chat::invoke(input, &chat_ctx)?;
                         let response = input["response"].as_str().unwrap_or("").to_string();
                         loop_state.deferred_chat_renders.push(response);
                         push_wrapped_tool_result(
@@ -1278,25 +1275,21 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                             .await;
                             let (content, is_error) = match result {
                                 Ok(summary) => {
-                                    if !opts.private {
-                                        let redacted_query = crate::redact::redact_secrets(
-                                            &original_query,
-                                            &config.redaction,
-                                        );
-                                        let redacted_summary = crate::redact::redact_secrets(
-                                            &summary,
-                                            &config.redaction,
-                                        );
-                                        db.insert_conversation(
+                                    tools::record_tool_conversation(
+                                        db,
+                                        config,
+                                        opts.private,
+                                        tools::ToolConversationRecord {
                                             session_id,
-                                            &redacted_query,
-                                            "code_agent",
-                                            &redacted_summary,
-                                            None,
-                                            true,
-                                            false,
-                                        )?;
-                                    }
+                                            original_query: &original_query,
+                                            response_type: "code_agent",
+                                            response: &summary,
+                                            explanation: None,
+                                            executed: true,
+                                            pending: false,
+                                            audit_risk: None,
+                                        },
+                                    );
                                     has_terminal_tool = true;
                                     if opts.json_output {
                                         emit_result(&summary);

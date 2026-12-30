@@ -73,7 +73,7 @@ fn execute(
             pending: false,
             audit_risk: Some("safe"),
         },
-    )?;
+    );
 
     Ok(())
 }
