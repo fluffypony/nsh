@@ -337,7 +337,7 @@ impl Db {
                 outcome(&mut failed, pruned)
             )?;
         } else {
-            writeln!(out, "  Pruning... skipped (--no-prune)")?;
+            writeln!(out, "  Pruning... skipped")?;
         }
 
         // 9. Vacuum

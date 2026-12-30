@@ -217,26 +217,11 @@ fn execute_run_command(
 
 // ── Server Main Loop ───────────────────────────────────────────────
 
-/// The settings hold the allowlist and the redaction patterns, so the server must not run with
-/// the default ones in their place.
-fn load_config() -> anyhow::Result<Config> {
-    let path = Config::path();
-    // Config::load() only warns about a syntax error, and takes a file it cannot see as missing.
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            if let Err(e) = crate::config::parse_config_text::<toml::Value>(&content) {
-                anyhow::bail!("cannot read {}: {e}", path.display());
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => anyhow::bail!("cannot read {}: {e}", path.display()),
-    }
-    Config::load()
-}
-
 pub fn run_mcp_server() -> anyhow::Result<()> {
     crate::tools::runtime::tty_prompts::UNATTENDED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let config = load_config()?;
+    // The settings hold the allowlist and the redaction patterns, so the server must not run
+    // with the default ones in their place.
+    let config = Config::load_strict()?;
     let tool_defs = get_exposed_tool_defs();
     let db = crate::db::Db::open()?;
 
@@ -539,7 +524,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
         assert!(
-            load_config().is_ok(),
+            Config::load_strict().is_ok(),
             "no config file means default settings"
         );
 
@@ -551,12 +536,12 @@ mod tests {
             b"\xff",
         ] {
             std::fs::write(&path, content).unwrap();
-            let error = load_config().unwrap_err().to_string();
+            let error = Config::load_strict().unwrap_err().to_string();
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
 
         std::fs::write(&path, "[tools]\nrun_command_allowlist = [\"ls\"]\n").unwrap();
-        assert_eq!(load_config().unwrap().tools.run_command_allowlist, ["ls"]);
+        assert_eq!(Config::load_strict().unwrap().tools.run_command_allowlist, ["ls"]);
     }
 
     #[test]

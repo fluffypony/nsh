@@ -44,9 +44,15 @@ pub(super) fn handle_doctor_command(
         return Ok(());
     }
 
-    // With default settings instead, the pruning would delete what the user wants to keep.
     let config = crate::config::Config::load()?;
     eprintln!("nsh doctor: checking system health...\n");
+    // With default settings instead, the pruning would delete what the user wants to keep.
+    let retention_unknown =
+        prune_days.is_none() && crate::config::Config::load_strict().is_err();
+    if retention_unknown && !no_prune {
+        eprintln!("  Old data stays, because the config file has a mistake.");
+    }
+    let no_prune = no_prune || retention_unknown;
     eprint!("  Global daemon... ");
     let daemon = super::daemon_runtime::bootstrap_global_daemon();
     match &daemon {

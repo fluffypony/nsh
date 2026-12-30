@@ -1488,6 +1488,20 @@ impl Config {
         Self::load().ok()
     }
 
+    /// Like `load`, but a file that cannot be read or has a syntax error is an error too.
+    pub fn load_strict() -> anyhow::Result<Self> {
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                parse_config_text::<toml::Value>(&text)
+                    .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!("cannot read {}: {e}", path.display()),
+        }
+        Self::load()
+    }
+
     pub fn path() -> PathBuf {
         #[cfg(windows)]
         {
