@@ -19,6 +19,9 @@ pub fn generate_init_script(shell: &str) -> String {
         .replace("__HOOK_HASH__", env!("NSH_HOOK_HASH"))
 }
 
+#[cfg(all(test, unix))]
+mod hook_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

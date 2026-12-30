@@ -1,0 +1,317 @@
+//! Runs the hooks of `shell/` in every installed shell, each in a terminal of its own and with a
+//! stub in place of `nsh`. A shell that is not installed is skipped.
+
+use super::generate_init_script;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::FdFlags;
+use rustix::termios::{self, LocalModes};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long to wait for a shell. That is long, because a busy machine can need a minute to start one.
+const LIMIT: Duration = Duration::from_secs(120);
+
+/// Notes its arguments in ~/calls and answers what the hooks ask. The first lines keep it from
+/// starting itself again through the start-up file of a shell.
+const STUB: &str = r#"#!/bin/sh
+[ -z "$NSH_STUB" ] || exit 99
+NSH_STUB=1
+export NSH_STUB
+unset BASH_ENV ENV
+call=$(printf '%s\037' "$@")
+printf '%s\036' "$call" >> "$HOME/calls"
+case "$1 $2 $3" in
+    "init "*" --hash") cat "$HOME/hash" 2>/dev/null || echo "$NSH_HOOK_HASH" ;;
+    "init "*) cat "$HOME/hooks" ;;
+    "session suppressed-exit-codes "*) echo "130 137 141 143" ;;
+    "session last-cwd "*) echo "$HOME/last" ;;
+    "parse-pending-json "*) cat "$HOME/$2" ;;
+    "redact-next "*) : > "$HOME/.nsh/redact_next_test" ;;
+    "query "*) echo "an answer" ;;
+esac
+"#;
+
+/// Every installed copy of a shell: macOS has an old bash besides the one that users install.
+fn installed(shell: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let bin = Path::new("/bin").join(shell);
+    for path in which::which_all(shell).into_iter().flatten().chain([bin]) {
+        let real = path.canonicalize().ok();
+        if real.is_some() && found.iter().all(|other| other.canonicalize().ok() != real) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The line that loads the hooks, from the comment at their top
+fn load_line(hooks: &str) -> &str {
+    hooks.lines().nth(1).unwrap().split_once(": ").unwrap().1
+}
+
+/// A HOME with the stub, the hooks and a start-up file that loads them
+fn prepare(program: &Path, before: &str, after: &str) -> (tempfile::TempDir, Command) {
+    let home = tempfile::tempdir().unwrap();
+    let name = program.file_name().unwrap().to_str().unwrap();
+    let hooks = generate_init_script(name);
+    let load = load_line(&hooks);
+    let (file, prompt) = match name {
+        "bash" => (".bashrc", "PS1='ready> '"),
+        "zsh" => (".zshrc", "PROMPT='ready> '; unsetopt prompt_sp"),
+        "fish" => (
+            ".config/fish/config.fish",
+            "function fish_prompt; echo -n 'ready> '; end; set -g fish_greeting",
+        ),
+        _ => (".config/powershell/profile.ps1", ""),
+    };
+    let write = |file: &str, text: &str| {
+        let path = home.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(file, &format!("{prompt}\n{before}\n{load}\n{after}\n"));
+    write("hooks", &hooks);
+    write("bin/nsh", STUB);
+    let stub = home.path().join("bin/nsh");
+    std::fs::set_permissions(stub, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir(home.path().join(".nsh")).unwrap();
+
+    let path = std::env::var("PATH").unwrap_or_default();
+    let locale = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("TMPDIR", home.path())
+        .env("PATH", format!("{}/bin:{path}", home.path().display()))
+        .env("LANG", locale)
+        .env("TERM", "xterm-256color")
+        .env("NSH_NO_WRAP", "1")
+        .env("NSH_WRAP_SESSION_ID", "test")
+        .env("fish_features", "no-query-term")
+        .env("POWERSHELL_UPDATECHECK", "Off")
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+    (home, command)
+}
+
+struct Shell {
+    home: tempfile::TempDir,
+    process: Child,
+    terminal: OwnedFd,
+    display: vt100::Parser,
+    output: Vec<u8>,
+}
+
+impl Shell {
+    fn open(program: &Path, before: &str, after: &str) -> Self {
+        let mut shell = Self::spawn(prepare(program, before, after));
+        shell.wait_for_prompt(0);
+        shell
+    }
+
+    fn spawn((home, mut command): (tempfile::TempDir, Command)) -> Self {
+        // macOS cannot open a terminal or a pipe and mark it as close-on-exec in one step, so a shell
+        // that starts in between would keep it open. Therefore only one starts at a time.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        // macOS can fail to open a terminal when many are opened at once
+        let pty = (0..20).find_map(|_| crate::shim::pty::create_pty().ok());
+        let pty = pty.expect("no terminal");
+        // A shell that holds its own terminal open cannot end
+        for side in [&pty.master, &pty.slave] {
+            rustix::io::fcntl_setfd(side, FdFlags::CLOEXEC).unwrap();
+        }
+        let size = termios::Winsize {
+            ws_row: 50,
+            ws_col: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        termios::tcsetwinsize(&pty.master, size).unwrap();
+        match command.get_program().to_str().unwrap().rsplit('/').next() {
+            Some("bash") => {
+                let file = home.path().join(".bashrc");
+                command
+                    .args(["--noprofile", "--rcfile"])
+                    .arg(file)
+                    .arg("-i")
+            }
+            Some("zsh") => command.args(["-d", "-i"]),
+            Some("fish") => command.arg("-i"),
+            _ => command.arg("-NoLogo"),
+        };
+        let stream = || Stdio::from(pty.slave.try_clone().unwrap());
+        command.stdin(stream()).stdout(stream()).stderr(stream());
+        // SAFETY: both are plain system calls, which are allowed between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()?;
+                Ok(rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?)
+            })
+        };
+        Self {
+            home,
+            process: command.spawn().unwrap(),
+            terminal: pty.master,
+            display: vt100::Parser::new(size.ws_row, size.ws_col, 0),
+            output: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, keys: &str) {
+        let _ = rustix::io::write(&self.terminal, keys.as_bytes());
+    }
+
+    /// Reads what the shell prints, answers as a terminal does, and says whether there was anything.
+    fn read(&mut self) -> bool {
+        let mut fds = [PollFd::new(&self.terminal, PollFlags::IN)];
+        let timeout = Timespec::try_from(Duration::from_millis(20)).unwrap();
+        let mut buffer = [0u8; 65536];
+        let size = match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => rustix::io::read(&self.terminal, &mut buffer[..]).unwrap_or(0),
+        };
+        if size == 0 {
+            // The shell has closed the terminal
+            std::thread::sleep(Duration::from_millis(5));
+            return false;
+        }
+        let start = self.output.len().saturating_sub(3); // a request can come in two parts
+        self.output.extend_from_slice(&buffer[..size]);
+        self.display.process(&buffer[..size]);
+        let new = String::from_utf8_lossy(&self.output[start..]).into_owned();
+        if new.contains("\x1b[6n") {
+            let (row, column) = self.display.screen().cursor_position();
+            self.send(&format!("\x1b[{};{}R", row + 1, column + 1));
+        }
+        true
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + LIMIT;
+        while !done(self) {
+            let (screen, calls) = (self.screen(), self.calls());
+            assert!(
+                Instant::now() < end,
+                "no {what}:\n{screen}\ncalls: {calls:?}"
+            );
+            self.read();
+        }
+    }
+
+    /// Waits until a new line with a prompt was printed and the shell reads keys.
+    fn wait_for_prompt(&mut self, start: usize) {
+        self.wait("prompt", |shell| {
+            let new = String::from_utf8_lossy(&shell.output[start..]);
+            let new = if start == 0 {
+                Some(&new[..])
+            } else {
+                new.find('\n').map(|end| &new[end..])
+            };
+            new.is_some_and(|new| new.contains("ready> ") || new.contains("PS /"))
+                && termios::tcgetattr(&shell.terminal)
+                    .is_ok_and(|modes| !modes.local_modes.contains(LocalModes::ICANON))
+        });
+        // Some shells draw their prompt again
+        while self.read() {}
+    }
+
+    /// Types a line and returns what is printed until the next prompt.
+    fn line(&mut self, text: &str) -> String {
+        let start = self.output.len();
+        self.send(&format!("{text}\r"));
+        self.wait_for_prompt(start);
+        String::from_utf8_lossy(&strip_ansi_escapes::strip(&self.output[start..])).into_owned()
+    }
+
+    /// Types a line, after which the hooks notice that nsh was updated and load themselves again.
+    fn line_with_reload(&mut self, text: &str) {
+        std::fs::write(self.path(".nsh/update_notice"), "").unwrap();
+        let output = self.line(text);
+        assert!(output.contains("hooks reloaded"), "{output}");
+    }
+
+    /// Goes on reading: on macOS a shell cannot end while the terminal holds output.
+    fn wait_for_end(&mut self) -> Option<i32> {
+        let end = Instant::now() + LIMIT;
+        while Instant::now() < end {
+            if let Ok(Some(status)) = self.process.try_wait() {
+                return status.code();
+            }
+            self.read();
+        }
+        None
+    }
+
+    fn screen(&self) -> String {
+        self.display.screen().contents()
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.home.path().join(file)
+    }
+
+    fn text(&self, file: &str) -> String {
+        std::fs::read_to_string(self.path(file)).unwrap_or_default()
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        let calls = self.text("calls");
+        let calls = calls.split_terminator('\x1e');
+        calls
+            .map(|call| call.split_terminator('\x1f').map(String::from).collect())
+            .collect()
+    }
+
+    /// The stub calls that start with these words
+    fn called(&self, words: &str) -> Vec<String> {
+        let calls = self.calls().into_iter().map(|call| call.join(" "));
+        calls.filter(|call| call.starts_with(words)).collect()
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        self.wait_for_end();
+    }
+}
+
+#[test]
+fn powershell_loads_the_hooks() {
+    let hooks = generate_init_script("powershell");
+    assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.line("(Get-Command prompt).Definition -match 'nsh' > ~/loaded");
+        assert_eq!(shell.text("loaded"), "True\n", "{}", shell.screen());
+    }
+}
+
+#[test]
+fn powershell_reads_the_files_of_nsh() {
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.line_with_reload("'a'");
+        assert!(!shell.path(".nsh/update_notice").exists());
+        shell.line("");
+        assert_eq!(
+            shell.called("daemon-send record").len(),
+            1,
+            "{:?}",
+            shell.calls()
+        );
+        shell.line("$Error.Count > ~/errors");
+        assert_eq!(shell.text("errors"), "0\n", "{}", shell.screen());
+    }
+}

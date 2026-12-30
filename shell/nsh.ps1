@@ -1,5 +1,5 @@
 # nsh - Natural Shell integration for PowerShell
-# Invoke with: Invoke-Expression (nsh init powershell)
+# Invoke with: Invoke-Expression ((nsh init powershell) | Out-String)
 
 # Auto-wrap once on non-Windows platforms so init and daemon share
 # the same session identity. Native Windows currently has no PTY wrap.
@@ -38,7 +38,10 @@ function global:?! {
     nsh query --private -- @args
 }
 
-$global:NshLastHistoryId = -1
+# Where nsh-core keeps its files. Windows PowerShell 5.1 (Desktop) has no $IsWindows.
+$global:NshDir = if ($IsWindows -or $PSEdition -eq 'Desktop') { Join-Path $env:LOCALAPPDATA 'nsh' } else { Join-Path $HOME '.nsh' }
+# A reload must not record the last command a second time
+if (-not (Test-Path variable:global:NshLastHistoryId)) { $global:NshLastHistoryId = -1 }
 function global:prompt {
     $ec = if ($LASTEXITCODE) { $LASTEXITCODE } else { 0 }
 
@@ -56,7 +59,7 @@ function global:prompt {
     } catch {}
 
     # --- Check for pending commands from nsh query ---
-    $pendingFile = Join-Path $env:LOCALAPPDATA "nsh\pending_$env:NSH_SESSION_ID.json"
+    $pendingFile = Join-Path $global:NshDir "pending_$env:NSH_SESSION_ID.json"
     if (Test-Path $pendingFile) {
         $raw = Get-Content $pendingFile -Raw -ErrorAction SilentlyContinue
         Remove-Item $pendingFile -Force -ErrorAction SilentlyContinue
@@ -76,18 +79,18 @@ function global:prompt {
     }
 
     # --- Update notifications ---
-    $msgFile = Join-Path $env:LOCALAPPDATA "nsh\nsh_msg_$env:NSH_SESSION_ID"
+    $msgFile = Join-Path $global:NshDir "nsh_msg_$env:NSH_SESSION_ID"
     if (Test-Path $msgFile) {
         Get-Content $msgFile | Write-Host
         Remove-Item $msgFile -Force -ErrorAction SilentlyContinue
     }
     # restart_needed and update_available markers are obsolete under shim/core split
-    $noticeFile = Join-Path $env:LOCALAPPDATA "nsh\update_notice"
+    $noticeFile = Join-Path $global:NshDir "update_notice"
     if (Test-Path $noticeFile) {
         # Auto-reload hooks by re-evaluating init script
         try {
             $env:NSH_NO_WRAP = "1"
-            Invoke-Expression (& nsh init powershell 2>$null)
+            Invoke-Expression ((& nsh init powershell 2>$null) | Out-String)
             Remove-Item Env:\NSH_NO_WRAP -ErrorAction SilentlyContinue
             $env:NSH_HOOK_HASH = (& nsh init powershell --hash 2>$null)
             # Only delete notice after successful reload
