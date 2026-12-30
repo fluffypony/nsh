@@ -353,8 +353,10 @@ pub(crate) fn detect_api_keys() -> Vec<DetectedKey> {
         }
     }
 
-    keys.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.key.cmp(&b.key)));
-    keys.dedup_by(|a, b| a.provider == b.provider && a.key == b.key);
+    // The first key of a provider is the one that nsh takes, so keep the order of the search:
+    // an old key in a file must not win against the one in the environment.
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert((key.provider.clone(), key.key.clone())));
     keys
 }
 
@@ -372,6 +374,23 @@ mod tests {
     #[test]
     fn mask_key_preserves_prefix_and_suffix_for_long_keys() {
         assert_eq!(mask_key("sk-or-v1-abcdefghijklmnop"), "sk-or-v1...mnop");
+    }
+
+    #[test]
+    #[serial]
+    fn the_key_in_the_environment_comes_before_an_old_one_in_a_file() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        // So that the search starts no password manager
+        let _path = EnvVarGuard::set("PATH", home.path());
+        let _key = EnvVarGuard::set("OPENROUTER_API_KEY", "sk-new");
+        let rc = "export OPENROUTER_API_KEY=sk-old\nexport OPENROUTER_API_KEY=sk-new\n";
+        std::fs::write(home.path().join(".zshrc"), rc).unwrap();
+
+        let keys = detect_api_keys();
+
+        let keys = keys.iter().filter(|key| key.provider == "openrouter");
+        assert_eq!(keys.map(|key| key.key.as_str()).collect::<Vec<_>>(), ["sk-new", "sk-old"]);
     }
 
     #[test]
