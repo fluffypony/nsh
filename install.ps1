@@ -1,5 +1,9 @@
 $ErrorActionPreference = "Stop"
 
+# Every query needs the daemon, which does not run on Windows yet. Remove this line
+# once it does and releases hold Windows archives.
+throw "nsh does not run natively on Windows yet. Install WSL (wsl --install) and use the Linux installer inside it."
+
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
 $target = "$arch-pc-windows-msvc"
 $repo = "fluffypony/nsh"

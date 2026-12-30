@@ -12,8 +12,6 @@ SUPPORTED_PREBUILT_TARGETS=(
     "aarch64-unknown-linux-gnu"
     "riscv64gc-unknown-linux-gnu"
     "x86_64-unknown-linux-gnu"
-    "x86_64-pc-windows-msvc"
-    "x86_64-pc-windows-gnu"
 )
 
 BOLD='\033[1m' DIM='\033[2m' GREEN='\033[32m' CYAN='\033[36m'
@@ -39,15 +37,7 @@ case "$OS" in
     Darwin) PLATFORM="apple-darwin" ;;
     FreeBSD) PLATFORM="unknown-freebsd" ;;
     MINGW*|MSYS*|CYGWIN*)
-        echo ""
-        echo "Native Windows/MSYS2/Cygwin detected."
-        echo "For the full nsh experience (shell wrapping), please install inside WSL:"
-        echo "  wsl --install"
-        echo "  # Then inside WSL: curl -fsSL https://... | sh"
-        echo ""
-        echo "Attempting source build for experimental native support (query/chat only)..."
-        PLATFORM="pc-windows-gnu"
-        ;;
+        error "nsh does not run natively on Windows yet. Install WSL (wsl --install) and run this installer inside it." ;;
     *)      error "Unsupported OS: $OS. nsh requires Linux, macOS, or FreeBSD." ;;
 esac
 
@@ -64,9 +54,6 @@ info "Detected: $OS $ARCH"
 
 # Where nsh keeps its config and core program (Config::nsh_dir in src/config.rs)
 NSH_DIR="$HOME/.nsh"
-if [[ "$TARGET" == *windows* ]]; then
-    NSH_DIR="$(cygpath -u "$LOCALAPPDATA")/nsh"
-fi
 
 has_prebuilt_target() {
     local target="$1"
@@ -128,9 +115,8 @@ install_from_release() {
 
         # Compute SHA256 of extracted core binary (nsh) used by DNS TXT update records
         local binary_sha=""
-        if [[ -f "$TMP/nsh" || -f "$TMP/nsh.exe" ]]; then
+        if [[ -f "$TMP/nsh" ]]; then
             local extracted_core="$TMP/nsh"
-            [[ -f "$TMP/nsh.exe" ]] && extracted_core="$TMP/nsh.exe"
             if command -v sha256sum &>/dev/null; then
                 binary_sha="$(sha256sum "$extracted_core" | awk '{print $1}')"
             elif command -v shasum &>/dev/null; then
@@ -165,37 +151,20 @@ install_from_release() {
         local NSH_BIN_DIR="$NSH_DIR/bin"
         mkdir -p "$NSH_BIN_DIR"
 
-        if [[ "$TARGET" == *windows* ]]; then
-            # Windows archive: nsh.exe (core), nsh-shim.exe (shim)
-            if [[ -f "$TMP/nsh-shim.exe" ]]; then
-                if [[ ! -f "$INSTALL_DIR/nsh.exe" ]]; then
-                    install -m 755 "$TMP/nsh-shim.exe" "$INSTALL_DIR/nsh.exe"
-                    ok "Installed shim to $INSTALL_DIR/nsh.exe"
-                else
-                    ok "Shim already present at $INSTALL_DIR/nsh.exe (left unchanged)"
-                fi
+        # Unix archive: nsh (core), nsh-shim (shim)
+        if [[ -f "$TMP/nsh-shim" ]]; then
+            if [[ ! -f "$INSTALL_DIR/nsh" ]]; then
+                install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh"
+                ok "Installed shim to $INSTALL_DIR/nsh"
             else
-                # Back-compat: only one binary; install it as the shim
-                install -m 755 "$TMP/nsh.exe" "$INSTALL_DIR/nsh.exe"
+                ok "Shim already present at $INSTALL_DIR/nsh (left unchanged)"
             fi
-            install -m 755 "$TMP/nsh.exe" "$NSH_BIN_DIR/nsh-core.exe"
-            ok "Installed core to $NSH_BIN_DIR/nsh-core.exe"
         else
-            # Unix archive: nsh (core), nsh-shim (shim)
-            if [[ -f "$TMP/nsh-shim" ]]; then
-                if [[ ! -f "$INSTALL_DIR/nsh" ]]; then
-                    install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh"
-                    ok "Installed shim to $INSTALL_DIR/nsh"
-                else
-                    ok "Shim already present at $INSTALL_DIR/nsh (left unchanged)"
-                fi
-            else
-                # Back-compat: only one binary; install it as the shim
-                install -m 755 "$TMP/nsh" "$INSTALL_DIR/nsh"
-            fi
-            install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core"
-            ok "Installed core to $NSH_BIN_DIR/nsh-core"
+            # Back-compat: only one binary; install it as the shim
+            install -m 755 "$TMP/nsh" "$INSTALL_DIR/nsh"
         fi
+        install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core"
+        ok "Installed core to $NSH_BIN_DIR/nsh-core"
         return 0
     fi
     return 1
