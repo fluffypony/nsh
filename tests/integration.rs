@@ -309,6 +309,32 @@ fn test_doctor_succeeds() {
 }
 
 #[test]
+fn test_doctor_keeps_old_commands_when_the_config_has_a_mistake() {
+    let home = test_home();
+    let nsh_dir = home.path().join(".nsh");
+    std::fs::create_dir_all(&nsh_dir).unwrap();
+    std::fs::write(nsh_dir.join("config.toml"), "[context]\nretention_days = 36500\n[hints\n").unwrap();
+
+    let output = run_nsh(home.path(), &["doctor", "--no-vacuum"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("Pruning... skipped"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_the_daemon_starts_without_a_temporary_folder() {
+    let home = test_home();
+    let output = nsh_command(home.path())
+        .args(["history", "search", "make"])
+        .env("TMPDIR", "/does/not/exist")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[test]
 fn test_doctor_capture_succeeds() {
     let home = test_home();
     let output = run_nsh(home.path(), &["doctor", "capture"]);
