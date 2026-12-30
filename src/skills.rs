@@ -85,17 +85,25 @@ impl From<SkillFile> for Skill {
 pub fn load_skills() -> Vec<Skill> {
     let mut skills_by_name: HashMap<String, Skill> = HashMap::new();
 
-    if let Some(home) = dirs::home_dir() {
-        let global_dir = home.join(".nsh").join("skills");
-        load_skills_from_dir(&global_dir, false, &mut skills_by_name);
-        load_repo_skills_from_dir(&global_dir, false, &mut skills_by_name);
+    let global_dir = dirs::home_dir().map(|home| home.join(".nsh").join("skills"));
+    if let Some(global_dir) = &global_dir {
+        load_skills_from_dir(global_dir, false, &mut skills_by_name);
+        load_repo_skills_from_dir(global_dir, false, &mut skills_by_name);
     }
 
     let project_dir = PathBuf::from(".nsh").join("skills");
-    load_skills_from_dir(&project_dir, true, &mut skills_by_name);
-    load_repo_skills_from_dir(&project_dir, true, &mut skills_by_name);
+    // In the home folder these are the user's own skills again, which need no approval.
+    let is_global = global_dir.is_some_and(|dir| same_folder(&dir, &project_dir));
+    if !is_global {
+        load_skills_from_dir(&project_dir, true, &mut skills_by_name);
+        load_repo_skills_from_dir(&project_dir, true, &mut skills_by_name);
+    }
 
     skills_by_name.into_values().collect()
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Scan subdirectories of `dir` for cloned skill repos.
@@ -456,6 +464,15 @@ pub fn skill_tool_definitions(skills: &[Skill]) -> Vec<ToolDefinition> {
         .collect()
 }
 
+/// The text of a parameter in the command. Models send numbers and booleans as such.
+fn param_text(value: Option<&serde_json::Value>) -> String {
+    match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+    }
+}
+
 fn validate_param_value(value: &str) -> anyhow::Result<()> {
     if !value
         .chars()
@@ -546,12 +563,8 @@ fn check_project_skill_approval(skill: &Skill) -> anyhow::Result<()> {
     }
 
     eprintln!("{}", approval_text(skill, &approval_key.source_scope));
-    eprint!("Allow? [y/N] ");
 
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-
-    if answer.trim().eq_ignore_ascii_case("y") {
+    if crate::tools::prompt_tty_confirmation("Allow? [y/N] ")? {
         approved.insert(approval_key);
         Ok(())
     } else {
@@ -582,15 +595,15 @@ fn run_skill(
         return execute_doc_skill(skill, input);
     }
 
-    let (mut result, stderr) = if skill.runtime.is_some() && skill.script.is_some() {
+    let (mut result, stderr, status) = if skill.runtime.is_some() && skill.script.is_some() {
         execute_code_skill(skill, input, limit)?
     } else {
         // Shell-command template mode
         let mut command = skill.command.clone();
         for param_name in skill.parameters.keys() {
-            let value = input.get(param_name).and_then(|v| v.as_str()).unwrap_or("");
-            validate_param_value(value)?;
-            command = command.replace(&format!("{{{param_name}}}"), value);
+            let value = param_text(input.get(param_name));
+            validate_param_value(&value)?;
+            command = command.replace(&format!("{{{param_name}}}"), &value);
         }
         let (shell, flag) = if cfg!(windows) {
             ("cmd", "/C")
@@ -618,6 +631,9 @@ fn run_skill(
         result.push_str("\n... (truncated)");
     }
 
+    if !status.success() {
+        anyhow::bail!("{result}\n[{status}]");
+    }
     Ok(result)
 }
 
@@ -640,16 +656,19 @@ fn execute_doc_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result
     Ok(result)
 }
 
-/// Returns the skill's stdout and stderr. At the limit its process has to go, because
+/// Returns the skill's stdout, stderr and exit status. At the limit its process has to go, because
 /// nsh cannot exit while this function waits in a blocking task.
 fn wait_for_skill(
     child: std::process::Child,
     limit: Option<SkillLimit>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, std::process::ExitStatus)> {
     let mut pumped =
         crate::tools::process_pump::attach_output_pumps(child, &Default::default(), false);
     let start = std::time::Instant::now();
-    while pumped.child.try_wait()?.is_none() {
+    let status = loop {
+        if let Some(status) = pumped.child.try_wait()? {
+            break status;
+        }
         if let Some(limit) = &limit
             && (start.elapsed() >= limit.timeout || limit.abandoned.load(Ordering::Relaxed))
         {
@@ -657,8 +676,9 @@ fn wait_for_skill(
             anyhow::bail!("Skill timed out after {}s", limit.timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(pumped.finish())
+    };
+    let (stdout, stderr) = pumped.finish();
+    Ok((stdout, stderr, status))
 }
 
 /// Runs the skill with its timeout. Takes ownership of `skill` and `input` because
@@ -712,7 +732,7 @@ fn execute_code_skill(
     skill: &Skill,
     input: &serde_json::Value,
     limit: Option<SkillLimit>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, std::process::ExitStatus)> {
     let rt = skill
         .runtime
         .as_ref()
@@ -771,6 +791,52 @@ fn execute_code_skill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command_skill(command: &str, param: &str) -> Skill {
+        let text = format!(
+            "name = \"t\"\ndescription = \"d\"\ncommand = \"{command}\"\n\
+             [parameters.{param}]\ntype = \"string\"\ndescription = \"p\"\n"
+        );
+        toml::from_str::<SkillFile>(&text).unwrap().into()
+    }
+
+    #[test]
+    fn numbers_and_booleans_reach_the_command() {
+        let skill = command_skill("echo '<{n}>'", "n");
+        for (value, expected) in [
+            (json!(5), "<5>"),
+            (json!(-0.5), "<-0.5>"),
+            (json!(true), "<true>"),
+            (json!("text"), "<text>"),
+            (json!(null), "<>"),
+        ] {
+            let output = execute_skill(&skill, &json!({ "n": value })).unwrap();
+            assert_eq!(output.trim(), expected);
+        }
+        assert!(execute_skill(&skill, &json!({"n": ["a"]})).is_err());
+    }
+
+    #[test]
+    fn a_failed_command_is_an_error_with_its_output() {
+        let skill = command_skill("echo out; echo err >&2; exit {code}", "code");
+        let error = execute_skill(&skill, &json!({"code": 3})).unwrap_err().to_string();
+        for part in ["out", "err", "3"] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert!(execute_skill(&skill, &json!({"code": 0})).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_same_folder_by_another_name_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_folder(&link, &real));
+        assert!(!same_folder(&link, dir.path()));
+        assert!(!same_folder(&dir.path().join("none"), &dir.path().join("none")));
+    }
 
     fn shell_skill(command: &str) -> Skill {
         Skill {
@@ -1738,25 +1804,6 @@ timeout_seconds = 10
         let result = execute_skill(&skill, &serde_json::json!({})).unwrap();
         assert!(result.contains("only_stderr"));
         assert!(!result.starts_with('\n'));
-    }
-
-    #[test]
-    fn test_execute_skill_nonzero_exit() {
-        let skill = Skill {
-            name: "fail_cmd".to_string(),
-            description: "test".to_string(),
-            command: "exit 42".to_string(),
-            runtime: None,
-            script: None,
-            timeout_seconds: 5,
-            terminal: false,
-            parameters: HashMap::new(),
-            is_project: false,
-            docs: None,
-            source_dir: None,
-        };
-        let result = execute_skill(&skill, &serde_json::json!({}));
-        assert!(result.is_ok());
     }
 
     #[test]
