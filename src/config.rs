@@ -1357,27 +1357,75 @@ fn should_emit_project_config_warning_once(
 fn sanitize_project_config_for_path(value: &mut toml::Value, project_path: Option<&Path>) {
     // Security: only context and display are allowed in project configs.
     // execution, tools, redaction, and provider sections are blocked to prevent
-    // project-level configs from weakening security settings.
+    // project-level configs from weakening security settings. The blocked context
+    // keys decide what is recorded and how long it is kept, not what a prompt holds.
     const ALLOWED_SECTIONS: &[&str] = &["context", "display"];
+    const BLOCKED_CONTEXT_KEYS: &[&str] = &[
+        "retention_days",
+        "max_output_storage_bytes",
+        "scrollback_rate_limit_bps",
+        "scrollback_pause_seconds",
+        "restore_last_cwd_per_tty",
+    ];
 
     if let toml::Value::Table(table) = value {
-        let disallowed: Vec<String> = table
+        let mut disallowed: Vec<String> = table
             .keys()
             .filter(|k| !ALLOWED_SECTIONS.contains(&k.as_str()))
             .cloned()
             .collect();
+        for key in &disallowed {
+            table.remove(key);
+        }
+        if let Some(toml::Value::Table(context)) = table.get_mut("context") {
+            for key in BLOCKED_CONTEXT_KEYS {
+                if context.remove(*key).is_some() {
+                    disallowed.push(format!("context.{key}"));
+                }
+            }
+        }
         if !disallowed.is_empty()
             && should_emit_project_config_warning_once(project_path, &disallowed)
         {
             eprintln!(
-                "nsh: warning: project config contains disallowed sections ({}), ignoring them",
+                "nsh: warning: project config contains disallowed settings ({}), ignoring them",
                 disallowed.join(", ")
             );
         }
-        if !disallowed.is_empty() {
-            for key in &disallowed {
-                table.remove(key);
+    }
+}
+
+/// The user's settings with those of a project on top. A mistake in a project must
+/// not cost users their own settings, so a project file with one has no effect.
+fn merge_project_config(
+    config: Config,
+    value: toml::Value,
+    project_path: &Path,
+    content: &str,
+) -> (Config, toml::Value) {
+    let mut project_value: toml::Value = match toml::from_str(content) {
+        Ok(project_value) => project_value,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to parse project config {}: {e}",
+                project_path.display()
+            );
+            return (config, value);
+        }
+    };
+    sanitize_project_config_for_path(&mut project_value, Some(project_path));
+
+    let mut merged = value.clone();
+    deep_merge_toml(&mut merged, &project_value);
+    match merged.clone().try_into() {
+        Ok(merged_config) => (merged_config, merged),
+        Err(e) => {
+            let e = e.to_string();
+            if should_emit_project_config_warning_once(Some(project_path), std::slice::from_ref(&e))
+            {
+                eprintln!("nsh: warning: ignoring {}: {e}", project_path.display());
             }
+            (config, value)
         }
     }
 }
@@ -1385,7 +1433,8 @@ fn sanitize_project_config_for_path(value: &mut toml::Value, project_path: Optio
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
         let path = Self::path();
-        let mut base_value: toml::Value = if path.exists() {
+        let mut content = String::new();
+        let mut value: toml::Value = if path.exists() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1399,7 +1448,7 @@ impl Config {
                     );
                 }
             }
-            let content = std::fs::read_to_string(&path)?;
+            content = std::fs::read_to_string(&path)?;
             match toml::from_str(&content) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1416,25 +1465,19 @@ impl Config {
             toml::Value::Table(toml::map::Map::new())
         };
 
+        let mut config: Config = value.clone().try_into().map_err(|e: toml::de::Error| {
+            // The text also gives the line of the mistake.
+            let e = toml::from_str::<Config>(&content).err().unwrap_or(e);
+            anyhow::anyhow!("invalid setting in {}: {e}", path.display())
+        })?;
+
         // Merge project-level config if found
         if let Some(project_path) = find_project_config() {
             tracing::debug!("Found project config at {}", project_path.display());
             match std::fs::read_to_string(&project_path) {
-                Ok(project_content) => match toml::from_str::<toml::Value>(&project_content) {
-                    Ok(mut project_value) => {
-                        sanitize_project_config_for_path(
-                            &mut project_value,
-                            Some(project_path.as_path()),
-                        );
-                        deep_merge_toml(&mut base_value, &project_value);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to parse project config {}: {e}",
-                            project_path.display()
-                        );
-                    }
-                },
+                Ok(content) => {
+                    (config, value) = merge_project_config(config, value, &project_path, &content);
+                }
                 Err(e) => {
                     tracing::warn!(
                         "Failed to read project config {}: {e}",
@@ -1444,8 +1487,7 @@ impl Config {
             }
         }
 
-        let mut config: Config = base_value.clone().try_into()?;
-        apply_model_defaults(&mut config, &base_value);
+        apply_model_defaults(&mut config, &value);
 
         #[allow(deprecated)]
         if config.web_search.model == WebSearchConfig::default().model
@@ -2091,7 +2133,7 @@ mod tests {
     use super::{
         apply_model_defaults, build_config_xml, deep_merge_toml, default_mcp_timeout,
         find_project_config, is_project_config_candidate_allowed, is_setting_protected, opt,
-        sanitize_project_config,
+        merge_project_config, sanitize_project_config,
         CaptureConfig, Config, ContextConfig, DbConfig, DisplayConfig, ExecutionConfig,
         HintsConfig, McpConfig, McpServerConfig, ModelsConfig, ProviderAuth, ProviderConfig,
         RedactionConfig, ToolsConfig, WebSearchConfig, TOOL_BLOCKED_KEYS,
@@ -2417,6 +2459,25 @@ base_url = "https://custom.api.example.com"
     }
 
     #[test]
+    fn describing_the_config_does_not_run_key_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let mut config = Config::default();
+        config.provider.anthropic = Some(ProviderAuth {
+            api_key: None,
+            api_key_cmd: Some(format!("touch '{}'; echo key", marker.display())),
+            base_url: None,
+        });
+        let mut xml = String::new();
+        super::append_provider_section(&mut xml, &config);
+        assert!(
+            xml.contains("name=\"anthropic\" has_api_key=\"true\""),
+            "{xml}"
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
     fn test_resolve_api_key_failing_command() {
         let auth = ProviderAuth {
             api_key: None,
@@ -2458,25 +2519,6 @@ base_url = "https://custom.api.example.com"
 
     #[test]
     fn test_display_config_default() {
-    #[test]
-    fn describing_the_config_does_not_run_key_commands() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("ran");
-        let mut config = Config::default();
-        config.provider.anthropic = Some(ProviderAuth {
-            api_key: None,
-            api_key_cmd: Some(format!("touch '{}'; echo key", marker.display())),
-            base_url: None,
-        });
-        let mut xml = String::new();
-        super::append_provider_section(&mut xml, &config);
-        assert!(
-            xml.contains("name=\"anthropic\" has_api_key=\"true\""),
-            "{xml}"
-        );
-        assert!(!marker.exists());
-    }
-
         let dc = DisplayConfig::default();
         assert_eq!(dc.chat_color, "\x1b[3;36m");
         assert_eq!(dc.thinking_indicator, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
@@ -2976,12 +3018,62 @@ mode = "autorun"
         assert!(table.is_empty());
     }
 
+    fn merge_project(user: &str, project: &str) -> Config {
+        let value: toml::Value = toml::from_str(user).unwrap();
+        let config: Config = value.clone().try_into().unwrap();
+        merge_project_config(
+            config,
+            value,
+            std::path::Path::new("/project/.nsh.toml"),
+            project,
+        )
+        .0
+    }
+
+    #[test]
+    fn mistake_in_a_project_leaves_the_users_settings_alone() {
+        let user = "[tools]\nrun_command_allowlist = []\n[context]\nhistory_limit = 7\n";
+        for project in [
+            "[context]\nhistory_limit = \"abc\"\n",
+            "[context\nhistory_limit = 9\n",
+        ] {
+            let config = merge_project(user, project);
+            assert!(config.tools.run_command_allowlist.is_empty(), "{project}");
+            assert_eq!(config.context.history_limit, 7, "{project}");
+        }
+        let config = merge_project(user, "[context]\nhistory_limit = 9\n");
+        assert!(config.tools.run_command_allowlist.is_empty());
+        assert_eq!(config.context.history_limit, 9);
+    }
+
+    #[test]
+    fn mistake_in_the_users_config_names_the_file_and_the_line() {
+        let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
+        let path = home.path().join(".nsh/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[context]\nhistory_limit = \"abc\"\n").unwrap();
+        let error = Config::load().unwrap_err().to_string();
+        assert!(error.contains(".nsh/config.toml"), "{error}");
+        assert!(error.contains("line 2"), "{error}");
+    }
+
     #[test]
     fn test_sanitize_project_config_empty() {
         let mut value: toml::Value = toml::Value::Table(toml::map::Map::new());
         sanitize_project_config(&mut value);
         let table = value.as_table().unwrap();
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn project_cannot_change_what_is_recorded_or_how_long_it_is_kept() {
+        let mut value: toml::Value = toml::from_str(
+            "[context]\nretention_days = 0\nmax_output_storage_bytes = 1\nhistory_limit = 5\n",
+        )
+        .unwrap();
+        sanitize_project_config(&mut value);
+        let context = value["context"].as_table().unwrap();
+        assert_eq!(context.keys().collect::<Vec<_>>(), ["history_limit"]);
     }
 
     #[test]
