@@ -1184,8 +1184,10 @@ fn is_dev_command_allowed(command: &str) -> bool {
         }
     };
 
-    // The splitter ends a command at `)`, but what follows `$(...)` belongs to the same command
-    let command = crate::security::blank_quotes_in_comments(&command.replace(')', " "));
+    // The splitter ends a command at `)`, but what follows `$(...)` belongs to the same command.
+    // `sh` can be dash, which takes `&>` for `&` and `>`.
+    let command = command.replace(')', " ").replace("&>", "& >");
+    let command = crate::security::blank_ignored_quotes(&command);
     let commands = crate::security::split_on_shell_operators(&command);
     !commands.is_empty()
         && commands
@@ -1195,9 +1197,10 @@ fn is_dev_command_allowed(command: &str) -> bool {
                 let words = shell_words::split(&command)
                     .unwrap_or_else(|_| command.split_whitespace().map(String::from).collect());
                 let argv: Vec<&str> = words.iter().map(String::as_str).collect();
+                let argv = crate::security::skip_redirections(&argv);
                 // The first word too, because `started_commands` leaves out `NAME=value`
-                argv.first().is_some_and(|program| allow.contains(program))
-                    && crate::security::started_commands(&argv)
+                argv.first().is_none_or(|program| allow.contains(program))
+                    && crate::security::started_commands(argv)
                         .into_iter()
                         .all(is_allowed)
             })
@@ -1677,6 +1680,10 @@ mod tests {
             "git status; touch semi.txt",
             "env git push & cargo test",
             "cat a.txt # it's the list\ntouch b.txt\necho 'done'",
+            "cat <<EOF\nEOF\ntouch a.txt",
+            "cat <<EOF\necho it's\nEOF\ntouch a.txt\necho it's",
+            "echo ok &>/dev/null touch a.txt",
+            "2>/dev/null touch a.txt",
         ] {
             assert!(!is_dev_command_allowed(command), "{command}");
         }

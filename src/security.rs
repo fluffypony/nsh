@@ -130,9 +130,17 @@ pub(crate) fn split_on_pipes(pipeline: &str) -> Vec<String> {
     })
 }
 
-/// Blanks the quotes and backslashes in the comments of `cmd`. `sh` ignores them, so an
-/// apostrophe there must not hide the next lines from a check.
-pub(crate) fn blank_quotes_in_comments(cmd: &str) -> String {
+/// Blanks the quotes and backslashes that `sh` ignores: in the comments of `cmd` and in its
+/// here-documents. An apostrophe there must not hide the next lines from a check.
+pub(crate) fn blank_ignored_quotes(cmd: &str) -> String {
+    let blank = |text: &str| text.replace(['\'', '"', '\\'], " ");
+    // Everything after its first line counts as the text, because its end is hard to find
+    let here_document = cmd
+        .match_indices("<<")
+        .find(|(i, _)| !cmd[*i..].starts_with("<<<"))
+        .and_then(|(i, _)| cmd[i..].find('\n').map(|line| i + line));
+    let (cmd, text) = cmd.split_at(here_document.unwrap_or(cmd.len()));
+
     // Quoted text and escaped characters are tokens too, because a `#` in them starts no comment
     static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -141,10 +149,10 @@ pub(crate) fn blank_quotes_in_comments(cmd: &str) -> String {
         .unwrap()
     });
     let blanked = TOKEN.replace_all(cmd, |token: &regex::Captures| match token.get(2) {
-        Some(comment) => token[1].to_string() + &comment.as_str().replace(['\'', '"', '\\'], " "),
+        Some(comment) => token[1].to_string() + &blank(comment.as_str()),
         None => token[0].to_string(),
     });
-    blanked.into_owned()
+    blanked.into_owned() + &blank(text)
 }
 
 /// The commands inside `$(...)`, backticks, `<(...)` and `>(...)`. The shell runs
@@ -232,17 +240,33 @@ fn program_name(word: &str) -> String {
     word.rsplit('/').next().unwrap_or(word).to_lowercase()
 }
 
+/// `argv` without the redirections in front of the program, such as `2>/dev/null` in
+/// `2>/dev/null rm a`.
+pub(crate) fn skip_redirections<'a>(mut argv: &'a [&'a str]) -> &'a [&'a str] {
+    static OPERATOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:\d+|\{\w+\}|&)?(?:<<<|<<-?|<>|>>|>\||[<>])&?").unwrap()
+    });
+    while let Some(operator) = argv.first().and_then(|word| OPERATOR.find(word)) {
+        // The file name can be the next word
+        let words = 1 + usize::from(operator.end() == argv[0].len());
+        argv = argv.get(words..).unwrap_or_default();
+    }
+    argv
+}
+
 /// The commands that `argv` can start: itself and, behind wrappers such as
 /// `sudo -u root` or `nice -n 5`, the command they run. A wrapper option may take
 /// the next word as its value, so that word and the one after it are both tried.
 pub(crate) fn started_commands<'a>(argv: &'a [&'a str]) -> Vec<&'a [&'a str]> {
-    let Some(start) = argv
-        .iter()
-        .position(|word| !is_env_assignment(word) && !SHELL_KEYWORDS.contains(word))
-    else {
+    let mut argv = skip_redirections(argv);
+    while let Some((word, rest)) = argv.split_first()
+        && (is_env_assignment(word) || SHELL_KEYWORDS.contains(word))
+    {
+        argv = skip_redirections(rest);
+    }
+    if argv.is_empty() {
         return Vec::new();
-    };
-    let argv = &argv[start..];
+    }
     let mut found = vec![argv];
     if WRAPPERS.contains(&program_name(argv[0]).as_str()) {
         let mut after_option = false;
@@ -290,7 +314,7 @@ pub(crate) fn plain_commands(line: &str) -> Option<Vec<Vec<String>>> {
     static DISCARDED_OUTPUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:[012&]?>\s*/dev/null|2>&1)(\s|[;|&]|$)").unwrap()
     });
-    let line = blank_quotes_in_comments(line);
+    let line = blank_ignored_quotes(line);
     // Twice, because two of them can share the space between them
     let line = DISCARDED_OUTPUT.replace_all(&line, " $1");
     let line = DISCARDED_OUTPUT.replace_all(&line, " $1");
@@ -931,9 +955,14 @@ pub fn assess_command(cmd: &str) -> (RiskLevel, Option<&'static str>) {
     }
 
     // Both ways, because an interactive zsh has no comments
-    let without_quotes = blank_quotes_in_comments(cmd);
+    let without_quotes = blank_ignored_quotes(cmd);
     if without_quotes != cmd {
         let (risk, reason) = assess_command(&without_quotes);
+        update(risk, reason);
+    }
+    // Both ways here too: `sh` can be dash, which takes `&>` for `&` and `>`
+    if cmd.contains("&>") {
+        let (risk, reason) = assess_command(&cmd.replace("&>", "& >"));
         update(risk, reason);
     }
 
@@ -2035,6 +2064,48 @@ mod tests {
         let commands = plain_commands("ls # don't\ntouch a\n# it's").unwrap();
         assert!(commands.contains(&vec!["touch".into(), "a".into()]), "{commands:?}");
         assert_eq!(plain_commands("ls # don't\necho $(touch a)\n# it's"), None);
+    }
+
+    #[test]
+    fn test_here_document_does_not_hide_the_next_command() {
+        for command in [
+            "cat <<EOF\nit's\nEOF\nrm -rf ~\necho it's",
+            "cat > a <<-'EOF'\n\tit's\n\tEOF\nrm -rf ~ # it's",
+        ] {
+            assert_eq!(assess_command(command).0, RiskLevel::Dangerous, "{command}");
+        }
+        for command in ["cat <<< \"it's\"\necho 'a; rm b'", "cat <<EOF\nit is\nEOF"] {
+            assert_eq!(assess_command(command).0, RiskLevel::Safe, "{command}");
+        }
+    }
+
+    // --- redirections in front of the program ---
+
+    #[test]
+    fn test_redirection_does_not_hide_the_program() {
+        for command in [
+            "2>/dev/null rm -rf ~",
+            "2> /dev/null >out.txt rm -rf ~",
+            "2>&1 rm -rf ~",
+            "&>/dev/null rm -rf ~",
+            "<in.txt sudo >out.txt rm -rf ~",
+            "FOO=1 >'my file' rm -rf ~",
+            "{log}>out.txt rm -rf ~",
+            "<<<text rm -rf ~",
+            "make &>/dev/null rm -rf ~",
+            "curl https://example.com | 2>/dev/null sh",
+        ] {
+            assert_eq!(assess_command(command).0, RiskLevel::Dangerous, "{command}");
+        }
+        for command in [
+            "> out.txt",
+            "make &> build.log",
+            "2>/dev/null ls -la",
+            "ls > out.txt 2>&1",
+            "[ -f a ] && echo b",
+        ] {
+            assert_eq!(assess_command(command).0, RiskLevel::Safe, "{command}");
+        }
     }
 
     // --- split_on_shell_operators: empty parts from consecutive operators ---
