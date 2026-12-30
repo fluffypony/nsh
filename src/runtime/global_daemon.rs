@@ -1355,11 +1355,12 @@ fn try_execute_write(
             // ── Memory: record generic command execution ─────────────
             // Skip internal project switch marker; we already emit a dedicated ProjectSwitch event above.
             if command != "__nsh_project_switch" {
-                // Try to capture the per-command output from the per-session capture engine if present.
-                let mut captured_output: Option<String> = None;
+                // Ask the per-session capture engine only when no output came with the command:
+                // a wrapper that sends the output has nothing left to answer.
+                let mut captured_output = output;
                 #[cfg(unix)]
                 {
-                    if !tty.is_empty() {
+                    if captured_output.is_none() && !tty.is_empty() {
                         let req = crate::daemon::DaemonRequest::CaptureRead {
                             session: session.clone(),
                             max_lines: 500,
@@ -1373,10 +1374,6 @@ fn try_execute_write(
                                 .map(|s| s.to_string());
                         }
                     }
-                }
-                // Fallback to provided output (usually None in global path)
-                if captured_output.is_none() {
-                    captured_output = output.clone();
                 }
 
                 let event = crate::memory::types::ShellEvent {
@@ -2690,12 +2687,83 @@ mod tests_lifecycle {
             cwd: "/tmp".into(),
             exit_code: 1,
             started_at: chrono::Utc::now().to_rfc3339(),
-            tty: String::new(),
+            tty: "/dev/ttys999".into(),
             pid: 0,
             shell: "zsh".into(),
             duration_ms: Some(5),
             output: Some("something went wrong".into()),
         }
+    }
+
+    /// The writer's side of the daemon, without its thread.
+    struct Writer {
+        db: crate::db::Db,
+        memory: crate::memory::MemorySystem,
+    }
+
+    impl Writer {
+        fn new() -> Self {
+            Self {
+                db: crate::db::Db::open_in_memory().expect("open db"),
+                memory: crate::memory::MemorySystem::open_in_memory().expect("open memory"),
+            }
+        }
+
+        fn execute(&self, request: DaemonRequest) -> DaemonResponse {
+            let (memory_tx, _memory_rx) = mpsc::channel();
+            execute_write(
+                &self.db,
+                request,
+                &self.memory,
+                &MemoryTaskTracker::default(),
+                &memory_tx,
+                &MemoryQueueGuards::new(),
+                &mut std::collections::HashMap::new(),
+            )
+        }
+    }
+
+    /// Keeps the prompts that a model would get.
+    #[derive(Default)]
+    struct RecordingLlm(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::memory::llm_adapter::MemoryLlmClient for RecordingLlm {
+        async fn complete_json(&self, prompt: &str) -> anyhow::Result<serde_json::Value> {
+            self.0.lock().unwrap().push(prompt.to_string());
+            Ok(serde_json::json!([]))
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn memory_gets_the_output_that_came_with_the_command() {
+        let _home = temp_home();
+        // The wrapper has given the output away with the command, so nothing is left to read.
+        let listener =
+            std::os::unix::net::UnixListener::bind(crate::daemon::daemon_socket_path("s1"))
+                .expect("bind session socket");
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = nsh_proto::sync_framing::read_frame(&mut stream);
+                let nothing = DaemonResponse::ok_with_payload(serde_json::json!({"output": ""}));
+                let _ = nsh_proto::sync_framing::write_message(&mut stream, &nothing);
+            }
+        });
+        let writer = Writer::new();
+        let llm = RecordingLlm::default();
+
+        writer.execute(failed_command("make"));
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(writer.memory.flush_ingestion(&llm))
+            .unwrap();
+
+        let prompts = llm.0.into_inner().unwrap();
+        assert!(
+            prompts.len() == 1 && prompts[0].contains("something went wrong"),
+            "{prompts:?}"
+        );
     }
 
     fn remembered_commands() -> Vec<String> {
