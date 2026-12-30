@@ -26,6 +26,14 @@ const MAX_ROWS_PER_SECOND: usize = 100_000;
 /// A longer line is split in the history, because output without a line break has no end.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
+struct Row {
+    /// What the screen shows.
+    shown: String,
+    /// What the history does not have yet: the text, and whether the line goes on in the
+    /// next row.
+    unsaved: Option<(String, bool)>,
+}
+
 pub struct CaptureEngine {
     parser: vt100::Parser,
     /// The escape sequence that is being received.
@@ -45,6 +53,8 @@ pub struct CaptureEngine {
     max_history_lines: usize,
     /// The last line of the history goes on in the next row of the screen.
     line_open: bool,
+    /// The rows of the screen as they were at the last mark, from the top.
+    known_rows: VecDeque<Row>,
     mark_state: Option<(usize, Vec<String>)>,
     /// True when we're inside an OSC 133;C..D boundary (command output region).
     osc133_in_command_output: bool,
@@ -96,6 +106,7 @@ impl CaptureEngine {
             history_lines: VecDeque::new(),
             max_history_lines: max_scrollback_lines,
             line_open: false,
+            known_rows: VecDeque::new(),
             mark_state: None,
             osc133_in_command_output: false,
             osc133_command_output: Vec::new(),
@@ -209,8 +220,7 @@ impl CaptureEngine {
             self.paused_until = Some(Instant::now() + Duration::from_secs(self.pause_seconds));
             if !self.suppressed {
                 self.suppressed = true;
-                self.save_scrolled();
-                self.line_open = false;
+                self.save_screen();
                 self.push_history_line(
                     "[nsh: output capture suppressed (high output rate)]".into(),
                 );
@@ -274,14 +284,16 @@ impl CaptureEngine {
     /// the history or at the screen does this first.
     fn save_scrolled(&mut self) {
         if self.scrolled > PIECE_BYTES {
-            // The parser may have forgotten the rows before these
+            // The parser forgot some rows. The next ones can be known rows, so skip as many
+            self.scrolled -= self.known_rows.len();
+            self.known_rows.clear();
             self.line_open = false;
         }
         while self.scrolled > 0 {
             self.parser.screen_mut().set_scrollback(self.scrolled);
             for row in self.visible_rows(self.scrolled) {
                 self.scrolled -= 1;
-                self.save_row(row);
+                self.scroll_off(row);
             }
         }
         self.parser.screen_mut().set_scrollback(0);
@@ -309,8 +321,15 @@ impl CaptureEngine {
             self.parser.process(piece);
             let after = self.visible_rows(count);
             if line_break || after != before && after.first() == before.get(1) {
-                self.save_row(before.swap_remove(0));
+                self.scroll_off(before.swap_remove(0));
             }
+        }
+    }
+
+    fn scroll_off(&mut self, row: (String, bool)) {
+        let known = self.known_rows.pop_front();
+        if let Some(row) = unsaved(known.as_ref(), row) {
+            self.save_row(row);
         }
     }
 
@@ -322,6 +341,7 @@ impl CaptureEngine {
         self.parser.process(&[if byte == b'f' { b'H' } else { byte }]);
         if (self.sequence.as_slice(), byte) == (b"\x1b", b'c') {
             self.region_rows = 0;
+            self.known_rows.clear();
             self.line_open = false;
         }
         if byte == b'r'
@@ -349,27 +369,65 @@ impl CaptureEngine {
             .collect()
     }
 
+    fn screen_rows(&mut self) -> Vec<Row> {
+        self.save_scrolled();
+        self.visible_rows(usize::MAX)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| Row {
+                shown: row.0.clone(),
+                unsaved: unsaved(self.known_rows.get(i), row),
+            })
+            .collect()
+    }
+
+    /// Adds what is on the screen to the history, so that later output can be told apart
+    /// from it.
+    fn save_screen(&mut self) {
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        let cursor_row = usize::from(self.parser.screen().cursor_position().0);
+        let mut rows = self.screen_rows();
+        let last = rows.iter().rposition(|row| !row.shown.is_empty());
+        rows.truncate(last.map_or(0, |last| last + 1).max(cursor_row));
+        for row in &mut rows {
+            if let Some(row) = row.unsaved.take() {
+                self.save_row(row);
+            }
+        }
+        self.known_rows = rows.into();
+        self.line_open = false;
+    }
+
+    /// The history from `start` on and the rows of the screen that it does not have yet.
+    fn lines_from(&mut self, start: usize) -> Vec<String> {
+        let mut lines: Vec<String> = self.history_lines.iter().skip(start).cloned().collect();
+        if self.parser.screen().alternate_screen() {
+            return lines;
+        }
+        let mut line_open = self.line_open;
+        for (text, wrapped) in self.screen_rows().into_iter().filter_map(|row| row.unsaved) {
+            match lines.last_mut() {
+                Some(line) if line_open => line.push_str(&text),
+                _ => lines.push(text),
+            }
+            line_open = wrapped;
+        }
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
+
     pub fn get_lines(&mut self, max_lines: usize) -> String {
         if self.parser.screen().alternate_screen() {
             return String::new();
         }
 
         self.save_scrolled();
-        let visible = self.parser.screen().contents();
-        let vis_lines: Vec<&str> = visible.lines().collect();
-
-        let history_needed = max_lines.saturating_sub(vis_lines.len());
-        let history_start = self.history_lines.len().saturating_sub(history_needed);
-        let mut result: Vec<&str> = self
-            .history_lines
-            .iter()
-            .skip(history_start)
-            .map(|s| s.as_str())
-            .collect();
-        result.extend(vis_lines);
-
-        let final_start = result.len().saturating_sub(max_lines);
-        let combined = result[final_start..].join("\n");
+        let lines = self.lines_from(self.history_lines.len().saturating_sub(max_lines));
+        let combined = lines[lines.len().saturating_sub(max_lines)..].join("\n");
 
         combined
             .replace("\r\n", "\n")
@@ -384,7 +442,7 @@ impl CaptureEngine {
     }
 
     pub fn mark(&mut self) {
-        self.save_scrolled();
+        self.save_screen();
         let visible = self.parser.screen().contents();
         let cur_lines: Vec<String> = visible.lines().map(|l| l.to_string()).collect();
         self.mark_state = Some((self.history_lines.len(), cur_lines));
@@ -392,39 +450,19 @@ impl CaptureEngine {
 
     pub fn capture_since_mark(&mut self, max_bytes: usize) -> Option<String> {
         self.save_scrolled();
-        let (mark_hist_len, mark_visible) = self.mark_state.take()?;
-
-        let visible = self.parser.screen().contents();
-        let cur_visible: Vec<&str> = visible.lines().collect();
-
-        let clamped_mark = mark_hist_len.min(self.history_lines.len());
-        let new_history: Vec<&str> = self
-            .history_lines
-            .iter()
-            .skip(clamped_mark)
-            .map(|s| s.as_str())
-            .collect();
-
-        let overlap = longest_suffix_prefix_overlap(
-            &mark_visible.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-            &cur_visible,
-        );
-        let trimmed_visible = if overlap < cur_visible.len() {
-            &cur_visible[overlap..]
-        } else {
-            &[]
-        };
-
-        let mut all: Vec<&str> = Vec::new();
-        all.extend_from_slice(&new_history);
-        all.extend_from_slice(trimmed_visible);
-
-        if all.is_empty() {
-            return Some(String::new());
+        let (mark, mark_visible) = self.mark_state.take()?;
+        let mut lines = self.lines_from(mark);
+        if self.parser.screen().alternate_screen() {
+            // A shell in tmux or screen. Nobody counts the rows that scroll there
+            let visible = self.parser.screen().contents();
+            let visible: Vec<&str> = visible.lines().collect();
+            let overlap = longest_suffix_prefix_overlap(
+                &mark_visible.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                &visible,
+            );
+            lines.extend(visible[overlap..].iter().map(|line| line.to_string()));
         }
-
-        let joined = all.join("\n");
-        Some(truncate_for_storage(&joined, max_bytes))
+        Some(truncate_for_storage(&lines.join("\n"), max_bytes))
     }
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
@@ -459,6 +497,14 @@ impl CaptureEngine {
             erase += &format!("\x1b[{}d\x1b[{}G", row + 1, col + 1);
             self.parser.process(erase.as_bytes());
         }
+    }
+}
+
+/// What the history does not have of a row of the screen. `known` says what it was before.
+fn unsaved(known: Option<&Row>, row: (String, bool)) -> Option<(String, bool)> {
+    match known {
+        Some(known) if known.shown == row.0 => known.unsaved.clone(),
+        _ => Some(row),
     }
 }
 
@@ -1596,6 +1642,10 @@ mod tests {
         for rows in [2, 24, 50] {
             assert_eq!(captured(rows, &numbered(1..=120)), expected(&numbered(1..=120)));
         }
+        let long: String = (1..=60)
+            .map(|i| format!("{i} {}\r\n", "0123456789".repeat(25)))
+            .collect();
+        assert_eq!(captured(24, &long), expected(&long));
     }
 
     #[test]
@@ -1616,8 +1666,8 @@ mod tests {
         for i in 1..=99 {
             let bar = format!("Progress: [{i:>3}%] [{}]", "#".repeat(i / 2));
             output += &format!("\x1b7\x1b[24;0f\x1b[42m\x1b[30m{bar}\x1b[49m\x1b[39m\x1b8");
-            // Some lines repeat
-            let line = format!("Unpacking package{} ...", i / 2);
+            // Some lines repeat and some are longer than a row
+            let line = format!("Unpacking package{} ...{}", i / 2, "x".repeat(i / 2 * 2));
             output += &format!("{line}\r\n");
             wanted += &format!("\n{line}");
         }
@@ -1686,13 +1736,64 @@ mod tests {
         assert!(output.ends_with(&expected(&numbered(1..=100))), "{output}");
     }
 
+    #[test]
+    fn earlier_output_is_not_part_of_the_output() {
+        for earlier in [0, 5, 100, 1100] {
+            for lines in [1, 10, 30, 100] {
+                let mut eng = engine_with_earlier_output(earlier);
+                eng.process(numbered(1..=lines).as_bytes());
+                let wanted = expected(&numbered(1..=lines));
+                assert_eq!(stored(&mut eng), wanted, "{earlier} lines, then {lines}");
+            }
+        }
+
+        // Line breaks alone push everything off the screen in one read
+        let mut eng = engine_with_earlier_output(100);
+        eng.process("\n".repeat(3000).as_bytes());
+        assert_eq!(stored(&mut eng), "");
+    }
+
+    // GNU screen runs its shells in the alternate screen.
+    #[test]
+    fn earlier_output_is_left_out_in_the_alternate_screen() {
+        let mut eng = engine_with_earlier_output(5);
+        eng.process(b"\x1b[?1049h\x1b[2J\x1b[H");
+        eng.process(numbered(1..=22).as_bytes());
+        eng.mark();
+        eng.process(numbered(23..=30).as_bytes());
+        assert_eq!(stored(&mut eng), expected(&numbered(23..=30)));
+    }
+
     // Only the last rows of a flood are read, and those have to be complete.
     #[test]
     fn the_end_of_a_flood_is_captured() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        let mut eng = engine_with_earlier_output(10);
         eng.rate_rows = MAX_ROWS_PER_SECOND;
         eng.process(numbered(1..=5000).as_bytes());
         assert_eq!(eng.get_lines(1000), expected(&numbered(4001..=5000)));
+
+        // Earlier output does not come back when only a few rows are lost
+        eng.mark();
+        eng.process("\n".repeat(1040).as_bytes());
+        assert_eq!(stored(&mut eng), "");
+
+        eng.process(numbered(1..=2000).as_bytes());
+        eng.mark();
+        eng.process(numbered(1..=120).as_bytes());
+        eng.process(b"\x1b[?1049h\x1b[2Jan editor\x1b[?1049l");
+        assert_eq!(stored(&mut eng), expected(&numbered(1..=120)));
+    }
+
+    // The terminal context holds everything once, whether it was marked or not.
+    #[test]
+    fn lines_on_the_screen_are_not_repeated_in_the_context() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        for i in 0..10 {
+            eng.process(numbered(i * 10 + 1..=i * 10 + 10).as_bytes());
+            eng.mark();
+        }
+        assert_eq!(eng.get_lines(1000), expected(&numbered(1..=100)));
+        assert_eq!(eng.get_lines(3), expected(&numbered(98..=100)));
     }
 
     // A client that writes late and reads slowly gets the whole reply, although the
