@@ -85,11 +85,7 @@ install_from_release() {
 
     [[ -z "$LATEST" ]] && return 1
 
-    local archive_ext="tar.gz"
-    if [[ "$TARGET" == *windows* ]]; then
-        archive_ext="zip"
-    fi
-    local URL="https://github.com/$REPO/releases/download/${LATEST}/nsh-${TARGET}.${archive_ext}"
+    local URL="https://github.com/$REPO/releases/download/${LATEST}/nsh-${TARGET}.tar.gz"
     info "Downloading nsh $LATEST for $TARGET..."
 
     local TMP
@@ -106,9 +102,8 @@ install_from_release() {
         fi
 
         # GitHub checksum verification
-        local SHA_URL="https://github.com/$REPO/releases/download/${LATEST}/nsh-${TARGET}.${archive_ext}.sha256"
         local expected_sha=""
-        if curl -fsSL "$SHA_URL" -o "$TMP/nsh.sha256" 2>/dev/null; then
+        if curl -fsSL "$URL.sha256" -o "$TMP/nsh.sha256" 2>/dev/null; then
             expected_sha="$(awk '{print $1}' "$TMP/nsh.sha256")"
         fi
 
@@ -123,11 +118,7 @@ install_from_release() {
             warn "No checksum file available, skipping verification"
         fi
 
-        if [[ "$archive_ext" == "zip" ]]; then
-            unzip -oq "$TMP/nsh_archive" -d "$TMP"
-        else
-            tar xzf "$TMP/nsh_archive" -C "$TMP"
-        fi
+        tar xzf "$TMP/nsh_archive" -C "$TMP"
 
         # Compute SHA256 of extracted core binary (nsh) used by DNS TXT update records
         local binary_sha=""

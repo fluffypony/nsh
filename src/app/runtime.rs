@@ -83,7 +83,8 @@ pub(super) async fn handle_update_command() -> anyhow::Result<()> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_path_buf();
-        if path.file_name().map(|name| name == "nsh").unwrap_or(false) {
+        // `nsh` or `nsh.exe`: the core program. The shim beside it is `nsh-shim`.
+        if path.file_stem().is_some_and(|name| name == "nsh") {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)

@@ -6,27 +6,29 @@ $repo = "fluffypony/nsh"
 
 $latest = (Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest").tag_name
 $baseUrl = "https://github.com/$repo/releases/download/$latest"
-$zipUrl = "$baseUrl/nsh-$target.zip"
-$shaUrl = "$baseUrl/nsh-$target.zip.sha256"
+$archiveUrl = "$baseUrl/nsh-$target.tar.gz"
+$shaUrl = "$archiveUrl.sha256"
 
 $installDir = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME "bin" } else { Join-Path $env:LOCALAPPDATA "nsh\bin" }
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
 $tmpDir = Join-Path $env:TEMP "nsh-install-$PID"
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-$zipPath = Join-Path $tmpDir "nsh.zip"
+$archivePath = Join-Path $tmpDir "nsh.tar.gz"
 $shaPath = Join-Path $tmpDir "nsh.sha256"
 
-Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath
 Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath
 
 $expected = (Get-Content $shaPath).Split(" ")[0].Trim()
-$actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$actual = (Get-FileHash $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -ne $expected.ToLowerInvariant()) {
     throw "Checksum verification failed. Expected $expected got $actual"
 }
 
-Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+# Windows 10 and later ship tar. The full path avoids a GNU tar from Git or MSYS.
+& "$env:SystemRoot\System32\tar.exe" -xzf $archivePath -C $tmpDir
+if ($LASTEXITCODE -ne 0) { throw "Could not unpack $archivePath" }
 
 # Place both binaries when available:
 #  - Shim: install to cargo bin as 'nsh.exe' only if not already present (it's frozen)

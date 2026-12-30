@@ -228,14 +228,10 @@ package_target() {
   local manifest="$4"
 
   # Both binaries are built by cargo: shim (nsh) and core (nsh-core)
-  local bin_shim="${ROOT_DIR}/target/${target}/release/nsh"
-  local bin_core="${ROOT_DIR}/target/${target}/release/nsh-core"
-  local is_windows=0
-  if [[ "${target}" == *"windows"* ]]; then
-    bin_shim="${bin_shim}.exe"
-    bin_core="${bin_core}.exe"
-    is_windows=1
-  fi
+  local exe=""
+  [[ "${target}" == *"windows"* ]] && exe=".exe"
+  local bin_shim="${ROOT_DIR}/target/${target}/release/nsh${exe}"
+  local bin_core="${ROOT_DIR}/target/${target}/release/nsh-core${exe}"
   [[ -x "${bin_shim}" ]] || error "shim binary not found for ${target}: ${bin_shim}"
   [[ -x "${bin_core}" ]] || error "core binary not found for ${target}: ${bin_core}"
 
@@ -245,21 +241,11 @@ package_target() {
   # Archive layout:
   #   - 'nsh' is the core binary (for auto-update compatibility)
   #   - 'nsh-shim' is the shim binary (installed once if missing)
-  if (( is_windows )); then
-    cp "${bin_core}" "${tmp}/nsh.exe"
-    cp "${bin_shim}" "${tmp}/nsh-shim.exe"
-  else
-    cp "${bin_core}" "${tmp}/nsh"
-    cp "${bin_shim}" "${tmp}/nsh-shim"
-  fi
+  cp "${bin_core}" "${tmp}/nsh${exe}"
+  cp "${bin_shim}" "${tmp}/nsh-shim${exe}"
 
   local archive="${out_dir}/nsh-${target}.tar.gz"
-  if (( is_windows )); then
-    archive="${out_dir}/nsh-${target}.zip"
-    (cd "${tmp}" && zip -q "${archive}" nsh.exe nsh-shim.exe)
-  else
-    tar -C "${tmp}" -czf "${archive}" nsh nsh-shim
-  fi
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "${tmp}" -czf "${archive}" "nsh${exe}" "nsh-shim${exe}"
 
   local archive_sha
   archive_sha="$(sha256_file "${archive}")"
