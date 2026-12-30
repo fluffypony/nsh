@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::daemon_db::DbAccess;
@@ -724,16 +724,18 @@ async fn execute_bash(
             .as_secs(),
     ));
 
-    let epoch_stdout = std::sync::Arc::clone(&last_output_epoch);
-    let stdout_task = tokio::spawn(async move {
-        let (s, last_seen) = read_output_stream(stdout, Some(epoch_stdout)).await?;
-        Ok::<(String, tokio::time::Instant), std::io::Error>((s, last_seen))
-    });
-    let epoch_stderr = std::sync::Arc::clone(&last_output_epoch);
-    let stderr_task = tokio::spawn(async move {
-        let (s, now) = read_output_stream(stderr, Some(epoch_stderr)).await?;
-        Ok::<(String, tokio::time::Instant), std::io::Error>((s, now))
-    });
+    let stdout_text = Arc::new(Mutex::new(Some(String::new())));
+    let stdout_task = tokio::spawn(read_output_stream(
+        stdout,
+        Arc::clone(&last_output_epoch),
+        Arc::clone(&stdout_text),
+    ));
+    let stderr_text = Arc::new(Mutex::new(Some(String::new())));
+    let stderr_task = tokio::spawn(read_output_stream(
+        stderr,
+        Arc::clone(&last_output_epoch),
+        Arc::clone(&stderr_text),
+    ));
 
     let mut timeout_duration = std::time::Duration::from_secs(timeout_seconds);
     let timeout_sleep = tokio::time::sleep(timeout_duration);
@@ -818,15 +820,17 @@ async fn execute_bash(
         }
     };
 
-    let (stdout_text, _last_seen) = stdout_task
-        .await
-        .map_err(|e| anyhow::anyhow!("stdout task failed: {e}"))??;
-    let (stderr_text, _) = stderr_task
-        .await
-        .map_err(|e| anyhow::anyhow!("stderr task failed: {e}"))??;
+    // A background process can hold the pipes open for hours, so do not wait for their end
+    let readers = async { (stdout_task.await, stderr_task.await) };
+    if let Ok((stdout, stderr)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), readers).await
+    {
+        stdout.map_err(|e| anyhow::anyhow!("stdout task failed: {e}"))??;
+        stderr.map_err(|e| anyhow::anyhow!("stderr task failed: {e}"))??;
+    }
 
-    let mut combined = String::new();
-    combined.push_str(&stdout_text);
+    let mut combined = stdout_text.lock().unwrap().take().unwrap_or_default();
+    let stderr_text = stderr_text.lock().unwrap().take().unwrap_or_default();
     if !stderr_text.is_empty() {
         if !combined.ends_with('\n') && !combined.is_empty() {
             combined.push('\n');
@@ -851,36 +855,37 @@ async fn execute_bash(
 
 async fn read_output_stream<R>(
     mut reader: R,
-    epoch: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-) -> std::io::Result<(String, tokio::time::Instant)>
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    out: Arc<Mutex<Option<String>>>,
+) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
 
-    let mut out = String::new();
     let mut buf = [0_u8; 2048];
-    let mut last_seen = tokio::time::Instant::now();
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
+        let mut out = out.lock().unwrap();
+        // None once the tool has returned: from then on, only keep the pipe empty
+        let Some(out) = out.as_mut() else {
+            continue;
+        };
         let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
         eprint!("{chunk}");
         out.push_str(&chunk);
-        last_seen = tokio::time::Instant::now();
-        if let Some(ref epoch) = epoch {
-            epoch.store(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        epoch.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
-    Ok((out, last_seen))
+    Ok(())
 }
 
 fn estimate_timeout_seconds(command: &str, working_dir: &Path) -> u64 {
@@ -1326,6 +1331,23 @@ mod tests {
         assert!(patched.starts_with("Error: "), "{patched}");
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "DB_PASSWORD=hunter2\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_does_not_wait_for_a_background_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = json!({"command": "env sleep 8 & echo $!"});
+        let start = std::time::Instant::now();
+
+        let output = execute_bash(&input, &Config::default(), &Arc::default(), dir.path())
+            .await
+            .unwrap();
+
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        let pid: i32 = output.strip_prefix("exit_code=0\n").unwrap().parse().unwrap();
+        // SAFETY: the test started this process. It has to be alive, and must not outlive the test.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "sleep is gone");
     }
 
     #[test]
