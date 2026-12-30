@@ -24,6 +24,13 @@ pub(super) fn handle_config_command(action: Option<ConfigAction>) -> anyhow::Res
                 eprintln!("No config file found at {}", path.display());
                 eprintln!("Run with defaults or create one.");
             }
+            // EDITOR can hold arguments, such as `code --wait`.
+            #[cfg(unix)]
+            std::process::Command::new("sh")
+                .args(["-c", &format!("{editor} \"$@\""), &editor])
+                .arg(&path)
+                .status()?;
+            #[cfg(not(unix))]
         }
         Some(ConfigAction::Edit) => {
             let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
