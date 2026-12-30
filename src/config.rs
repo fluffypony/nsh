@@ -544,8 +544,20 @@ impl ProviderAuth {
         if let Some(key) = env_api_key(provider_name) {
             return Ok(Zeroizing::new(key));
         }
+        let path = Config::path();
+        let mut message = format!(
+            "No API key for {provider_name}: set api_key or api_key_cmd under \
+             [provider.{provider_name}] in {}",
+            path.display()
+        );
+        if !path.exists() {
+            message.push_str(" (this file does not exist)");
+        }
         let env_var = api_key_env_var(provider_name);
-        anyhow::bail!("No API key for {provider_name} (tried config, api_key_cmd, ${env_var})")
+        if !env_var.is_empty() {
+            message.push_str(&format!(", or set ${env_var}"));
+        }
+        anyhow::bail!(message)
     }
 
     /// Whether a key is configured. Does not run `api_key_cmd`, which can be slow
@@ -3555,6 +3567,32 @@ model = "search-model"
         let err_msg = result.unwrap_err().to_string();
         assert!(err_msg.contains("No API key for anthropic"));
         assert!(err_msg.contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_missing_key_names_the_config_file() {
+        let (_home, _g1, _g2, _g3) = temp_home_env();
+        let _key = EnvVarGuard::remove("OPENROUTER_API_KEY");
+        let path = Config::path();
+        let missing = || {
+            ProviderAuth::default()
+                .resolve_api_key("openrouter")
+                .unwrap_err()
+                .to_string()
+        };
+        // Someone whose config is in another folder must see where nsh looks.
+        assert_eq!(
+            missing(),
+            format!(
+                "No API key for openrouter: set api_key or api_key_cmd under [provider.openrouter] \
+                 in {} (this file does not exist), or set $OPENROUTER_API_KEY",
+                path.display()
+            )
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(!missing().contains("does not exist"));
     }
 
     #[test]
