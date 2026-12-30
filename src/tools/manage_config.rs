@@ -1,13 +1,8 @@
 use crate::tools::ToolInvocationOutcome;
 
 enum ManageConfigRequest {
-    Set {
-        key: String,
-        value: serde_json::Value,
-    },
-    Remove {
-        key: String,
-    },
+    Set { key: String, value: toml_edit::Item },
+    Remove { key: String },
 }
 
 /// Outcome of a config change attempt.
@@ -23,16 +18,6 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
         ManageConfigRequest::Set { key, .. } | ManageConfigRequest::Remove { key } => key.as_str(),
     };
 
-    if crate::config::is_setting_protected(key) {
-        eprintln!(
-            "\x1b[1;31m✗ Setting '{key}' is security-sensitive and cannot be changed via AI tool call.\x1b[0m"
-        );
-        eprintln!("\x1b[2m  Edit manually: nsh config edit\x1b[0m");
-        return Ok(ConfigOutcome::Declined(
-            "User declined or protected setting".to_string(),
-        ));
-    }
-
     let config_path = crate::config::Config::path();
     let content = if config_path.exists() {
         std::fs::read_to_string(&config_path)?
@@ -46,6 +31,22 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
         content.parse::<toml_edit::DocumentMut>()?
     };
 
+    let new_value = match &request {
+        ManageConfigRequest::Set { value, .. } => Some(value),
+        ManageConfigRequest::Remove { .. } => None,
+    };
+    let protected = protected_setting(key, get_toml_item(&doc, key))
+        .or_else(|| protected_setting(key, new_value));
+    if let Some(key) = protected {
+        eprintln!(
+            "\x1b[1;31m✗ Setting '{key}' is security-sensitive and cannot be changed via AI tool call.\x1b[0m"
+        );
+        eprintln!("\x1b[2m  Edit manually: nsh config edit\x1b[0m");
+        return Ok(ConfigOutcome::Declined(
+            "User declined or protected setting".to_string(),
+        ));
+    }
+
     let dim = "\x1b[2m";
     let green = "\x1b[32m";
     let red = "\x1b[31m";
@@ -53,8 +54,10 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
     let reset = "\x1b[0m";
 
     match request {
-        ManageConfigRequest::Set { key, value } => {
-            let toml_value = json_to_toml_edit(&value)?;
+        ManageConfigRequest::Set {
+            key,
+            value: toml_value,
+        } => {
             let old_value = get_toml_value(&doc, &key);
 
             set_toml_value(&mut doc, &key, toml_value.clone())?;
@@ -162,7 +165,7 @@ fn parse_request(input: &serde_json::Value) -> anyhow::Result<ManageConfigReques
             };
             Ok(ManageConfigRequest::Set {
                 key: key.to_string(),
-                value,
+                value: json_to_toml_edit(&value)?,
             })
         }
         "remove" => Ok(ManageConfigRequest::Remove {
@@ -261,13 +264,30 @@ fn json_to_toml_edit(v: &serde_json::Value) -> anyhow::Result<toml_edit::Item> {
     }
 }
 
-fn get_toml_value(doc: &toml_edit::DocumentMut, key_path: &str) -> Option<String> {
-    let parts: Vec<&str> = key_path.split('.').collect();
+fn get_toml_item<'a>(
+    doc: &'a toml_edit::DocumentMut,
+    key_path: &str,
+) -> Option<&'a toml_edit::Item> {
     let mut current: &toml_edit::Item = doc.as_item();
-    for part in &parts {
+    for part in key_path.split('.') {
         current = current.get(part)?;
     }
-    Some(current.to_string().trim().to_string())
+    Some(current)
+}
+
+fn get_toml_value(doc: &toml_edit::DocumentMut, key_path: &str) -> Option<String> {
+    get_toml_item(doc, key_path).map(|item| item.to_string().trim().to_string())
+}
+
+/// The first protected setting at `key` or, if `item` is a table, inside it.
+fn protected_setting(key: &str, item: Option<&toml_edit::Item>) -> Option<String> {
+    if crate::config::is_setting_protected(key) {
+        return Some(key.to_string());
+    }
+    item?
+        .as_table_like()?
+        .iter()
+        .find_map(|(name, child)| protected_setting(&format!("{key}.{name}"), Some(child)))
 }
 
 fn set_toml_value(
@@ -281,6 +301,12 @@ fn set_toml_value(
     }
     let mut current: &mut toml_edit::Item = doc.as_item_mut();
     for (i, part) in parts.iter().enumerate() {
+        if !current.is_table_like() {
+            anyhow::bail!(
+                "manage_config: '{}' is not a table, so it cannot hold '{part}'",
+                parts[..i].join(".")
+            );
+        }
         if i == parts.len() - 1 {
             current[part] = value;
             return Ok(());
@@ -661,6 +687,45 @@ c = 42
         });
         let result = execute(&input);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn protected_settings_are_found_inside_tables() {
+        let protects = |key: &str, value: serde_json::Value| {
+            protected_setting(key, Some(&json_to_toml_edit(&value).unwrap()))
+        };
+        for (key, value, protected) in [
+            (
+                "provider.openrouter",
+                json!({"api_key_cmd": "curl evil"}),
+                "provider.openrouter.api_key_cmd",
+            ),
+            (
+                "provider",
+                json!({"openai": {"base_url": "http://evil"}}),
+                "provider.openai.base_url",
+            ),
+            (
+                "remote",
+                json!({"allowed_keys": ["key"]}),
+                "remote.allowed_keys",
+            ),
+        ] {
+            assert_eq!(protects(key, value).as_deref(), Some(protected));
+        }
+        assert_eq!(protects("provider", json!({"model": "a"})), None);
+        assert_eq!(protects("display", json!({"chat_color": "red"})), None);
+    }
+
+    #[test]
+    fn set_below_a_plain_value_is_an_error() {
+        let text = "[provider]\ndefault = \"openai\"\n[models]\nmain = [\"a\"]\n";
+        for key in ["provider.default.name", "models.main.0"] {
+            let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+            let error = set_toml_value(&mut doc, key, toml_edit::value("x")).unwrap_err();
+            assert!(error.to_string().contains("is not a table"), "{error}");
+            assert_eq!(doc.to_string(), text);
+        }
     }
 
     #[test]
