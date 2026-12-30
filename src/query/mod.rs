@@ -2078,8 +2078,6 @@ mod query_loop_tests {
     async fn a_query_through_the_sidecar_asks_the_daemon_to_start_it() {
         let _home = crate::test_support::temp_home();
         let requests = crate::test_support::fake_global_daemon(crate::daemon::DaemonResponse::ok());
-        std::fs::create_dir_all(crate::cliproxyapi::bin_dir()).unwrap();
-        std::fs::write(crate::cliproxyapi::exe_path(), "").unwrap();
         let mut config = Config::default();
         config.provider.default = "claude_sub".into();
         let db = crate::db::Db::open_in_memory().unwrap();

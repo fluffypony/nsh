@@ -15,6 +15,9 @@ use std::time::Duration;
 pub const CLIPROXYAPI_RELEASES_URL: &str =
     "https://api.github.com/repos/router-for-me/CLIProxyAPIPlus/releases/latest";
 
+pub const NOT_INSTALLED: &str = "CLIProxyAPI is not installed, and nsh can no longer download it, \
+     because its project was removed from GitHub";
+
 // ── Path helpers ─────────────────────────────────────────────────────────────
 
 pub fn nsh_dir() -> PathBuf {
@@ -97,6 +100,7 @@ pub async fn check_for_update() -> Result<Option<(String, String)>> {
         .get(CLIPROXYAPI_RELEASES_URL)
         .send()
         .await?
+        .error_for_status()?
         .json::<serde_json::Value>()
         .await?;
 
@@ -142,7 +146,13 @@ pub async fn download_and_install(url: &str, version: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(bin_dir())?;
     let dest = exe_path();
     let tmp_path = dest.with_extension("tmp");
-    let bytes = client.get(url).send().await?.bytes().await?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
 
     // If a tarball, try to extract the binary entry; else write directly
     if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
@@ -258,7 +268,7 @@ debug: false
 pub fn start_sidecar(port: u16) -> Result<Child> {
     let exe = exe_path();
     if !exe.exists() {
-        anyhow::bail!("CLIProxyAPI binary not found at {}", exe.display());
+        anyhow::bail!(NOT_INSTALLED);
     }
     let cfg = generate_config(port)?;
     let log = log_file();
@@ -424,7 +434,7 @@ pub fn login_flag_for_provider(provider: &str) -> Option<&'static str> {
 pub fn run_oauth_login(provider: &str) -> Result<bool> {
     let exe = exe_path();
     if !exe.exists() {
-        anyhow::bail!("CLIProxyAPI binary not found. The daemon should download it shortly.");
+        anyhow::bail!(NOT_INSTALLED);
     }
     let flag = login_flag_for_provider(provider)
         .ok_or_else(|| anyhow::anyhow!("No login flow defined for provider '{provider}'"))?;

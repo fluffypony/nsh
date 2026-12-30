@@ -621,50 +621,45 @@ fn spawn_sidecar_update_checker() -> anyhow::Result<()> {
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                let mut last_status = String::from("unknown");
-                let mut last_version: Option<String> = None;
-                if let Ok(runtime) = runtime {
-                    let (status, version_opt) = runtime.block_on(async move {
-                        match crate::cliproxyapi::check_for_update().await {
-                            Ok(Some((url, version))) => {
-                                match crate::cliproxyapi::download_and_install(&url, &version).await
-                                {
-                                    Ok(_) => {
-                                        let _ = crate::cliproxyapi::stop_sidecar();
-                                        let _ = crate::cliproxyapi::ensure_running();
-                                        ("updated".to_string(), Some(version))
-                                    }
-                                    Err(_) => ("failed".to_string(), Some(version)),
-                                }
-                            }
-                            Ok(None) => (
-                                "up_to_date".to_string(),
-                                std::fs::read_to_string(crate::cliproxyapi::version_file()).ok(),
-                            ),
-                            Err(_) => (
-                                "error".to_string(),
-                                std::fs::read_to_string(crate::cliproxyapi::version_file()).ok(),
-                            ),
-                        }
-                    });
-                    last_status = status;
-                    last_version = version_opt;
-                }
-
-                if let Ok(db) = crate::db::Db::open() {
-                    let now = chrono::Utc::now().to_rfc3339();
-                    let _ = db.set_meta("cliproxyapi_last_update_check", &now);
-                    let _ = db.set_meta("cliproxyapi_last_update_status", &last_status);
-                    if let Some(version) = last_version {
-                        let _ = db.set_meta("cliproxyapi_installed_version", version.trim());
-                    }
+                if crate::config::Config::load()
+                    .is_ok_and(|config| crate::provider::bootstrap::may_update_sidecar(&config))
+                {
+                    update_sidecar();
                 }
             }
         })?;
     Ok(())
+}
+
+/// Installs a newer sidecar if there is one, and keeps the result for `nsh cli-proxy status`.
+fn update_sidecar() {
+    let status = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| {
+            runtime.block_on(async {
+                let Some((url, version)) = crate::cliproxyapi::check_for_update().await? else {
+                    return Ok("up_to_date");
+                };
+                crate::cliproxyapi::download_and_install(&url, &version).await?;
+                if crate::cliproxyapi::is_sidecar_running() {
+                    crate::cliproxyapi::stop_sidecar()?;
+                    crate::cliproxyapi::ensure_running()?;
+                }
+                Ok("updated")
+            })
+        })
+        .map_or_else(|e| format!("error: {e}"), str::to_string);
+
+    if let Ok(db) = crate::db::Db::open() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = db.set_meta("cliproxyapi_last_update_check", &now);
+        let _ = db.set_meta("cliproxyapi_last_update_status", &status);
+        if let Ok(version) = std::fs::read_to_string(crate::cliproxyapi::version_file()) {
+            let _ = db.set_meta("cliproxyapi_installed_version", version.trim());
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2607,21 +2602,7 @@ fn handle_sidecar_requests_inline(req: &DaemonRequest) -> Option<DaemonResponse>
         DaemonRequest::CheckForUpdates => {
             let _ = std::thread::Builder::new()
                 .name("nshd-update-check".into())
-                .spawn(|| {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build();
-                    if let Ok(rt) = rt {
-                        rt.block_on(async move {
-                            if let Ok(Some((url, version))) =
-                                crate::cliproxyapi::check_for_update().await
-                            {
-                                let _ =
-                                    crate::cliproxyapi::download_and_install(&url, &version).await;
-                            }
-                        });
-                    }
-                });
+                .spawn(update_sidecar);
             Some(DaemonResponse::ok())
         }
         #[cfg(feature = "remote")]

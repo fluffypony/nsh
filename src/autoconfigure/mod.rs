@@ -42,7 +42,8 @@ fn run_interactive_flow(
         if chosen.kind == ProviderKind::Subscription && provider_keys.is_empty() {
             if !crate::cliproxyapi::is_installed() {
                 eprintln!(
-                    "\x1b[33mCLIProxyAPI binary not found. Try again shortly or choose another option.\x1b[0m\n"
+                    "\x1b[33m{}. Choose another option.\x1b[0m\n",
+                    crate::cliproxyapi::NOT_INSTALLED
                 );
                 continue;
             }

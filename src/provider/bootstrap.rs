@@ -6,12 +6,21 @@ pub fn cliproxy_base_url() -> String {
 
 /// Whether nsh has to start the sidecar for the providers in this config.
 pub fn needs_sidecar(config: &crate::config::Config) -> bool {
+    config.cliproxyapi.enabled && config.cliproxyapi.auto_start && has_sidecar_provider(config)
+}
+
+/// Whether nsh may download the sidecar, or a newer version of it, without a question.
+/// People who do not use it get no program that they do not know about.
+pub fn may_update_sidecar(config: &crate::config::Config) -> bool {
     config.cliproxyapi.enabled
-        && config.cliproxyapi.auto_start
-        && [&config.provider.default, &config.web_search.provider]
-            .into_iter()
-            .any(|name| crate::provider::routing::uses_sidecar(name, &config.provider))
-        && crate::cliproxyapi::is_installed()
+        && config.cliproxyapi.auto_update
+        && (has_sidecar_provider(config) || crate::cliproxyapi::is_installed())
+}
+
+fn has_sidecar_provider(config: &crate::config::Config) -> bool {
+    [&config.provider.default, &config.web_search.provider]
+        .into_iter()
+        .any(|name| crate::provider::routing::uses_sidecar(name, &config.provider))
 }
 
 pub fn provider_factory_config(
@@ -27,7 +36,8 @@ pub fn provider_factory_config(
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CLIPROXY_BASE_URL, cliproxy_base_url, needs_sidecar, provider_factory_config,
+        DEFAULT_CLIPROXY_BASE_URL, cliproxy_base_url, may_update_sidecar, needs_sidecar,
+        provider_factory_config,
     };
     use crate::config::Config;
     use crate::test_support::EnvVarGuard;
@@ -45,26 +55,42 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn needs_sidecar_if_it_is_installed_and_a_provider_uses_it() {
-        let home = tempfile::tempdir().expect("tempdir");
-        let _home_guard = EnvVarGuard::set("HOME", home.path());
+    fn needs_sidecar_if_a_provider_uses_it() {
         let mut config = Config::default();
-        config.provider.default = "claude_sub".into();
-        assert!(!needs_sidecar(&config), "it is not installed");
+        assert!(!needs_sidecar(&config), "no provider uses it");
 
-        std::fs::create_dir_all(crate::cliproxyapi::bin_dir()).unwrap();
-        std::fs::write(crate::cliproxyapi::exe_path(), "").unwrap();
+        config.provider.default = "claude_sub".into();
         assert!(needs_sidecar(&config));
 
         config.provider.default = "openrouter".into();
-        assert!(!needs_sidecar(&config), "no provider uses it");
-
         config.web_search.provider = "gemini_sub".into();
         assert!(needs_sidecar(&config));
 
         config.cliproxyapi.auto_start = false;
         assert!(!needs_sidecar(&config), "the user turned it off");
+    }
+
+    #[test]
+    #[serial]
+    fn only_people_who_use_the_sidecar_get_its_updates() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home_guard = EnvVarGuard::set("HOME", home.path());
+        let mut config = Config::default();
+        assert!(!may_update_sidecar(&config), "nothing uses it");
+
+        config.provider.default = "claude_sub".into();
+        assert!(may_update_sidecar(&config), "a provider needs it");
+
+        config.provider.default = "openrouter".into();
+        std::fs::create_dir_all(crate::cliproxyapi::bin_dir()).unwrap();
+        std::fs::write(crate::cliproxyapi::exe_path(), "").unwrap();
+        assert!(may_update_sidecar(&config), "it is installed");
+
+        config.cliproxyapi.auto_update = false;
+        assert!(!may_update_sidecar(&config), "the user turned it off");
+        config.cliproxyapi.auto_update = true;
+        config.cliproxyapi.enabled = false;
+        assert!(!may_update_sidecar(&config), "the user turned it off");
     }
 
     #[test]
