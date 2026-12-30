@@ -244,11 +244,15 @@ impl LlmProvider for AnthropicProvider {
             let mut in_server_tool_use = false;
             let mut usage: Option<Usage> = None;
 
-            while let Some(event) = stream.next().await {
-                let event = match event {
-                    Ok(e) => e,
-                    Err(error) => {
+            loop {
+                let event = match stream.next().await {
+                    Some(Ok(event)) => event,
+                    Some(Err(error)) => {
                         let _ = tx.send(StreamEvent::Error(broken_stream(error))).await;
+                        break;
+                    }
+                    None => {
+                        let _ = tx.send(StreamEvent::Error(ended_early())).await;
                         break;
                     }
                 };

@@ -130,6 +130,14 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// For a stream that ends without the mark that every complete reply has.
+fn ended_early() -> ProviderError {
+    ProviderError {
+        status: None,
+        message: "the reply ended early".into(),
+    }
+}
+
 /// The error for a reply stream that broke. The text of the outer error hides the cause.
 fn broken_stream(error: eventsource_stream::EventStreamError<reqwest::Error>) -> ProviderError {
     let message = match error {

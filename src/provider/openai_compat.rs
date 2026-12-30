@@ -2779,11 +2779,11 @@ pub fn spawn_openai_stream(
             let limit = std::time::Duration::from_secs(if finished { 2 } else { 300 });
             let event = match tokio::time::timeout(limit, stream.next()).await {
                 Ok(Some(Ok(event))) => event,
-                Ok(None) => break,
                 _ if finished => break,
                 broken => {
                     let error = match broken {
                         Ok(Some(Err(error))) => broken_stream(error),
+                        Ok(None) => super::ended_early(),
                         _ => ProviderError {
                             status: None,
                             message: format!("no data for {}s", limit.as_secs()),
