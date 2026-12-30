@@ -384,6 +384,20 @@ fn write_global_pid_file() -> anyhow::Result<std::path::PathBuf> {
     Ok(pid_path)
 }
 
+/// Whoever started this daemon has read its errors by now. The daemon runs for days, so
+/// it must not fill a file that nobody can open any more.
+fn silence_stderr() {
+    use std::io::IsTerminal;
+    use std::os::fd::AsRawFd;
+    if std::io::stderr().is_terminal() {
+        return;
+    }
+    if let Ok(null) = std::fs::File::options().write(true).open("/dev/null") {
+        // SAFETY: `null` is open, and dup2 replaces the descriptor of stderr in one step.
+        unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) };
+    }
+}
+
 fn bind_global_listener() -> anyhow::Result<(std::path::PathBuf, std::os::unix::net::UnixListener)>
 {
     let socket_path = crate::daemon::global_daemon_socket_path();
@@ -394,10 +408,6 @@ fn bind_global_listener() -> anyhow::Result<(std::path::PathBuf, std::os::unix::
 
 fn open_daemon_datastores() -> anyhow::Result<(crate::db::Db, Vec<crate::db::Db>)> {
     let write_db = crate::db::Db::open()?;
-    let _ = write_db.cleanup_orphaned_sessions();
-    crate::history_import::import_if_needed(&write_db);
-    let _ = write_db.backfill_command_entities_if_needed();
-
     let read_dbs: Vec<crate::db::Db> = (0..3)
         .filter_map(|_| crate::db::Db::open_readonly().ok())
         .collect();
@@ -847,8 +857,14 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     detach_global_daemon();
 
     let pid_path = write_global_pid_file()?;
-    let (socket_path, listener) = bind_global_listener()?;
+    // For its clients, a daemon that listens is one that works.
     let (write_db, read_dbs) = open_daemon_datastores()?;
+    let (socket_path, listener) = bind_global_listener()?;
+    silence_stderr();
+    // These can take a while. Requests wait for them.
+    let _ = write_db.cleanup_orphaned_sessions();
+    crate::history_import::import_if_needed(&write_db);
+    let _ = write_db.backfill_command_entities_if_needed();
     let (config, memory, memory_queue_guards, memory_task_tracker, memory_tx, memory_thread) =
         start_memory_runtime()?;
     // For the daemon's own requests to the provider. A query asks for the sidecar itself.

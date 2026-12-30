@@ -225,26 +225,47 @@ pub fn stop_global_daemon() -> bool {
     false
 }
 
+/// Starts the daemon if there is none, and waits until it works.
 pub fn ensure_global_daemon_running() -> anyhow::Result<()> {
+    use std::io::{Read, Seek};
+    use std::process::Stdio;
+
     if is_global_daemon_running() {
         return Ok(());
     }
 
-    let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
+    // Not a pipe: the daemon still writes to it when this process has ended.
+    let mut errors = tempfile::tempfile()?;
+    let mut daemon = std::process::Command::new(std::env::current_exe()?)
         .arg("nshd")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone()?)
         .spawn()?;
 
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
         if is_global_daemon_running() {
             return Ok(());
         }
+        match daemon.try_wait()? {
+            None => {}
+            // Another daemon was faster. It will listen soon.
+            Some(status) if status.success() => {
+                deadline = deadline.min(std::time::Instant::now() + Duration::from_secs(1));
+            }
+            Some(status) => {
+                let mut reason = String::new();
+                errors.rewind()?;
+                errors.read_to_string(&mut reason)?;
+                let reason = reason.trim().trim_start_matches("Error: ");
+                let reason = if reason.is_empty() { status.to_string() } else { reason.into() };
+                anyhow::bail!("the daemon cannot start: {reason}");
+            }
+        }
     }
-    anyhow::bail!("daemon failed to start after 20 retries (1s)")
+    anyhow::bail!("the daemon is still starting up, try again in a moment")
 }
 
 /// Ensure the global daemon binary version matches ours; gracefully restart if not.

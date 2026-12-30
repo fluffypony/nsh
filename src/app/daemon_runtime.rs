@@ -1,23 +1,8 @@
 use serde::de::DeserializeOwned;
 
 pub(super) fn bootstrap_global_daemon() -> anyhow::Result<()> {
-    if !crate::daemon_client::is_global_daemon_running() {
-        crate::daemon_client::ensure_global_daemon_running()?;
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    if !crate::daemon_client::is_global_daemon_running() {
-        anyhow::bail!("the daemon is still starting up, try again in a moment");
-    }
-    crate::daemon_client::ensure_daemon_version_matches()?;
-    Ok(())
-}
-
-pub(super) fn ensure_daemon_ready() -> anyhow::Result<bool> {
-    if bootstrap_global_daemon().is_ok() {
-        return Ok(true);
-    }
-    eprintln!("\x1b[2mnsh is still starting up, try again in a moment.\x1b[0m");
-    Ok(false)
+    crate::daemon_client::ensure_global_daemon_running()?;
+    crate::daemon_client::ensure_daemon_version_matches()
 }
 
 pub(super) fn send_to_global_or_fallback(

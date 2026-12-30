@@ -85,7 +85,10 @@ impl Db {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let file = format!("cannot open {}", db_path.display());
+                    return Err(anyhow::Error::new(e).context(file));
+                }
             }
         }
         let db = Self {

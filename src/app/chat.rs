@@ -3,9 +3,7 @@ use crate::daemon_db::DbAccess;
 pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
     use std::io::Write;
 
-    if !super::daemon_runtime::ensure_daemon_ready()? {
-        return Ok(());
-    }
+    super::daemon_runtime::bootstrap_global_daemon()?;
     let config = crate::config::Config::load()?;
     let db = crate::daemon_db::DaemonDb::new();
     let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());
