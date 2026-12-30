@@ -594,7 +594,6 @@ pub struct DecayReport {
     pub semantic_deleted: usize,
     pub procedural_deleted: usize,
     pub resource_deleted: usize,
-    pub knowledge_deleted: usize,
 }
 
 #[derive(Debug, Clone, Default)]

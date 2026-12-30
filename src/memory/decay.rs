@@ -34,11 +34,7 @@ pub fn run_decay(
         params![expire_cutoff],
     )? as usize;
 
-    // Knowledge: expire by updated_at (only low sensitivity)
-    report.knowledge_deleted = conn.execute(
-        "DELETE FROM knowledge_vault WHERE updated_at < datetime('now', ?) AND sensitivity = 'low'",
-        params![expire_cutoff],
-    )? as usize;
+    // The knowledge vault stays: a stored password does not get old because nobody asked for it
 
     Ok(report)
 }
@@ -255,51 +251,22 @@ mod tests {
     }
 
     #[test]
-    fn decay_expires_low_sensitivity_knowledge() {
+    fn decay_keeps_stored_secrets() {
         let conn = setup();
-        conn.execute(
-            "INSERT INTO knowledge_vault (id, entry_type, caption, secret_value, sensitivity, search_keywords, updated_at)
-             VALUES ('kv_LOW', 'cred', 'old low secret', 'enc', 'low', 'test', datetime('now', '-100 days'))",
-            [],
-        ).unwrap();
+        for sensitivity in ["low", "medium", "high"] {
+            conn.execute(
+                "INSERT INTO knowledge_vault (id, entry_type, caption, secret_value, sensitivity, search_keywords, updated_at)
+                 VALUES (?1, 'cred', 'old secret', 'enc', ?1, 'test', datetime('now', '-100 days'))",
+                [sensitivity],
+            ).unwrap();
+        }
 
-        let report = run_decay(&conn, 90).unwrap();
-        assert_eq!(
-            report.knowledge_deleted, 1,
-            "old low-sensitivity knowledge should be deleted"
-        );
-    }
+        run_decay(&conn, 90).unwrap();
 
-    #[test]
-    fn decay_preserves_medium_sensitivity_knowledge() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO knowledge_vault (id, entry_type, caption, secret_value, sensitivity, search_keywords, updated_at)
-             VALUES ('kv_MED', 'cred', 'medium secret', 'enc', 'medium', 'test', datetime('now', '-100 days'))",
-            [],
-        ).unwrap();
-
-        let report = run_decay(&conn, 90).unwrap();
-        assert_eq!(
-            report.knowledge_deleted, 0,
-            "medium/high sensitivity knowledge should be preserved"
-        );
-    }
-
-    #[test]
-    fn decay_preserves_high_sensitivity_knowledge() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO knowledge_vault (id, entry_type, caption, secret_value, sensitivity, search_keywords, updated_at)
-             VALUES ('kv_HI', 'cred', 'high secret', 'enc', 'high', 'test', datetime('now', '-100 days'))",
-            [],
-        ).unwrap();
-
-        let report = run_decay(&conn, 90).unwrap();
-        assert_eq!(
-            report.knowledge_deleted, 0,
-            "high sensitivity knowledge should be preserved"
-        );
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM knowledge_vault", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 3);
     }
 
     #[test]
