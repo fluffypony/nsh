@@ -114,11 +114,11 @@ pub fn execute_outcome(
     }
 
     // Guard: reject known-interactive commands that should use the `command` tool
-    let lower_cmd = cmd.to_lowercase();
-    let interactive_prefixes = [
-        "sudo ",
-        "doas ",
-        "su ",
+    let padded_cmd = format!(" {} ", cmd.split_whitespace().collect::<Vec<_>>().join(" "));
+    let interactive_commands = [
+        "sudo",
+        "doas",
+        "su",
         "brew install",
         "brew upgrade",
         "brew reinstall",
@@ -134,9 +134,9 @@ pub fn execute_outcome(
         "pnpm install",
         "yarn add",
     ];
-    if interactive_prefixes
+    if interactive_commands
         .iter()
-        .any(|p| lower_cmd.starts_with(p) || lower_cmd.contains(&format!(" {}", p.trim())))
+        .any(|command| padded_cmd.contains(&format!(" {command} ")))
     {
         return Ok(ToolInvocationOutcome::failure(format!(
             "DENIED: '{}' may require interactive input or shell state. Use the `command` tool with pending=true instead.",
@@ -243,6 +243,17 @@ mod tests {
         let result = execute_content("echo hello", &config);
         assert!(result.contains("hello"));
         assert!(result.contains("[exit code: 0]"));
+    }
+
+    #[test]
+    fn only_whole_names_count_as_interactive_programs() {
+        let config = test_config_with_allowlist(vec!["echo".into(), "sudo".into()]);
+        for cmd in ["echo summary.txt", "echo support.log", "echo sudoku", "echo pip installs"] {
+            assert!(execute_content(cmd, &config).contains("[exit code: 0]"), "{cmd}");
+        }
+        for cmd in ["sudo ls", "echo x  sudo", "echo pip  install x"] {
+            assert!(execute_content(cmd, &config).contains("may require interactive"), "{cmd}");
+        }
     }
 
     #[test]
