@@ -701,11 +701,17 @@ async fn stream_iteration_response(
         .provider
         .prepare_request(session.build_request(tool_defs));
 
+    // The chain passes over a model that refuses the request, but not one that fails in the
+    // middle of its reply. So a new try begins with the next model.
+    let mut models = session.llm.chain.clone();
+    let next = loop_state.failures_in_a_row as usize % models.len().max(1);
+    models.rotate_left(next);
+
     let _spinner = session.display.spinner_guard();
     let chain_result = chain::call_chain_with_fallback_think(
         session.llm.provider.provider(),
         request,
-        &session.llm.chain,
+        &models,
         session.opts.think,
     )
     .await;
@@ -2379,6 +2385,14 @@ mod query_loop_tests {
         db: &crate::db::Db,
         replies: Vec<ResponseTemplate>,
     ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+        run_script_with(db, &["test-model"], replies).await
+    }
+
+    async fn run_script_with(
+        db: &crate::db::Db,
+        models: &[&str],
+        replies: Vec<ResponseTemplate>,
+    ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
         let server = MockServer::start().await;
         let replies = Mutex::new(VecDeque::from(replies));
         Mock::given(wiremock::matchers::any())
@@ -2400,6 +2414,7 @@ mod query_loop_tests {
         session.opts.force_autorun = true;
         session.tools.tool_defs = crate::tools::all_tool_definitions();
         session.display = streaming::StreamDisplay::new(&config.display, false);
+        session.llm.chain = models.iter().map(|model| model.to_string()).collect();
         session.llm.provider = ActiveProvider::new(
             Box::new(
                 OpenAICompatProvider::new(OpenAICompatProviderConfig {
@@ -2531,6 +2546,19 @@ mod query_loop_tests {
         result.unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_in_the_stream_gives_way_to_the_next_one() {
+        let error = sse(&[json!({"error": {"code": 502, "message": "Bad upstream"}})]);
+        let step = ("read_file", r#"{"path":"/nope/none.txt"}"#);
+        let step = reply("", &[step], "tool_calls");
+        let done = reply("", &[("done", r#"{"result":"ok"}"#)], "tool_calls");
+        let replies = vec![error, step, done];
+        let (result, requests) = run_script_with(&test_db(), &["one", "two"], replies).await;
+        result.unwrap();
+        let models: Vec<_> = requests.iter().map(|request| &request["model"]).collect();
+        assert_eq!(models, ["one", "two", "one"]);
     }
 
     #[tokio::test]
