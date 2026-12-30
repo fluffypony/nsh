@@ -161,22 +161,6 @@ impl CaptureEngine {
             return;
         }
 
-        if let Some(last) = self.history_lines.back() {
-            let min_len = last.len().min(line.len());
-            if min_len > 20 {
-                let common = last
-                    .as_bytes()
-                    .iter()
-                    .zip(line.as_bytes().iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                if common > min_len * 4 / 5 {
-                    *self.history_lines.back_mut().unwrap() = line;
-                    return;
-                }
-            }
-        }
-
         self.history_lines.push_back(line);
         if self.max_history_lines > 0 && self.history_lines.len() > self.max_history_lines {
             let excess = self.history_lines.len() - self.max_history_lines;
@@ -1629,7 +1613,8 @@ mod tests {
         for i in 1..=99 {
             let bar = format!("Progress: [{i:>3}%] [{}]", "#".repeat(i / 2));
             output += &format!("\x1b7\x1b[24;0f\x1b[42m\x1b[30m{bar}\x1b[49m\x1b[39m\x1b8");
-            let line = format!("{i} packages unpacked");
+            // Some lines repeat
+            let line = format!("Unpacking package{} ...", i / 2);
             output += &format!("{line}\r\n");
             wanted += &format!("\n{line}");
         }
@@ -1643,6 +1628,21 @@ mod tests {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
         eng.process("x".repeat(100_000).as_bytes());
         assert!(eng.history_lines.iter().all(|line| line.len() < 20_000));
+        assert_eq!(eng.get_lines(1000).replace('\n', "").len(), 100_000);
+    }
+
+    // Two long paths that differ only at the end are two lines.
+    #[test]
+    fn similar_lines_are_not_merged() {
+        let paths: String = (1..=60)
+            .map(|i| format!("/usr/share/a/long/path/to/some/file{i}\r\n"))
+            .collect();
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        eng.mark();
+        for line in paths.split_inclusive('\n') {
+            eng.process(line.as_bytes());
+        }
+        assert_eq!(eng.capture_since_mark(65536).unwrap(), expected(&paths));
     }
 
     #[test]
