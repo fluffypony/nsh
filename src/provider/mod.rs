@@ -154,6 +154,11 @@ pub trait LlmProvider: Send + Sync {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamEvent>>;
+
+    /// See `policy::reasoning_params`.
+    fn reasoning_params(&self, _model: &str, _think: bool) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// The client limits connecting and silence, not the length of a stream that still

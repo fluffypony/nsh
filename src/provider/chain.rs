@@ -83,15 +83,19 @@ pub async fn call_chain_with_fallback_think(
     for (i, model) in chain.iter().enumerate() {
         let mut req = request.clone();
         req.model = effective_model_name_for_request(model, &request);
+        let params = provider.reasoning_params(&req.model, think);
+        // Claude does not think before a forced tool call.
+        let claude_thinks = params.is_some() && req.model.contains("claude");
         if matches!(req.tool_choice, ToolChoice::Required)
-            && !super::policy::accepts_forced_tool_use(&req.model)
+            && (claude_thinks || !super::policy::accepts_forced_tool_use(&req.model))
         {
             req.tool_choice = ToolChoice::Auto;
         }
-        let mut extra = req.extra_body.take().unwrap_or(serde_json::json!({}));
-        super::policy::apply_thinking_mode(&mut extra, &req.model, think);
-        if extra.as_object().is_some_and(|m| !m.is_empty()) {
-            req.extra_body = Some(extra);
+        if let Some(serde_json::Value::Object(params)) = params {
+            let extra = req.extra_body.get_or_insert_with(|| serde_json::json!({}));
+            for (field, value) in params {
+                extra[field] = value;
+            }
         }
         for attempt in 0..2 {
             match stream_with_complete_fallback(provider, req.clone()).await {
@@ -817,5 +821,74 @@ mod tests {
             .map(|(at, status)| (at.to_string(), http_error(status)));
         let error = exhausted_chain_error(&chain, failures.into());
         assert_eq!(error_status(&error), Some(429));
+    }
+
+    /// The body that a provider gets for a request, without and with thinking mode.
+    async fn bodies(provider: &str, model: &str) -> [serde_json::Value; 2] {
+        use crate::provider::{ActiveProvider, ProviderFactoryConfig};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut config = crate::config::Config::default();
+        let auth = Some(crate::config::ProviderAuth {
+            api_key: Some("key".into()),
+            api_key_cmd: None,
+            base_url: Some(server.uri()),
+        });
+        match provider {
+            "anthropic" => config.provider.anthropic = auth,
+            "openai" => config.provider.openai = auth,
+            _ => config.provider.openrouter = auth,
+        }
+        let config: ProviderFactoryConfig =
+            crate::provider::bootstrap::provider_factory_config(&config);
+        let active =
+            ActiveProvider::from_factory(provider, &config, crate::provider::create_provider)
+                .unwrap();
+        for think in [false, true] {
+            let mut request = dummy_request();
+            request.tool_choice = ToolChoice::Required;
+            request.tools = vec![crate::tools::ToolDefinition {
+                name: "done".into(),
+                description: "d".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            }];
+            let request = active.prepare_request(request);
+            let chain = [model.to_string()];
+            call_chain_with_fallback_think(active.provider(), request, &chain, think)
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        [0, 1].map(|at| requests[at].body_json().unwrap())
+    }
+
+    #[tokio::test]
+    async fn thinking_mode_changes_the_request() {
+        for (provider, model, expected) in [
+            (
+                "anthropic",
+                "claude-sonnet-4-6",
+                vec!["output_config", "thinking", "tool_choice"],
+            ),
+            ("anthropic", "claude-haiku-4-5", vec![]),
+            ("openai", "gpt-5.2", vec!["reasoning_effort"]),
+            (
+                "openrouter",
+                "anthropic/claude-opus-4.6",
+                vec!["reasoning", "tool_choice"],
+            ),
+        ] {
+            let [plain, think] = bodies(provider, model).await;
+            let fields = think.as_object().unwrap().iter();
+            let changed: Vec<_> = fields
+                .filter(|(field, value)| plain.get(field.as_str()) != Some(value))
+                .map(|(field, _)| field)
+                .collect();
+            assert_eq!(changed, expected, "{provider} {model}");
+        }
     }
 }

@@ -116,6 +116,11 @@ impl AnthropicProvider {
                 ToolChoice::None => {}
             }
         }
+        for field in ["thinking", "output_config"] {
+            if let Some(value) = request.extra_body.as_ref().and_then(|extra| extra.get(field)) {
+                body[field] = value.clone();
+            }
+        }
         body
     }
 }
@@ -143,6 +148,10 @@ async fn error_response(response: reqwest::Response) -> anyhow::Error {
 
 #[async_trait::async_trait]
 impl LlmProvider for AnthropicProvider {
+    fn reasoning_params(&self, model: &str, think: bool) -> Option<serde_json::Value> {
+        policy::reasoning_params("anthropic", model, think)
+    }
+
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<Message> {
         let mut body = self.build_body(&request);
         body["stream"] = json!(false);

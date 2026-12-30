@@ -829,6 +829,11 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
     // ── Agentic tool loop ──────────────────────────────
     let max_iterations = config.execution.effective_max_tool_iterations();
     let mut loop_state = QueryLoopState::new(config);
+    let model = session.primary_model();
+    let provider = session.llm.provider.provider();
+    if opts.think && provider.reasoning_params(&model, true).is_none() {
+        eprintln!("\x1b[2mnsh: thinking mode has no effect for {model}\x1b[0m");
+    }
     for iteration in 0..max_iterations {
         loop_state.flush_deferred_chat_renders(session)?;
 

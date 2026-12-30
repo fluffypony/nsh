@@ -454,6 +454,10 @@ fn make_property_nullable(prop: &mut serde_json::Value) {
 
 #[async_trait::async_trait]
 impl LlmProvider for OpenAICompatProvider {
+    fn reasoning_params(&self, model: &str, think: bool) -> Option<serde_json::Value> {
+        policy::reasoning_params(&self.debug_provider_name, model, think)
+    }
+
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<Message> {
         let model = request.model.clone();
         let mut body = self.build_request_body(&request);
@@ -564,7 +568,6 @@ pub fn build_openai_tools(tools: &[crate::tools::ToolDefinition]) -> Vec<serde_j
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
-    use crate::provider::policy::apply_thinking_mode;
     use crate::provider::{ContentBlock, Message, Role};
     use crate::tools::ToolDefinition;
     use serde_json::json;
@@ -1095,42 +1098,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_thinking_mode_gemini3_no_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "google/gemini-3-pro", false);
-        assert_eq!(body["reasoning"]["effort"], "low");
-    }
-
-    #[test]
-    fn apply_thinking_mode_gemini3_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "google/gemini-3-pro", true);
-        assert_eq!(body["reasoning"]["effort"], "high");
-    }
-
-    #[test]
-    fn apply_thinking_mode_claude_sonnet_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "claude-3.5-sonnet", true);
-        assert_eq!(body["reasoning"]["enabled"], true);
-        assert_eq!(body["reasoning"]["budget_tokens"], 32768);
-    }
-
-    #[test]
-    fn apply_thinking_mode_claude_sonnet_no_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "claude-3.5-sonnet", false);
-        assert!(body.get("reasoning").is_none());
-    }
-
-    #[test]
-    fn apply_thinking_mode_other_model_no_change() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "gpt-4", true);
-        assert!(body.get("reasoning").is_none());
-    }
-
-    #[test]
     fn build_openai_messages_empty() {
         let result = build_openai_messages(&[], "");
         assert!(result.is_empty());
@@ -1642,20 +1609,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_thinking_mode_non_gemini3_no_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "gpt-4", false);
-        assert!(body.get("reasoning").is_none());
-    }
-
-    #[test]
-    fn apply_thinking_mode_claude_opus_think_no_reasoning() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "claude-3-opus", true);
-        assert!(body.get("reasoning").is_none());
-    }
-
-    #[test]
     fn is_anthropic_model_edge_cases() {
         assert!(is_anthropic_model("anthropic/something-else"));
         assert!(!is_anthropic_model("not-anthropic-model"));
@@ -1681,28 +1634,6 @@ mod tests {
     #[test]
     fn is_retryable_404_not() {
         assert!(!is_retryable(reqwest::StatusCode::NOT_FOUND));
-    }
-
-    #[test]
-    fn apply_thinking_mode_anthropic_prefixed_claude_sonnet() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "anthropic/claude-3.5-sonnet", true);
-        assert_eq!(body["reasoning"]["enabled"], true);
-        assert_eq!(body["reasoning"]["budget_tokens"], 32768);
-    }
-
-    #[test]
-    fn apply_thinking_mode_gemini3_flash_no_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "google/gemini-3-flash", false);
-        assert_eq!(body["reasoning"]["effort"], "low");
-    }
-
-    #[test]
-    fn apply_thinking_mode_gemini3_flash_think() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "google/gemini-3-flash", true);
-        assert_eq!(body["reasoning"]["effort"], "high");
     }
 
     #[test]
@@ -1961,20 +1892,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_thinking_mode_no_think_non_gemini3() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "claude-3.5-sonnet", false);
-        assert!(body.get("reasoning").is_none());
-    }
-
-    #[test]
-    fn apply_thinking_mode_think_claude_non_sonnet_no_reasoning() {
-        let mut body = json!({});
-        apply_thinking_mode(&mut body, "claude-3-haiku", true);
-        assert!(body.get("reasoning").is_none());
-    }
-
-    #[test]
     fn provider_new_constructs_successfully() {
         let provider = OpenAICompatProvider::new(OpenAICompatProviderConfig {
             api_key: Zeroizing::new("key".into()),
@@ -2166,22 +2083,6 @@ mod tests {
     #[test]
     fn is_retryable_301_not() {
         assert!(!is_retryable(reqwest::StatusCode::MOVED_PERMANENTLY));
-    }
-
-    #[test]
-    fn apply_thinking_mode_gemini3_with_existing_body_fields() {
-        let mut body = json!({"temperature": 0.5});
-        apply_thinking_mode(&mut body, "google/gemini-3-pro", true);
-        assert_eq!(body["reasoning"]["effort"], "high");
-        assert_eq!(body["temperature"], 0.5);
-    }
-
-    #[test]
-    fn apply_thinking_mode_claude_sonnet_think_does_not_remove_other_fields() {
-        let mut body = json!({"some_field": 42});
-        apply_thinking_mode(&mut body, "claude-3.5-sonnet", true);
-        assert_eq!(body["reasoning"]["enabled"], true);
-        assert_eq!(body["some_field"], 42);
     }
 
     #[test]
