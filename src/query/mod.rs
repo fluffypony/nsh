@@ -36,7 +36,7 @@ fn display_tool_error(error: &str, json_output: bool) {
     } else {
         eprintln!(
             "  \x1b[31m↳ tool error: {}\x1b[0m",
-            crate::util::truncate(error, 300)
+            crate::util::visible(&crate::util::truncate(error, 300))
         );
         eprintln!(
             "  \x1b[2m↳ if this persists, report at: https://github.com/fluffypony/nsh/issues/new\x1b[0m"
