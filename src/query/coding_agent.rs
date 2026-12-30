@@ -720,10 +720,10 @@ async fn execute_bash(
         anyhow::bail!("the command names a protected folder");
     }
 
-    if matches!(risk, crate::security::RiskLevel::Elevated) {
-        eprintln!(
-            "  \x1b[2m↳ warning: elevated command ({})\x1b[0m",
-            reason.unwrap_or("heuristic")
+    if risk == crate::security::RiskLevel::Elevated && !config.execution.allow_unsafe_autorun {
+        anyhow::bail!(
+            "this command needs the user's approval ({}). Find another way, or name the command in your report so that the user can run it",
+            reason.unwrap_or("elevated")
         );
     }
 
@@ -1347,6 +1347,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_agent_hears_that_its_reply_was_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        let call = tool_call("write_file", json!({"path": path, "content": "half a file"}));
+        let chunk = json!({"choices": [{"delta": {"tool_calls": call}, "finish_reason": "length"}]});
+        let cut = ResponseTemplate::new(200)
+            .set_body_raw(format!("data: {chunk}\n\ndata: [DONE]\n\n"), "text/event-stream");
+
+        let (result, requests) = run_agent(vec![cut]).await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cut three replies in a row"), "{error}");
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1]["messages"].to_string().contains("was cut at the token limit"));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_agent_leaves_a_command_that_needs_approval_to_the_user() {
+        let mut config = Config::default();
+        let input = json!({"command": "python3 -c 'print(6*7)'"});
+        let refused = execute_bash(&input, &config, &Arc::default(), Path::new("/")).await;
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("needs the user's approval"), "{error}");
+
+        config.execution.allow_unsafe_autorun = true;
+        let output = execute_bash(&input, &config, &Arc::default(), Path::new("/")).await;
+        assert!(output.unwrap().contains("42"));
+    }
+
+    #[tokio::test]
     async fn test_agent_fails_when_the_steps_run_out() {
         let look = json!({"content": "Looking.", "tool_calls": tool_call("look", json!({}))});
 
@@ -1493,7 +1524,8 @@ mod tests {
         // SAFETY: as in the test above
         unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
         let input = json!({"command": "echo $(sh -c 'kill -INT $$'; echo $?)"});
-        let (config, cancelled) = (Config::default(), Arc::default());
+        let (mut config, cancelled) = (Config::default(), Arc::default());
+        config.execution.allow_unsafe_autorun = true;
 
         let output = execute_bash(&input, &config, &cancelled, Path::new(".")).await;
 
