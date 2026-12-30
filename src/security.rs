@@ -368,8 +368,13 @@ pub(crate) fn has_side_effects(argv: &[&str]) -> bool {
         "date" => short('s') || long(&["--set"]),
         "file" => short('C') || long(&["--compile"]),
         "sort" => short('o') || long(&["--output", "--compress-program"]),
-        // The second file name is the output
-        "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() > 1,
+        // The second file name is the output. `-` is one, and so is all that follows `--`
+        "uniq" => {
+            let options_end = args.iter().position(|arg| *arg == "--");
+            let (options, names) = args.split_at(options_end.unwrap_or(args.len()));
+            let is_name = |arg: &&&str| **arg == "-" || !arg.starts_with('-');
+            options.iter().filter(is_name).count() + names.len().saturating_sub(1) > 1
+        }
         // A search through whole folders can reach the ones closed to the model
         "grep" => short('r') || short('R') || short('d') || long(&["--recursive", "--directories"]),
         "find" => args.iter().any(|arg| {
@@ -378,7 +383,7 @@ pub(crate) fn has_side_effects(argv: &[&str]) -> bool {
                 || arg.starts_with("-fprint")
                 || matches!(*arg, "-delete" | "-fls")
         }),
-        "pip" | "pip3" => long(&["--log", "--python"]),
+        "pip" | "pip3" => long(&["--log", "--log-file", "--local-log", "--python"]),
         "git" if args.first() == Some(&"branch") => {
             let lists = |arg: &&str| {
                 let name = arg.split('=').next().unwrap_or(arg);

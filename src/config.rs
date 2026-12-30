@@ -3213,6 +3213,9 @@ command = "gamma-cmd"
             "sort -uo notes.txt a",
             "sort --compress-program=./x a",
             "uniq a b",
+            "uniq -c - notes.txt",
+            "uniq -- -a -b",
+            "uniq a -- b",
             "find . -delete",
             "find . -execdir id +",
             "find . -fprintf notes.txt x",
@@ -3220,6 +3223,8 @@ command = "gamma-cmd"
             "grep --recursive KEY",
             "hostname evil",
             "pip3 list --log notes.txt",
+            "pip3 list --log-file notes.txt",
+            "pip3 list --local-l=notes.txt",
             "pip3 list --pyth ./x",
         ] {
             assert!(!tools.is_command_allowed(cmd), "{cmd}");
@@ -3234,6 +3239,8 @@ command = "gamma-cmd"
             "git branch --merged main",
             "sort -rn -k2 a",
             "uniq -c a",
+            "uniq -c -",
+            "uniq -d -- a",
             "find . -name x -type f",
             "grep -n KEY file",
             "hostname -s",
