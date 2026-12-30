@@ -6,6 +6,7 @@ use crate::db::{
     CommandEntityMatch, CommandForSummary, CommandWithSummary, ConversationExchange, Db,
     HistoryMatch, OtherSessionSummary, ResourceMemoryWrite,
 };
+use crate::memory::store::knowledge_crypto::decrypt_secret;
 use crate::memory::types::{MemoryOp, MemoryType, Sensitivity};
 
 macro_rules! direct_dbaccess_method {
@@ -288,14 +289,21 @@ pub trait DbAccess {
         &self,
         caption_query: &str,
         explicit_user_request: Option<&str>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<Vec<StoredSecret>> {
         // `explicit_user_request` is intentionally unused on the direct-DB path.
         // Usage auditing (which consumes this field) only runs through the
         // daemon-backed `DaemonDb` implementation, so discarding it here is safe.
         let _ = explicit_user_request;
         let db = self.require_direct_db("memory_retrieve_secret")?;
         let results = db.search_knowledge_fts(caption_query, 3, &["low", "medium", "high"])?;
-        Ok(serde_json::to_string(&results)?)
+        Ok(results
+            .into_iter()
+            .map(|entry| StoredSecret {
+                secret_value: decrypt_secret(&entry.secret_value).ok(),
+                entry_type: entry.entry_type,
+                caption: entry.caption,
+            })
+            .collect())
     }
     // Note: event recording is routed via daemon requests from query flow; no direct trait use required.
 }
@@ -445,17 +453,18 @@ struct StringIdResponse {
     id: String,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct SecretSearchMatch {
-    id: String,
-    entry_type: String,
-    caption: String,
-    sensitivity: Sensitivity,
+/// Has no `Debug` and no `Serialize`, so that the value cannot get into a log or a prompt.
+#[derive(serde::Deserialize)]
+pub struct StoredSecret {
+    pub entry_type: String,
+    pub caption: String,
+    /// `None` if it cannot be decrypted.
+    pub secret_value: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct SecretSearchResponse {
-    results: Vec<SecretSearchMatch>,
+    results: Vec<StoredSecret>,
 }
 
 impl DaemonDb {
@@ -711,12 +720,12 @@ impl DbAccess for DaemonDb {
         &self,
         caption_query: &str,
         explicit_user_request: Option<&str>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<Vec<StoredSecret>> {
         let response: SecretSearchResponse = self.request_data(DaemonRequest::MemoryRetrieveSecret {
             caption_query: caption_query.to_string(),
             caller: Self::caller_context_with_request(explicit_user_request),
         })?;
-        Ok(serde_json::to_string(&response)?)
+        Ok(response.results)
     }
 
 }
@@ -1025,7 +1034,7 @@ mod tests {
             .memory_retrieve_secret("prod api", Some("show me the production api key"))
             .expect("memory_retrieve_secret should succeed");
 
-        assert!(result.contains("results"));
+        assert!(result.is_empty());
 
         let request = request_rx.recv().expect("captured request");
         assert_eq!(request["t"], "memory_retrieve_secret");
@@ -1036,6 +1045,49 @@ mod tests {
             "show me the production api key"
         );
         handle.join().expect("join daemon thread");
+    }
+
+    #[test]
+    #[serial]
+    fn a_secret_reaches_the_terminal_but_not_the_model_or_the_debug_log() {
+        let (home, _home_guard, _xdg_config_guard, _xdg_data_guard) = setup_isolated_home();
+        let _session_guard = EnvVarGuard::set("NSH_SESSION_ID", "caller-sess");
+        let _debug_guard = EnvVarGuard::set("NSH_DEBUG_LLM_IO", "1");
+        let (_request_rx, handle) = spawn_mock_global_daemon(
+            home.path(),
+            DaemonResponse::ok_with_payload(serde_json::json!({
+                "results": [{
+                    "id": "kv_1",
+                    "entry_type": "credential",
+                    "caption": "production api key",
+                    "sensitivity": "high",
+                    "secret_value": "S3CR3T-value-42"
+                }]
+            })),
+        );
+
+        let mut terminal = Vec::new();
+        let for_model = crate::tools::memory::show_secrets(
+            &DaemonDb::new(),
+            "production api",
+            Some("show me the production api key"),
+            &mut terminal,
+        )
+        .expect("the secret is found");
+        handle.join().expect("join daemon thread");
+
+        let terminal = String::from_utf8(terminal).unwrap();
+        assert!(terminal.contains("production api key"), "{terminal}");
+        assert!(terminal.contains("S3CR3T-value-42"), "{terminal}");
+        assert!(for_model.contains("production api key"), "{for_model}");
+        assert!(!for_model.contains("S3CR3T"), "{for_model}");
+
+        let nsh_dir = home.path().join(".nsh");
+        let log = std::fs::read_to_string(nsh_dir.join("debug/daemon.log")).unwrap();
+        assert!(log.contains("client.send_to_global.response"), "{log}");
+        assert!(!log.contains("S3CR3T"), "{log}");
+        // Otherwise the wrapper keeps the value, and the next prompt quotes it.
+        assert!(nsh_dir.join("redact_active_caller-sess").exists());
     }
 
     #[test]

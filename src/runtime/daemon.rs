@@ -507,7 +507,7 @@ impl DaemonRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "t", content = "c", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok {
@@ -517,6 +517,19 @@ pub enum DaemonResponse {
     Error {
         message: String,
     },
+}
+
+/// Not derived, because replies go to the debug log and values from the vault must not.
+impl std::fmt::Debug for DaemonResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ok { data: Some(data) } if data["results"][0].get("secret_value").is_some() => {
+                f.write_str("Ok { data: [values from the vault] }")
+            }
+            Self::Ok { data } => f.debug_struct("Ok").field("data", data).finish(),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
 }
 
 impl DaemonResponse {

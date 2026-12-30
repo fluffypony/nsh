@@ -2329,14 +2329,10 @@ fn execute_read(
                     let json: Vec<serde_json::Value> = results
                         .iter()
                         .map(|r| {
-                            let decrypted = if !r.secret_value.is_empty() {
-                                crate::memory::store::knowledge_crypto::decrypt_secret(
-                                    &r.secret_value,
-                                )
-                                .unwrap_or_else(|_| "[Decryption Failed]".into())
-                            } else {
-                                String::new()
-                            };
+                            let decrypted = crate::memory::store::knowledge_crypto::decrypt_secret(
+                                &r.secret_value,
+                            )
+                            .ok();
                             serde_json::json!({
                                 "id": r.id,
                                 "caption": r.caption,
@@ -3850,6 +3846,7 @@ mod tests {
                 let results = data["results"].as_array().expect("results array");
                 assert_eq!(results.len(), 1);
                 assert_eq!(results[0]["caption"], "Production API key");
+                assert_eq!(results[0]["secret_value"], "sk-prod-123");
             }
             other => panic!("expected ok response, got {other:?}"),
         }

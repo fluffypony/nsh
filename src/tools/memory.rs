@@ -153,14 +153,95 @@ pub fn execute_retrieve_secret(
     caption_query: &str,
     explicit_user_request: Option<&str>,
 ) -> anyhow::Result<String> {
-    db.memory_retrieve_secret(caption_query, explicit_user_request)
-        .context("Secret retrieval error")
+    show_secrets(
+        db,
+        caption_query,
+        explicit_user_request,
+        &mut std::io::stderr(),
+    )
+}
+
+/// Writes the values to the terminal. The returned text goes to the model provider, so it only
+/// says which ones were shown.
+pub(crate) fn show_secrets(
+    db: &dyn DbAccess,
+    caption_query: &str,
+    explicit_user_request: Option<&str>,
+    terminal: &mut dyn std::io::Write,
+) -> anyhow::Result<String> {
+    let secrets = db
+        .memory_retrieve_secret(caption_query, explicit_user_request)
+        .context("Secret retrieval error")?;
+    if secrets.is_empty() {
+        return Ok(format!("No stored secret matches \"{caption_query}\"."));
+    }
+
+    pause_terminal_capture().context("Cannot show the secret")?;
+    let mut report = String::from("You do not get the values of these secrets:\n");
+    for secret in secrets {
+        let outcome = match secret.secret_value {
+            Some(value) => {
+                writeln!(terminal, "  \x1b[2m{}\x1b[0m\n{value}", secret.caption)
+                    .context("Cannot show the secret")?;
+                "shown to the user in the terminal"
+            }
+            None => "cannot be decrypted",
+        };
+        report += &format!("- {} ({}): {outcome}\n", secret.caption, secret.entry_type);
+    }
+    Ok(report)
+}
+
+/// The wrapper keeps what the terminal shows, and the next prompt quotes it. It skips everything
+/// while this file exists; the shell removes the file when the query ends.
+fn pause_terminal_capture() -> std::io::Result<()> {
+    if let Ok(session) = std::env::var("NSH_SESSION_ID") {
+        let flag = format!("redact_active_{session}");
+        std::fs::write(crate::config::Config::nsh_dir().join(flag), "")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::EnvVarGuard;
     use serde_json::json;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn a_secret_that_cannot_be_decrypted_is_not_reported_as_shown() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let _session = EnvVarGuard::remove("NSH_SESSION_ID");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.store_knowledge_memory(
+            "token",
+            "Production API key",
+            "S3CR3T-value-42",
+            Sensitivity::High,
+            "prod api key",
+        )
+        .unwrap();
+        let ask = || {
+            let mut terminal = Vec::new();
+            let for_model = show_secrets(&db, "production api", None, &mut terminal).unwrap();
+            (String::from_utf8(terminal).unwrap(), for_model)
+        };
+
+        let (terminal, for_model) = ask();
+        assert!(terminal.contains("S3CR3T-value-42"), "{terminal}");
+        assert!(for_model.contains("Production API key"), "{for_model}");
+        assert!(!for_model.contains("S3CR3T"), "{for_model}");
+        assert!(for_model.contains("shown to the user"), "{for_model}");
+
+        std::fs::remove_file(crate::config::Config::nsh_dir().join("vault.key")).unwrap();
+        let (terminal, for_model) = ask();
+        assert_eq!(terminal, "");
+        assert!(for_model.contains("cannot be decrypted"), "{for_model}");
+        assert!(!for_model.contains("shown to the user"), "{for_model}");
+    }
 
     #[test]
     fn validate_semantic_ok() {

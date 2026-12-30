@@ -837,10 +837,11 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "retrieve_secret".into(),
-            description: "Retrieve the actual decrypted value of a high-sensitivity secret \
-                          from the Knowledge Vault. Only use when the user explicitly asks \
-                          for a stored credential, API key, or connection string. Normal \
-                          retrieval only shows captions."
+            description: "Show the user the decrypted value of a secret from the Knowledge \
+                          Vault. The value is printed in the user's terminal. You learn only \
+                          which secret was shown, never its value, so do not offer to repeat \
+                          it or to put it into a command. Only use when the user explicitly \
+                          asks for a stored credential, API key, or connection string."
                 .into(),
             parameters: json!({
                 "type": "object",

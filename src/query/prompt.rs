@@ -384,8 +384,9 @@ For semantic: facts about projects, tools, people. For procedural:
 step-by-step workflows. For resource: important file contents.
 For knowledge: credentials (encrypted). Always include search_keywords.
 
-**retrieve_secret** — Retrieve the actual decrypted value of a secret
-from the Knowledge Vault. Only use when the user explicitly asks for
+**retrieve_secret** — Show the user the decrypted value of a secret
+from the Knowledge Vault. The value is printed in the user's terminal;
+you never get it. Only use when the user explicitly asks for
 a stored credential, API key, or connection string.
 
 ## Persistent Memory System
@@ -417,7 +418,7 @@ You have access to a structured long-term memory system with six components:
 
 ### Memory Sensitivity
 - The <knowledge> section in your context shows only captions (descriptions) of stored secrets.
-- To access the actual secret value, use the retrieve_secret tool — but ONLY when the user explicitly requests it.
+- You never get the values. When the user explicitly asks for one, call retrieve_secret, which shows it in the user's terminal.
 - Never log, display, or include secret values in your responses except when directly requested.
 
 ### Local-first resolution for command/tool/package names
