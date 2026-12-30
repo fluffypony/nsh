@@ -539,7 +539,7 @@ pub fn build_openai_tools(tools: &[crate::tools::ToolDefinition]) -> Vec<serde_j
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
-    use crate::provider::policy::{apply_thinking_mode, thinking_model_name};
+    use crate::provider::policy::apply_thinking_mode;
     use crate::provider::{ContentBlock, Message, Role};
     use crate::tools::ToolDefinition;
     use serde_json::json;
@@ -1106,30 +1106,6 @@ mod tests {
     }
 
     #[test]
-    fn thinking_model_name_gemini_25_think() {
-        let result = thinking_model_name("google/gemini-2.5-pro", true);
-        assert_eq!(result, "google/gemini-2.5-pro:thinking");
-    }
-
-    #[test]
-    fn thinking_model_name_gemini_25_already_thinking() {
-        let result = thinking_model_name("google/gemini-2.5-pro:thinking", true);
-        assert_eq!(result, "google/gemini-2.5-pro:thinking");
-    }
-
-    #[test]
-    fn thinking_model_name_gemini_25_no_think() {
-        let result = thinking_model_name("google/gemini-2.5-pro", false);
-        assert_eq!(result, "google/gemini-2.5-pro");
-    }
-
-    #[test]
-    fn thinking_model_name_non_gemini() {
-        let result = thinking_model_name("gpt-4", true);
-        assert_eq!(result, "gpt-4");
-    }
-
-    #[test]
     fn build_openai_messages_empty() {
         let result = build_openai_messages(&[], "");
         assert!(result.is_empty());
@@ -1619,12 +1595,6 @@ mod tests {
     }
 
     #[test]
-    fn thinking_model_name_gemini_3_think() {
-        let result = thinking_model_name("google/gemini-3-pro", true);
-        assert_eq!(result, "google/gemini-3-pro:thinking");
-    }
-
-    #[test]
     fn is_anthropic_model_edge_cases() {
         assert!(is_anthropic_model("anthropic/something-else"));
         assert!(!is_anthropic_model("not-anthropic-model"));
@@ -1650,24 +1620,6 @@ mod tests {
     #[test]
     fn is_retryable_404_not() {
         assert!(!is_retryable(reqwest::StatusCode::NOT_FOUND));
-    }
-
-    #[test]
-    fn thinking_model_name_gemini25_flash_think() {
-        let result = thinking_model_name("google/gemini-2.5-flash", true);
-        assert_eq!(result, "google/gemini-2.5-flash:thinking");
-    }
-
-    #[test]
-    fn thinking_model_name_gemini25_flash_no_think() {
-        let result = thinking_model_name("google/gemini-2.5-flash", false);
-        assert_eq!(result, "google/gemini-2.5-flash");
-    }
-
-    #[test]
-    fn thinking_model_name_gemini25_flash_already_thinking() {
-        let result = thinking_model_name("google/gemini-2.5-flash:thinking", true);
-        assert_eq!(result, "google/gemini-2.5-flash:thinking");
     }
 
     #[test]
@@ -1980,12 +1932,6 @@ mod tests {
     }
 
     #[test]
-    fn thinking_model_name_non_google_no_change() {
-        assert_eq!(thinking_model_name("claude-3-opus", true), "claude-3-opus");
-        assert_eq!(thinking_model_name("gpt-4o", false), "gpt-4o");
-    }
-
-    #[test]
     fn apply_thinking_mode_no_think_non_gemini3() {
         let mut body = json!({});
         apply_thinking_mode(&mut body, "claude-3.5-sonnet", false);
@@ -2210,14 +2156,6 @@ mod tests {
     #[test]
     fn is_retryable_301_not() {
         assert!(!is_retryable(reqwest::StatusCode::MOVED_PERMANENTLY));
-    }
-
-    #[test]
-    fn thinking_model_name_gemini_20_not_affected() {
-        assert_eq!(
-            thinking_model_name("google/gemini-2.0-pro", true),
-            "google/gemini-2.0-pro"
-        );
     }
 
     #[test]

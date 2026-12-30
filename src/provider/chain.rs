@@ -1,7 +1,7 @@
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::provider::{ChatRequest, ContentBlock, LlmProvider, StreamEvent};
+use crate::provider::{ChatRequest, ContentBlock, LlmProvider, StreamEvent, ToolChoice};
 
 pub fn is_retryable_error(e: &anyhow::Error) -> bool {
     let msg = e.to_string();
@@ -90,8 +90,12 @@ pub async fn call_chain_with_fallback_think(
     let mut failures = Vec::new();
     for (i, model) in chain.iter().enumerate() {
         let mut req = request.clone();
-        let base = effective_model_name_for_request(model, &request);
-        req.model = super::policy::thinking_model_name(&base, think);
+        req.model = effective_model_name_for_request(model, &request);
+        if matches!(req.tool_choice, ToolChoice::Required)
+            && !super::policy::accepts_forced_tool_use(&req.model)
+        {
+            req.tool_choice = ToolChoice::Auto;
+        }
         let mut extra = req.extra_body.take().unwrap_or(serde_json::json!({}));
         super::policy::apply_thinking_mode(&mut extra, &req.model, think);
         if extra.as_object().is_some_and(|m| !m.is_empty()) {
@@ -161,6 +165,45 @@ mod tests {
         ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
             (self.stream_result)()
         }
+    }
+
+    #[derive(Default)]
+    struct FailingRecorder(std::sync::Mutex<Vec<(String, String)>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingRecorder {
+        async fn complete(&self, _request: ChatRequest) -> anyhow::Result<Message> {
+            anyhow::bail!("HTTP 400")
+        }
+        async fn stream(
+            &self,
+            request: ChatRequest,
+        ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
+            let choice = format!("{:?}", request.tool_choice);
+            self.0.lock().unwrap().push((request.model, choice));
+            anyhow::bail!("HTTP 400")
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_fits_the_request_to_each_model() {
+        let provider = FailingRecorder::default();
+        let chain = [
+            "google/gemini-3-flash-preview",
+            "anthropic/claude-sonnet-5.6",
+            "anthropic/claude-sonnet-4.6",
+        ]
+        .map(String::from);
+        let mut request = dummy_request();
+        request.tool_choice = ToolChoice::Required;
+        let result = call_chain_with_fallback_think(&provider, request, &chain, true).await;
+        assert!(result.is_err());
+
+        let seen = provider.0.into_inner().unwrap();
+        let models: Vec<&str> = seen.iter().map(|(model, _)| model.as_str()).collect();
+        assert_eq!(models, chain);
+        let choices: Vec<&str> = seen.iter().map(|(_, choice)| choice.as_str()).collect();
+        assert_eq!(choices, ["Required", "Auto", "Required"]);
     }
 
     fn dummy_request() -> ChatRequest {

@@ -8,23 +8,37 @@ pub fn apply_thinking_mode(body: &mut serde_json::Value, model: &str, think: boo
         }
         return;
     }
-    if model.starts_with("google/gemini-3") {
+    if model.starts_with("google/gemini-") {
         body["reasoning"] = json!({"effort": "high"});
     } else if model.contains("claude") && model.contains("sonnet") {
         body["reasoning"] = json!({"enabled": true, "budget_tokens": 32768});
     }
 }
 
-/// Select the effective model name to use when "thinking" mode is enabled.
-pub fn thinking_model_name(model: &str, think: bool) -> String {
-    if think
-        && (model.starts_with("google/gemini-2.5") || model.starts_with("google/gemini-3"))
-        && !model.ends_with(":thinking")
-    {
-        format!("{model}:thinking")
+/// Whether a model accepts a request that forces a tool call.
+///
+/// Claude models after Opus 5, Sonnet 5 and Haiku 5.5 answer one with a 400.
+/// Newer or unversioned Claude ids count as refusing, since every model accepts
+/// an automatic tool choice.
+pub fn accepts_forced_tool_use(model: &str) -> bool {
+    let model = model.to_lowercase();
+    let Some((_, claude)) = model.split_once("claude-") else {
+        return true;
+    };
+    let last_accepting = if claude.starts_with("haiku") {
+        (5, 5)
     } else {
-        model.to_string()
-    }
+        (5, 0)
+    };
+    // Longer digit runs are release dates, as in "opus-4-20250514".
+    let mut version = claude
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| part.len() <= 2)
+        .filter_map(|part| part.parse::<u32>().ok());
+    let Some(major) = version.next() else {
+        return false;
+    };
+    (major, version.next().unwrap_or(0)) <= last_accepting
 }
 
 #[cfg(test)]
@@ -46,28 +60,43 @@ mod tests {
     }
 
     #[test]
+    fn apply_thinking_mode_uses_effort_for_every_gemini() {
+        for model in ["google/gemini-2.5-pro", "google/gemini-4-neon"] {
+            let mut body = json!({});
+            apply_thinking_mode(&mut body, model, true);
+            assert_eq!(body["reasoning"]["effort"], "high", "{model}");
+        }
+    }
+
+    #[test]
+    fn forced_tool_use_follows_the_claude_version() {
+        for model in [
+            "google/gemini-3-flash-preview",
+            "gpt-5.2",
+            "anthropic/claude-sonnet-4.6",
+            "claude-opus-4-20250514",
+            "claude-3-5-sonnet-20241022",
+            "anthropic/claude-sonnet-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(accepts_forced_tool_use(model), "{model}");
+        }
+        for model in [
+            "anthropic/claude-sonnet-5.6",
+            "claude-opus-5-5",
+            "anthropic/claude-fable-5.2:batch",
+            "bedrock/claude-sonnet-5-6@eu-west-1",
+            "~anthropic/claude-sonnet-latest",
+        ] {
+            assert!(!accepts_forced_tool_use(model), "{model}");
+        }
+    }
+
+    #[test]
     fn apply_thinking_mode_claude_sonnet_think() {
         let mut body = json!({});
         apply_thinking_mode(&mut body, "claude-3.5-sonnet", true);
         assert_eq!(body["reasoning"]["enabled"], true);
         assert_eq!(body["reasoning"]["budget_tokens"], 32768);
-    }
-
-    #[test]
-    fn thinking_model_name_gemini_25_think() {
-        let result = thinking_model_name("google/gemini-2.5-pro", true);
-        assert_eq!(result, "google/gemini-2.5-pro:thinking");
-    }
-
-    #[test]
-    fn thinking_model_name_gemini_3_think() {
-        let result = thinking_model_name("google/gemini-3-flash-preview", true);
-        assert_eq!(result, "google/gemini-3-flash-preview:thinking");
-    }
-
-    #[test]
-    fn thinking_model_name_non_google_no_change() {
-        assert_eq!(thinking_model_name("claude-3-opus", true), "claude-3-opus");
-        assert_eq!(thinking_model_name("gpt-4o", false), "gpt-4o");
     }
 }
