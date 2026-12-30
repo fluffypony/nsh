@@ -52,6 +52,7 @@ async fn run_query(
         eprintln!("\x1b[2m⏳ nsh is still indexing history; results may be incomplete.\x1b[0m");
     }
 
+    let config = crate::config::Config::load()?;
     let mut query_text = words.join(" ");
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
@@ -64,8 +65,10 @@ async fn run_query(
             .read_to_end(&mut piped)?;
         if !piped.is_empty() {
             // The limit can cut a character, and not every file is UTF-8.
-            let truncated = crate::util::truncate(&String::from_utf8_lossy(&piped), 32000);
-            query_text = format!("<piped_input>\n{truncated}\n</piped_input>\n\n{query_text}");
+            let text = String::from_utf8_lossy(&piped);
+            let text = crate::redact::redact_secrets(&text, &config.redaction);
+            let truncated = crate::util::truncate(&text, 32000);
+            query_text = crate::util::with_piped_input(&truncated, &query_text);
         }
     }
 
@@ -76,7 +79,6 @@ async fn run_query(
     };
     // The program that reads the events cannot answer a question on the terminal
     crate::tools::runtime::tty_prompts::UNATTENDED.store(json, std::sync::atomic::Ordering::SeqCst);
-    let config = crate::config::Config::load()?;
     let force_autorun = force_autorun || config.execution.mode == "autorun";
     let db = crate::daemon_db::DaemonDb::new();
     let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());

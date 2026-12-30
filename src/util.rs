@@ -20,6 +20,22 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+pub fn with_piped_input(piped: &str, question: &str) -> String {
+    format!("<piped_input>\n{piped}\n</piped_input>\n\n{question}")
+}
+
+/// A query from [`with_piped_input`] with at most `limit` characters of the piped text. Other
+/// queries stay as they are.
+pub fn shorten_piped_input(query: &str, limit: usize) -> String {
+    query
+        .strip_prefix("<piped_input>\n")
+        .and_then(|rest| rest.rsplit_once("\n</piped_input>\n\n"))
+        .map_or_else(
+            || query.to_string(),
+            |(piped, question)| with_piped_input(&truncate(piped, limit), question),
+        )
+}
+
 /// Writes everything that could hide or move text in the terminal as an escape, so that
 /// people see what they are asked to allow. Line breaks and tabs stay.
 pub fn visible(text: &str) -> String {
@@ -193,6 +209,16 @@ mod tests {
     fn text_of_the_model_does_not_control_the_terminal() {
         let text = "a\u{1b}]52;c;eA==\u{7}b\r\n\tc\u{9b}8md 👨\u{200d}👩 é";
         assert_eq!(without_controls(text), "a]52;c;eA==b\n\tc8md 👨\u{200d}👩 é");
+    }
+
+    #[test]
+    fn only_the_piped_part_of_a_query_is_shortened() {
+        let query = with_piped_input(&"x".repeat(900), "why is this so long");
+        let short = shorten_piped_input(&query, 100);
+        assert!(short.len() < 250 && short.ends_with("\n\nwhy is this so long"), "{short}");
+        assert_eq!(shorten_piped_input(&short, 200), short);
+        let plain = "a question ".repeat(100);
+        assert_eq!(shorten_piped_input(&plain, 100), plain);
     }
 
     #[test]

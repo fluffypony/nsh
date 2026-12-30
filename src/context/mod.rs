@@ -711,7 +711,7 @@ pub(crate) fn gather_custom_instructions(config: &Config, cwd: &str) -> Option<S
         return None;
     }
 
-    let joined = chunks.join("\n\n");
+    let joined = crate::redact::redact_secrets(&chunks.join("\n\n"), &config.redaction);
     if joined.chars().count() <= 8192 {
         Some(joined)
     } else {
