@@ -701,7 +701,6 @@ patterns = []  # additional custom regex patterns (built-in patterns are always 
 
 [capture]
 mode = "vt100"
-alt_screen = "drop"  # drop | snapshot
 
 [db]
 busy_timeout_ms = 5000
