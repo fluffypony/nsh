@@ -19,7 +19,8 @@ if ($IsWindows -eq $false -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WR
     $PSNativeCommandUseErrorActionPreference = $false
     # Wrap this shell, not $SHELL
     & nsh wrap --shell (Get-Process -Id $PID).Path
-    # `exit` would end only the profile
+    # Exit does not set the cursor keys back to normal, and `exit` would end only the profile
+    [Console]::Write("`e[?1l")
     [Environment]::Exit($LASTEXITCODE)
 }
 

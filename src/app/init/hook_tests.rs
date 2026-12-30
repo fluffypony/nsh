@@ -371,6 +371,8 @@ fn every_shell_wraps_itself() {
             }
             // Behind the wrapped shell there is no second one without hooks
             assert_eq!(shell.wait_for_end(), Some(7), "{name}:\n{}", shell.screen());
+            while shell.read() {}
+            assert!(!shell.display.screen().application_cursor(), "{name}");
         }
     }
 }
