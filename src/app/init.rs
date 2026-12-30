@@ -563,4 +563,34 @@ mod tests {
             "NSH_HOOK_HASH should be exported unconditionally before session init"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_gives_no_hint_after_a_failed_query() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".nsh")).unwrap();
+        // The function keeps the hooks from starting a program. The query fails with 127,
+        // because it looks for the program itself.
+        let script = format!(
+            "nsh() {{ :; }}\n{}\n\
+             __nsh_cmd='make all'; (exit 2); __nsh_prompt_command\n\
+             __nsh_cmd='? fix it'; nsh_query fix it; __nsh_prompt_command\n\
+             echo \"last failure: $NSH_LAST_FAILED_EXIT_CODE\" >&2",
+            generate_init_script("bash")
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-c", &script])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("NSH_NO_WRAP", "1")
+            .output();
+        let Ok(output) = output else {
+            return; // no bash here
+        };
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("command exited 2"), "{text}");
+        assert!(!text.contains("command exited 127"), "{text}");
+        assert!(text.contains("last failure: 2"), "{text}");
+    }
 }

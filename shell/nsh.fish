@@ -176,8 +176,8 @@ function __nsh_postexec --on-event fish_postexec
     set -g __nsh_last_recorded_cmd $cmd
     set -g __nsh_last_recorded_start $start
 
-    # Hint after failure
-    if test $exit_code -ne 0
+    # Hint after failure. A failed query says itself what went wrong.
+    if test $exit_code -ne 0; and not string match -q 'nsh_query*' -- "$cmd"
         set -gx NSH_LAST_FAILED_EXIT_CODE $exit_code
         if __nsh_is_suppressed_exit_code $exit_code
             # Suppressed by configured exit-code list

@@ -87,9 +87,9 @@ __nsh_restore_last_cwd() {
 }
 
 # ── Query functions ─────────────────────────────────────
-nsh_query() { history -s -- "? $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; command nsh query -- "$@"; }
-nsh_query_think() { history -s -- "?? $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; command nsh query --think -- "$@"; }
-nsh_query_private() { history -s -- "?! $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; command nsh query --private -- "$@"; }
+nsh_query() { history -s -- "? $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query -- "$@"; }
+nsh_query_think() { history -s -- "?? $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --think -- "$@"; }
+nsh_query_private() { history -s -- "?! $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --private -- "$@"; }
 
 # ── State variables (non-clobbering on reload) ──────────
 : ${__nsh_cmd:=""}
@@ -145,8 +145,10 @@ __nsh_prompt_command() {
     # Capture and clear state immediately
     local cmd="$__nsh_cmd"
     local start="$__nsh_cmd_start"
+    local was_query="${__nsh_was_query:-}"
     __nsh_cmd=""
     __nsh_cmd_start=""
+    __nsh_was_query=""
 
     local duration_ms=0
     if [[ -n "${__nsh_cmd_start_epoch:-}" ]]; then
@@ -178,8 +180,8 @@ __nsh_prompt_command() {
         __nsh_last_recorded_cmd="$cmd"
         __nsh_last_recorded_start="$start"
 
-        # Hint after failure
-        if [[ $exit_code -ne 0 ]]; then
+        # Hint after failure. A failed query says itself what went wrong.
+        if [[ $exit_code -ne 0 && -z "$was_query" ]]; then
             export NSH_LAST_FAILED_EXIT_CODE="$exit_code"
             if __nsh_is_suppressed_exit_code "$exit_code"; then
                 :
