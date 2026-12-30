@@ -184,6 +184,11 @@ where
                     ));
                 }
 
+                // The user would answer this question, and the tool would take that as its answer
+                if tools::runtime::tty_prompts::is_waiting_for_an_answer() {
+                    continue;
+                }
+
                 // Interactive: ask user
                 eprintln!(
                     "\n  \x1b[1;33m⏱ Tool '{}' has been running for {}s\x1b[0m",
@@ -2256,6 +2261,22 @@ mod query_loop_tests {
         for (content, is_error) in results {
             assert!(is_error && content.contains("unknown memory type: 'facts'"), "{content}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_does_not_ask_while_the_tool_waits_for_an_answer() {
+        let tool = tokio::task::spawn_blocking(|| {
+            // This user needs longer than the limit
+            crate::tools::read_terminal_line_with(false, || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                Err(std::io::Error::other("no answer"))
+            })
+            .is_err()
+        });
+
+        let result = super::execute_with_timeout(tool, "read_file", 1, 1, false).await;
+
+        assert!(matches!(result, Ok(Ok(true))), "{result:?}");
     }
 
     #[tokio::test]

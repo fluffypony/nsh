@@ -1,3 +1,5 @@
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
 const INPUT_POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(200);
 
 enum TimedInputStep {
@@ -83,6 +85,18 @@ fn read_line_from_reader<R: std::io::BufRead>(reader: &mut R) -> std::io::Result
     Ok(line)
 }
 
+/// Held while a question waits for its answer.
+static QUESTION: Mutex<()> = Mutex::new(());
+
+fn open_question() -> MutexGuard<'static, ()> {
+    QUESTION.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// A second question at this time would get mixed up with the first.
+pub(crate) fn is_waiting_for_an_answer() -> bool {
+    matches!(QUESTION.try_lock(), Err(TryLockError::WouldBlock))
+}
+
 pub(crate) fn read_terminal_line() -> std::io::Result<String> {
     use std::io::IsTerminal;
 
@@ -98,6 +112,7 @@ pub(crate) fn read_terminal_line_with<F>(
 where
     F: FnOnce() -> std::io::Result<std::fs::File>,
 {
+    let _question = open_question();
     if stdin_is_terminal {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -110,6 +125,7 @@ where
 }
 
 fn read_tty_line() -> std::io::Result<String> {
+    let _question = open_question();
     let tty = std::fs::File::open("/dev/tty")?;
     let mut reader = std::io::BufReader::new(tty);
     read_line_from_reader(&mut reader)
