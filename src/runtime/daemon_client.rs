@@ -131,6 +131,8 @@ pub fn is_global_daemon_running() -> bool {
         // delivering a signal. The pid was just parsed from our own pid file, and
         // sending signal 0 to a stale/invalid pid is harmless (returns -1/ESRCH).
         && unsafe { libc::kill(pid, 0) } != 0
+        // EPERM means that it runs and belongs to another user, like root in `sudo -s`.
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     {
         // Clean up stale socket/pid left by a crashed daemon.
         let _ = std::fs::remove_file(&socket_path);
@@ -455,6 +457,22 @@ mod tests {
             let xdg_config_guard = EnvVarGuard::remove("XDG_CONFIG_HOME");
             let xdg_data_guard = EnvVarGuard::remove("XDG_DATA_HOME");
             (home, home_guard, xdg_config_guard, xdg_data_guard)
+        }
+
+        #[test]
+        #[serial]
+        fn files_of_a_daemon_that_belongs_to_another_user_stay() {
+            let _home = temp_home_env();
+            let socket = crate::daemon::global_daemon_socket_path();
+            let pid_file = crate::daemon::global_daemon_pid_path();
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            // Process 1 always runs and belongs to root.
+            std::fs::write(&pid_file, "1").unwrap();
+            assert!(super::super::is_global_daemon_running());
+            drop(listener);
+            assert!(!super::super::is_global_daemon_running());
+            assert!(socket.exists() && pid_file.exists());
         }
 
         fn daemon_socket_fixture(session_id: &str) -> (PathBuf, UnixListener) {
