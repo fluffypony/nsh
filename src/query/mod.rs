@@ -1443,13 +1443,17 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     | "core_memory_rewrite"
                     | "store_memory"
                     | "retrieve_secret" => {
-                        // Gate on memory config
-                        if !config.memory.enabled || config.memory.incognito {
-                            let wrapped = crate::security::wrap_tool_result(
-                                &name,
-                                "Memory system is disabled or in incognito mode",
-                                boundary,
-                            );
+                        let only_reads = matches!(name.as_str(), "search_memory" | "retrieve_secret");
+                        let refusal = if !config.memory.enabled || config.memory.incognito {
+                            Some("Memory system is disabled or in incognito mode")
+                        } else if opts.private && !only_reads {
+                            Some("Nothing is stored in private mode")
+                        } else {
+                            None
+                        };
+                        if let Some(refusal) = refusal {
+                            let wrapped =
+                                crate::security::wrap_tool_result(&name, refusal, boundary);
                             tool_results.push(ContentBlock::ToolResult {
                                 tool_use_id: id,
                                 content: wrapped,
@@ -2359,6 +2363,23 @@ mod query_loop_tests {
         assert_eq!(results.len(), 2, "{results:?}");
         for (content, is_error) in results {
             assert!(is_error && content.contains("unknown memory type: 'facts'"), "{content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_query_stores_no_memories() {
+        let append = serde_json::json!({"label": "human", "content": "likes quince jam"});
+        let calls = [("core_memory_append", append)];
+        for (private, stored) in [(true, false), (false, true)] {
+            let db = crate::db::Db::open_in_memory().unwrap();
+            let config = Config::default();
+            let streams = vec![tool_events(&calls), done_tool_events("finished")];
+            let mut session = build_test_session(&config, &db, "s1", streams);
+            session.opts.private = private;
+            run_agent_tool_loop(&mut session).await.unwrap();
+
+            let core = format!("{:?}", db.core_memory().unwrap());
+            assert_eq!(core.contains("quince"), stored, "{core}");
         }
     }
 
