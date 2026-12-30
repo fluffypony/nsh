@@ -53,7 +53,16 @@ struct ToolResults<'a> {
     ctx: &'a tools::ToolInvocationContext<'a>,
 }
 
-impl ToolResults<'_> {
+impl<'a> ToolResults<'a> {
+    fn new(reply: &'a Message, ctx: &'a tools::ToolInvocationContext<'a>) -> Self {
+        crate::audit::forget_own_entry();
+        Self {
+            blocks: Vec::new(),
+            open_calls: reply.content.iter().collect(),
+            ctx,
+        }
+    }
+
     fn push(&mut self, result: ContentBlock) {
         if let ContentBlock::ToolResult { tool_use_id, is_error, .. } = &result {
             self.log(tool_use_id, *is_error);
@@ -787,11 +796,7 @@ fn handle_cut_reply(
 ) -> anyhow::Result<bool> {
     let note = "Your reply was cut at the token limit. The user saw its text up to the cut, but no tool call in it ran. Go on after that text, and send a large tool call in smaller parts.";
     let mut answered = false;
-    let mut results = ToolResults {
-        blocks: Vec::new(),
-        open_calls: reply.content.iter().collect(),
-        ctx,
-    };
+    let mut results = ToolResults::new(&reply, ctx);
     for block in &reply.content {
         if let ContentBlock::ToolUse { id, name, input } = block {
             if name == "chat" && !input["response"].as_str().unwrap_or("").trim().is_empty() {
@@ -955,11 +960,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
         // ── Classify tool calls ────────────────────────
         let mut has_terminal_tool = false;
-        let mut tool_results = ToolResults {
-            blocks: Vec::new(),
-            open_calls: response.content.iter().collect(),
-            ctx: &public_tool_ctx,
-        };
+        let mut tool_results = ToolResults::new(&response, &public_tool_ctx);
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut done_calls: Vec<(String, String)> = Vec::new();
@@ -2327,6 +2328,21 @@ mod query_loop_tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "hunter2");
 
         assert_eq!(audit_entries(&config, true, &calls[4..]).await, []);
+    }
+
+    #[tokio::test]
+    async fn the_call_after_an_answer_in_plain_text_gets_its_audit_entry() {
+        let config = Config::default();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.create_session("chat", "tty0", "zsh", 1234).unwrap();
+        let answer = vec![StreamEvent::TextDelta("hi".into()), StreamEvent::Done { usage: None }];
+        let mut session = build_test_session(&config, &db, "chat", vec![answer]);
+        run_agent_tool_loop(&mut session).await.unwrap();
+
+        let call = ("run_command", serde_json::json!({"command": "echo hi", "reason": "r"}));
+        let entries = audit_entries(&config, false, &[call]).await;
+
+        assert_eq!(entries[0].0, "run_command", "{entries:?}");
     }
 
     #[tokio::test]

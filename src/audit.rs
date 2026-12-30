@@ -36,6 +36,12 @@ pub fn audit_log(
     rotate_audit_log_in_dir(&dir)
 }
 
+/// For an entry that belongs to no tool call, such as one of an answer in plain text. Without
+/// this the next call would seem to have its entry already.
+pub(crate) fn forget_own_entry() {
+    LOGGED_ITSELF.set(false);
+}
+
 /// Writes the entry of a tool call that has just ended on this thread. Whatever runs tools
 /// for a model or for another program calls this once per call.
 pub(crate) fn log_tool_call(
