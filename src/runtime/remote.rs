@@ -954,6 +954,8 @@ mod tests {
     #[serial]
     async fn a_daemon_that_stops_disconnects_its_devices() {
         let _home = temp_home();
+        // A test that stops a daemon without an endpoint leaves its signal behind.
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, STOP.notified()).await;
         let host = local_endpoint().await;
         let addr = iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
         let serving = tokio::spawn(serve(host));
