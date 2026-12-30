@@ -293,6 +293,10 @@ pub fn ensure_daemon_version_matches() -> anyhow::Result<()> {
 pub fn signal_daemon_restart() -> bool {
     #[cfg(unix)]
     {
+        // Without a daemon the number in the pid file can belong to another program.
+        if !is_global_daemon_running() {
+            return false;
+        }
         // File-based cooldown to avoid restart storms
         let lockfile = crate::config::Config::nsh_dir().join("restart.lock");
         if let Ok(meta) = std::fs::metadata(&lockfile)
@@ -446,6 +450,25 @@ mod tests {
         #[test]
         fn is_daemon_running_returns_false_for_nonexistent_session() {
             assert!(!is_daemon_running("nonexistent_session_xyz"));
+        }
+
+        #[test]
+        #[serial]
+        fn restart_does_not_signal_another_program_with_an_old_daemon_pid() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
+            let pid_path = crate::daemon::global_daemon_pid_path();
+            std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+            let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            std::fs::write(&pid_path, other.id().to_string()).unwrap();
+            // The socket file of a daemon that was killed.
+            drop(UnixListener::bind(crate::daemon::global_daemon_socket_path()).unwrap());
+
+            assert!(!super::super::signal_daemon_restart());
+
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(other.try_wait().unwrap().is_none(), "it was killed");
+            other.kill().unwrap();
+            other.wait().unwrap();
         }
 
         #[test]
