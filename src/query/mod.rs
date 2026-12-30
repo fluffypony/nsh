@@ -2507,6 +2507,7 @@ mod query_loop_tests {
         let (result, requests) = run_script(&test_db(), vec![error, done]).await;
         result.unwrap();
         assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
     }
 
     #[tokio::test]
