@@ -129,9 +129,6 @@ pub trait DbAccess {
     direct_dbaccess_method!(
         fn update_summary(&self, id: i64, summary: &str) -> anyhow::Result<bool>;
     );
-    direct_dbaccess_method!(
-        fn mark_summary_error(&self, id: i64, error: &str) -> anyhow::Result<()>;
-    );
 
     // ── Memory system ──────────────────────────────────
 
@@ -696,13 +693,6 @@ impl DbAccess for DaemonDb {
             summary: summary.to_string(),
         })?;
         Ok(response.updated)
-    }
-
-    fn mark_summary_error(&self, id: i64, error: &str) -> anyhow::Result<()> {
-        self.request_unit(DaemonRequest::MarkSummaryError {
-            id,
-            error: error.to_string(),
-        })
     }
 
     fn memory_retrieve_prompt(

@@ -1445,40 +1445,6 @@ use rusqlite::params;
     }
 
     #[test]
-    fn test_mark_summary_error() {
-        let db = test_db();
-        let id = db
-            .insert_command(
-                "s1",
-                "failing cmd",
-                "/tmp",
-                Some(1),
-                "2025-06-01T00:00:00Z",
-                None,
-                Some("error output"),
-                "",
-                "",
-                0,
-            )
-            .unwrap();
-
-        db.mark_summary_error(id, "API timeout").unwrap();
-
-        let needing = db.commands_needing_summary(10).unwrap();
-        assert!(needing.is_empty());
-
-        let summary: Option<String> = db
-            .conn
-            .query_row(
-                "SELECT summary FROM commands WHERE id = ?",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(summary.unwrap().contains("[error: API timeout]"));
-    }
-
-    #[test]
     fn test_update_conversation_result_thorough() {
         let db = test_db();
         db.create_session("s1", "/dev/pts/0", "zsh", 1234).unwrap();
@@ -4207,36 +4173,6 @@ use rusqlite::params;
     }
 
     #[test]
-    fn test_mark_summary_error_excludes_from_needing_summary() {
-        let db = test_db();
-        let id = db
-            .insert_command(
-                "s1",
-                "cmd",
-                "/tmp",
-                Some(0),
-                "2025-06-01T00:00:00Z",
-                None,
-                Some("output"),
-                "",
-                "",
-                0,
-            )
-            .unwrap();
-
-        let needing_before = db.commands_needing_summary(10).unwrap();
-        assert_eq!(needing_before.len(), 1);
-
-        db.mark_summary_error(id, "timeout").unwrap();
-
-        let needing_after = db.commands_needing_summary(10).unwrap();
-        assert!(needing_after.is_empty());
-
-        let needing_llm = db.commands_needing_llm_summary(10).unwrap();
-        assert!(needing_llm.is_empty());
-    }
-
-    #[test]
     fn test_update_summary_updates_fts() {
         let db = test_db();
         let id = db
@@ -5211,76 +5147,6 @@ use rusqlite::params;
     }
 
     #[test]
-    fn test_mark_summary_error_prevents_reprocessing() {
-        let db = test_db();
-        let id = db
-            .insert_command(
-                "s1",
-                "error_cmd",
-                "/tmp",
-                Some(1),
-                "2025-06-01T00:00:00Z",
-                None,
-                Some("crash output"),
-                "",
-                "",
-                0,
-            )
-            .unwrap();
-
-        db.mark_summary_error(id, "rate limited").unwrap();
-
-        let needing = db.commands_needing_summary(10).unwrap();
-        assert!(needing.is_empty());
-
-        let needing_llm = db.commands_needing_llm_summary(10).unwrap();
-        assert!(needing_llm.is_empty());
-
-        let (summary, status): (Option<String>, Option<String>) = db
-            .conn
-            .query_row(
-                "SELECT summary, summary_status FROM commands WHERE id = ?",
-                params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert!(summary.unwrap().contains("[error: rate limited]"));
-        assert_eq!(status.as_deref(), Some("error"));
-    }
-
-    #[test]
-    fn test_mark_summary_error_no_overwrite_existing_summary() {
-        let db = test_db();
-        let id = db
-            .insert_command(
-                "s1",
-                "already_done",
-                "/tmp",
-                Some(0),
-                "2025-06-01T00:00:00Z",
-                None,
-                Some("output"),
-                "",
-                "",
-                0,
-            )
-            .unwrap();
-        db.update_summary(id, "good summary").unwrap();
-
-        db.mark_summary_error(id, "should not overwrite").unwrap();
-
-        let summary: Option<String> = db
-            .conn
-            .query_row(
-                "SELECT summary FROM commands WHERE id = ?",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(summary.as_deref(), Some("good summary"));
-    }
-
-    #[test]
     fn test_update_summary_returns_false_for_nonexistent() {
         let db = test_db();
         let updated = db.update_summary(999999, "phantom summary").unwrap();
@@ -5433,7 +5299,7 @@ use rusqlite::params;
                 0,
             )
             .unwrap();
-        db.mark_summary_error(id_errored, "failed").unwrap();
+        db.skip_llm_summary(id_errored).unwrap();
 
         let needing = db.commands_needing_summary(10).unwrap();
         assert_eq!(needing.len(), 1);
@@ -7790,7 +7656,7 @@ use rusqlite::params;
             .unwrap();
 
         db.mark_unsummarized_for_llm().unwrap();
-        db.mark_summary_error(id2, "failed").unwrap();
+        db.skip_llm_summary(id2).unwrap();
 
         let needing = db.commands_needing_llm_summary(10).unwrap();
         assert_eq!(needing.len(), 1);
@@ -7819,38 +7685,6 @@ use rusqlite::params;
 
         let second = db.mark_unsummarized_for_llm().unwrap();
         assert_eq!(second, 0, "should not re-mark already marked commands");
-    }
-
-    #[test]
-    fn test_mark_summary_error_sets_status_and_summary() {
-        let db = test_db();
-        let id = db
-            .insert_command(
-                "s1",
-                "err_cmd",
-                "/tmp",
-                Some(1),
-                "2025-06-01T00:00:00Z",
-                None,
-                Some("crash"),
-                "",
-                "",
-                0,
-            )
-            .unwrap();
-
-        db.mark_summary_error(id, "connection refused").unwrap();
-
-        let (summary, status): (Option<String>, Option<String>) = db
-            .conn
-            .query_row(
-                "SELECT summary, summary_status FROM commands WHERE id = ?",
-                params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(status.as_deref(), Some("error"));
-        assert_eq!(summary.as_deref(), Some("[error: connection refused]"));
     }
 
     #[test]
@@ -8155,7 +7989,7 @@ use rusqlite::params;
                 0,
             )
             .unwrap();
-        db.mark_summary_error(id1, "failed").unwrap();
+        db.skip_llm_summary(id1).unwrap();
 
         let marked = db.mark_unsummarized_for_llm().unwrap();
         assert_eq!(marked, 1);
@@ -8600,7 +8434,7 @@ use rusqlite::params;
         let needing_llm = db.commands_needing_llm_summary(10).unwrap();
         assert_eq!(needing_llm.len(), 1);
 
-        db.mark_summary_error(needing_llm[0].id, "rate limited")
+        db.skip_llm_summary(needing_llm[0].id)
             .unwrap();
         let needing_llm = db.commands_needing_llm_summary(10).unwrap();
         assert!(needing_llm.is_empty());

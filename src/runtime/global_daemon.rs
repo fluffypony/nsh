@@ -1592,11 +1592,6 @@ fn try_execute_write(
                 serde_json::json!({"updated": updated}),
             ))
         }
-        DaemonRequest::MarkSummaryError { id, error } => {
-            db.mark_summary_error(id, &error)
-                .with_context(|| format!("failed to mark summary error for command {id}"))?;
-            Ok(DaemonResponse::ok())
-        }
         DaemonRequest::UpdateUsageCost {
             generation_id,
             cost,
@@ -3372,7 +3367,6 @@ fn is_write_request(req: &DaemonRequest) -> bool {
             | DaemonRequest::RebuildFts
             | DaemonRequest::CleanupOrphanedSessions
             | DaemonRequest::UpdateSummary { .. }
-            | DaemonRequest::MarkSummaryError { .. }
             | DaemonRequest::UpdateUsageCost { .. }
             | DaemonRequest::MarkUnsummarizedForLlm
             | DaemonRequest::BackfillEntities

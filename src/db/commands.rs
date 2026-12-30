@@ -194,12 +194,4 @@ impl Db {
         )?;
         Ok(())
     }
-
-    pub fn mark_summary_error(&self, id: i64, error: &str) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE commands SET summary_status = 'error', summary = ? WHERE id = ? AND summary IS NULL",
-            params![format!("[error: {}]", error), id],
-        )?;
-        Ok(())
-    }
 }

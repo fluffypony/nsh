@@ -78,11 +78,17 @@ pub async fn generate_llm_summary(
 pub async fn backfill_llm_summaries(config: &crate::config::Config) -> anyhow::Result<()> {
     use crate::daemon_db::DbAccess;
     let db = crate::daemon_db::DaemonDb::new();
+    let mut outcome = Ok(());
     for cmd in db.commands_needing_llm_summary(3)? {
-        let summary = generate_llm_summary(&cmd, config).await?;
-        db.update_summary(cmd.id, &summary)?;
+        match generate_llm_summary(&cmd, config).await {
+            Ok(summary) => {
+                db.update_summary(cmd.id, &summary)?;
+            }
+            // A command that the model refuses must not hold up the others.
+            Err(error) => outcome = Err(error),
+        }
     }
-    Ok(())
+    outcome
 }
 
 #[cfg(test)]

@@ -246,10 +246,6 @@ pub enum DaemonRequest {
         id: i64,
         summary: String,
     },
-    MarkSummaryError {
-        id: i64,
-        error: String,
-    },
     UpdateUsageCost {
         generation_id: String,
         cost: f64,
@@ -630,7 +626,6 @@ fn must_route_through_global_daemon(request: &DaemonRequest) -> bool {
             | DaemonRequest::RebuildFts
             | DaemonRequest::RunDoctor { .. }
             | DaemonRequest::UpdateSummary { .. }
-            | DaemonRequest::MarkSummaryError { .. }
             | DaemonRequest::UpdateUsageCost { .. }
             | DaemonRequest::CommandsNeedingSummary { .. }
             | DaemonRequest::CommandsNeedingLlmSummary { .. }
