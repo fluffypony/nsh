@@ -16,6 +16,7 @@ use crate::tools::runtime::path_access::validate_read_path_with_access;
 use crate::tools::write_file::{
     backup_to_trash, expand_tilde, print_diff, validate_path_with_access, write_nofollow,
 };
+use crate::util::{visible, visible_line};
 use serde_json::json;
 
 pub fn coding_tool_definitions() -> Vec<ToolDefinition> {
@@ -493,8 +494,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
     anyhow::bail!("the task was not finished after {max_iterations} steps")
 }
 
-/// Whether the same request would fail again: every model of the chain refused it with a 4xx
-/// status. 408 and 429 pass with time.
+/// Whether the same request would be refused again. 408 and 429 pass with time.
 fn is_permanent_failure(error: &anyhow::Error) -> bool {
     error_status(error).is_some_and(|status| status / 100 == 4 && status != 408 && status != 429)
 }
@@ -582,11 +582,14 @@ fn execute_write_file_tool(
     validate_path_with_access(&path, crate::config::SensitiveFileAccess::Block)?;
     ensure_under_working_dir(&path, working_dir)?;
 
-    let existing = std::fs::read_to_string(&path).ok();
-    if let Some(old) = &existing {
-        eprintln!("  \x1b[2m↳ preview diff for {}\x1b[0m", path.display());
-        print_diff(old, content);
-        let _ = backup_to_trash(&path)?;
+    let shown_path = visible_line(path.display());
+    if path.exists() {
+        eprintln!("  \x1b[2m↳ preview diff for {shown_path}\x1b[0m");
+        match std::fs::read_to_string(&path) {
+            Ok(old) => print_diff(&old, content),
+            Err(_) => eprintln!("  (the old file is not text)"),
+        }
+        backup_to_trash(&path)?;
     }
 
     if let Some(parent) = path.parent() {
@@ -627,7 +630,8 @@ fn execute_patch_file_tool(
     )?;
     ensure_under_working_dir(&prepared.path, working_dir)?;
 
-    eprintln!("  \x1b[2m↳ patch {}\x1b[0m", prepared.path.display());
+    let shown_path = visible_line(prepared.path.display());
+    eprintln!("  \x1b[2m↳ patch {shown_path}\x1b[0m");
     print_diff(&prepared.original, &prepared.modified);
     let _ = backup_to_trash(&prepared.path)?;
     write_nofollow(&prepared.path, &prepared.modified)?;
@@ -706,6 +710,11 @@ async fn execute_bash(
         anyhow::bail!("command not allowed by coding-agent dev policy");
     }
 
+    // As for the file tools: the agent works alone, so nobody can be asked.
+    if crate::security::mentions_sensitive_dir(command) {
+        anyhow::bail!("the command names a protected folder");
+    }
+
     if matches!(risk, crate::security::RiskLevel::Elevated) {
         eprintln!(
             "  \x1b[2m↳ warning: elevated command ({})\x1b[0m",
@@ -718,10 +727,11 @@ async fn execute_bash(
         .unwrap_or_else(|| estimate_timeout_seconds(command, working_dir))
         .clamp(1, 1200);
     let timeout_extension_seconds = config.execution.tool_timeout_extension_seconds.max(1);
+    let shown = visible(command);
     if explicit_timeout.is_some() {
-        eprintln!("  \x1b[2m↳ running: {command} (timeout {timeout_seconds}s)\x1b[0m");
+        eprintln!("  \x1b[2m↳ running: {shown} (timeout {timeout_seconds}s)\x1b[0m");
     } else {
-        eprintln!("  \x1b[2m↳ running: {command} (timeout {timeout_seconds}s, estimated)\x1b[0m");
+        eprintln!("  \x1b[2m↳ running: {shown} (timeout {timeout_seconds}s, estimated)\x1b[0m");
     }
     #[cfg(unix)]
     let mut cmd = tokio::process::Command::new("sh");
@@ -923,17 +933,25 @@ where
     use tokio::io::AsyncReadExt;
 
     let mut buf = [0_u8; 2048];
+    let mut unread = Vec::new();
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
+        unread.extend_from_slice(&buf[..n]);
+        let whole = match std::str::from_utf8(&unread) {
+            // The rest of the last character comes with the next bytes
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => unread.len(),
+        };
+        let bytes: Vec<u8> = unread.drain(..whole).collect();
         let mut out = out.lock().unwrap();
         // None once the tool has returned: from then on, only keep the pipe empty
         let Some(out) = out.as_mut() else {
             continue;
         };
-        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+        let chunk = String::from_utf8_lossy(&bytes);
         eprint!("{chunk}");
         out.push_str(&chunk);
         epoch.store(
@@ -1470,6 +1488,43 @@ mod tests {
         // SAFETY: the test started this process. It has to be alive, and must not outlive the test.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "tail is gone");
         assert_eq!(output.unwrap().unwrap(), "exit_code=0\nstarted");
+    }
+
+    #[tokio::test]
+    async fn test_bash_keeps_characters_whole_and_out_of_protected_folders() {
+        let config = Config::default();
+        let go = Arc::new(AtomicBool::new(false));
+        let run = async |command: &str| {
+            execute_bash(&json!({"command": command}), &config, &go, Path::new("/")).await
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("euro.txt");
+        // Three bytes each, so the pieces of 2048 bytes end inside a character
+        std::fs::write(&file, "€".repeat(4000)).unwrap();
+        let output = run(&format!("cat {}", file.display())).await.unwrap();
+        assert_eq!(output, format!("exit_code=0\n{}", "€".repeat(4000)));
+
+        for command in ["cat ~/.ssh/config", "ls $HOME/.aws", "grep -r key ~/.s*"] {
+            let error = run(command).await.unwrap_err().to_string();
+            assert!(error.contains("protected folder"), "{command}: {error}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_write_file_saves_a_file_that_is_not_text() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        let path = folder.path().join("image");
+        std::fs::write(&path, b"\xff\xfe\x00").unwrap();
+        let input = json!({"path": path, "content": "text"});
+        let redaction = crate::config::RedactionConfig::default();
+        execute_write_file_tool(&input, &redaction, folder.path(), &mut HashSet::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
+        let saved = format!("{}/**/image.*.nsh_backup", home.path().display());
+        let saved = glob::glob(&saved).unwrap().next().unwrap().unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), b"\xff\xfe\x00");
     }
 
     #[test]
