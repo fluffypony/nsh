@@ -68,10 +68,19 @@ function global:prompt {
                 $parsed = $raw | ConvertFrom-Json
                 if ($parsed.command) {
                     if ($parsed.autorun -eq $true) {
-                        Invoke-Expression $parsed.command
+                        # Without Out-Host the output would become the prompt
+                        Invoke-Expression $parsed.command | Out-Host
                     } else {
                         Write-Host "  nsh: next step from previous task - Enter to continue, edit to modify, Ctrl-C to cancel" -ForegroundColor DarkGray
-                        [Microsoft.PowerShell.PSConsoleReadLine]::Insert($parsed.command)
+                        # PSReadLine empties its line when it starts to read, so insert the text
+                        # when it waits for a key, unless the user was faster.
+                        $global:NshPrefill = $parsed.command
+                        $null = Register-EngineEvent PowerShell.OnIdle -MaxTriggerCount 1 -Action {
+                            $line = $null
+                            $cursor = 0
+                            [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+                            if (-not $line) { [Microsoft.PowerShell.PSConsoleReadLine]::Insert($global:NshPrefill) }
+                        }
                     }
                 }
             } catch {}

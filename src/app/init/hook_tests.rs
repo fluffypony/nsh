@@ -278,6 +278,16 @@ impl Shell {
         let calls = self.calls().into_iter().map(|call| call.join(" "));
         calls.filter(|call| call.starts_with(words)).collect()
     }
+
+    /// Lets the next prompt find a command from nsh.
+    fn suggest(&mut self, command: &str, autorun: bool) {
+        std::fs::write(self.path("command"), command).unwrap();
+        std::fs::write(self.path("autorun"), autorun.to_string()).unwrap();
+        std::fs::write(self.path("pending"), "false").unwrap();
+        let json = serde_json::json!({ "command": command, "autorun": autorun });
+        std::fs::write(self.path(".nsh/pending_test.json"), json.to_string()).unwrap();
+        self.line("");
+    }
 }
 
 impl Drop for Shell {
@@ -313,5 +323,22 @@ fn powershell_reads_the_files_of_nsh() {
         );
         shell.line("$Error.Count > ~/errors");
         assert_eq!(shell.text("errors"), "0\n", "{}", shell.screen());
+    }
+}
+
+#[test]
+fn powershell_offers_a_suggestion_at_the_prompt() {
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.suggest("'a\\b' > ~/out\n'two' >> ~/out", false);
+        shell.wait("suggestion", |shell| {
+            shell.screen().contains("'two' >> ~/out")
+        });
+        assert!(!shell.path("out").exists(), "ran without a confirmation");
+        shell.line("");
+        assert_eq!(shell.text("out"), "a\\b\ntwo\n");
+        shell.suggest("'one'; 'two'; cd /", true);
+        let screen = shell.screen();
+        assert!(screen.trim_end().ends_with("one\ntwo\nPS />"), "{screen}");
     }
 }
