@@ -1232,6 +1232,16 @@ fn rollback_failed_command_record(
     }
 }
 
+/// A question to nsh, as the user types it or as the shell hooks run it. nsh keeps it with its
+/// answer as a conversation, or not at all if it is private.
+fn is_question(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().take(2).collect();
+    matches!(
+        words.first(),
+        Some(&("?" | "??" | "?!" | "nsh_query" | "nsh_query_think" | "nsh_query_private"))
+    ) || words == ["nsh", "query"]
+}
+
 fn try_execute_write(
     db: &crate::db::Db,
     request: DaemonRequest,
@@ -1254,7 +1264,9 @@ fn try_execute_write(
         }
         // The shell hooks send this next to the real command. It is no command, and the
         // directory of the real one shows a project switch just as well.
-        DaemonRequest::Record { command, .. } if command == "__nsh_project_switch" => {
+        DaemonRequest::Record { command, .. }
+            if command == "__nsh_project_switch" || is_question(&command) =>
+        {
             Ok(DaemonResponse::ok())
         }
         DaemonRequest::Record {
@@ -2752,7 +2764,7 @@ pub(crate) mod tests_lifecycle {
     }
 
     #[test]
-    fn project_switch_marker_of_the_hooks_is_not_a_command() {
+    fn questions_and_the_marker_of_the_hooks_are_no_commands() {
         let writer = Writer::new();
         writer.db.create_session("s1", "/dev/ttys999", "zsh", 0).unwrap();
         let suggested = writer
@@ -2760,7 +2772,15 @@ pub(crate) mod tests_lifecycle {
             .insert_conversation("s1", "build it", "command", "cargo build", None, false, true)
             .unwrap();
 
-        writer.execute(failed_command("__nsh_project_switch"));
+        for line in [
+            "__nsh_project_switch",
+            "?! about my divorce",
+            "nsh_query_private about my divorce",
+            "? fix",
+            "nsh query --private -- 'about my divorce'",
+        ] {
+            writer.execute(failed_command(line));
+        }
 
         assert_eq!(writer.db.command_count().unwrap(), 0);
         assert_eq!(
