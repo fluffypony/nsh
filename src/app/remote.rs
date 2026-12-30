@@ -199,20 +199,11 @@ fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
 
 fn handle_discover() -> anyhow::Result<()> {
     let key = crate::remote_key::load_or_create_secret_key()?;
-    let node_id = key.public();
-    let node_id_str = node_id.to_string();
-
-    // Compute a verification code from our node ID
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(node_id_str.as_bytes());
-    let hash = hasher.finalize();
-    let sas_code = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) % 1_000_000;
+    let node_id_str = key.public().to_string();
 
     eprintln!();
     eprintln!("nsh LAN discovery mode");
-    eprintln!("Verification code: {:06}", sas_code);
-    eprintln!("Share this code with the connecting device.");
+    eprintln!("EndpointId: {node_id_str}");
     eprintln!("Waiting for connections... (Ctrl-C to cancel)");
 
     // Start mDNS advertisement so mobile apps can discover us on LAN
@@ -256,28 +247,14 @@ fn handle_discover() -> anyhow::Result<()> {
         };
         let connecting = incoming.accept()?;
         let connection = connecting.await?;
-        let remote_id = connection.remote_id();
-        let remote_id_str = remote_id.to_string();
-
-        // Compute SAS from both IDs (order-independent)
-        let mut hasher = Sha256::new();
-        let (min, max) = if node_id_str < remote_id_str {
-            (&node_id_str, &remote_id_str)
-        } else {
-            (&remote_id_str, &node_id_str)
-        };
-        hasher.update(min.as_bytes());
-        hasher.update(max.as_bytes());
-        let hash = hasher.finalize();
-        let pair_code = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) % 1_000_000;
+        let remote_id_str = connection.remote_id().to_string();
 
         eprintln!();
         eprintln!("Incoming connection from: {remote_id_str}");
-        eprintln!("Verification code (SAS): {:06}", pair_code);
 
-        let allowed = crate::tools::prompt_tty_confirmation(
-            "Does the mobile app show the exact same code? Allow this device? [y/N] ",
-        )?;
+        let allowed = crate::tools::prompt_tty_confirmation(&format!(
+            "Allow this device ({remote_id_str})? [y/N] "
+        ))?;
         if allowed {
             crate::config::add_remote_allowed_key(&remote_id_str)?;
             eprintln!("Device paired via LAN discovery.");

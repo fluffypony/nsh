@@ -403,7 +403,7 @@ pub enum RemoteAction {
         /// EndpointId to revoke (prefix match accepted)
         node_id: String,
     },
-    /// Discover nearby nsh instances on the local network
+    /// Advertise this machine on the local network and pair one device
     Discover,
     /// Connect to a remote nsh instance as a terminal client
     Connect {
