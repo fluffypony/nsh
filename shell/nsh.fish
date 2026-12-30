@@ -32,7 +32,7 @@ end
 function __nsh_load_suppressed_exit_codes
     set -l codes (command nsh session suppressed-exit-codes 2>/dev/null)
     if test $status -eq 0
-        set -gx NSH_HINT_SUPPRESSED_EXIT_CODES $codes
+        set -gx NSH_HINT_SUPPRESSED_EXIT_CODES (string split ' ' -- $codes)
     else
         set -gx NSH_HINT_SUPPRESSED_EXIT_CODES 130 137 141 143
     end

@@ -669,6 +669,15 @@ fn fish_runs_a_command_by_itself_when_that_is_allowed() {
 }
 
 #[test]
+fn fish_gives_no_hint_for_ignored_exit_codes() {
+    for program in installed("fish") {
+        let mut shell = Shell::open(&program, "", "");
+        assert!(!shell.line("sh -c 'exit 130'").contains("command exited"));
+        assert!(shell.line("sh -c 'exit 4'").contains("command exited 4"));
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
