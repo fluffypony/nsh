@@ -149,7 +149,7 @@ fn handle_status() -> anyhow::Result<()> {
 }
 
 fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
-    let config = crate::config::Config::load().unwrap_or_default();
+    let config = crate::config::Config::load()?;
 
     // Support prefix matching
     let matching: Vec<&String> = config
@@ -166,7 +166,7 @@ fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
 
     match matching.len() {
         0 => {
-            eprintln!("Key not found: {node_id}");
+            anyhow::bail!("no device with this key is allowed: {node_id}");
         }
         1 => {
             let full_key = matching[0].clone();
@@ -190,10 +190,8 @@ fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
             }
         }
         _ => {
-            eprintln!("Ambiguous prefix '{node_id}'. Matches:");
-            for key in matching {
-                eprintln!("  {key}");
-            }
+            let keys: String = matching.iter().map(|key| format!("\n  {key}")).collect();
+            anyhow::bail!("more than one key starts with '{node_id}':{keys}");
         }
     }
     Ok(())
@@ -602,6 +600,19 @@ mod tests {
         // The fake daemon has no pid file, so the marker asks it to restart.
         let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
         assert!(marker.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn revoke_fails_if_the_key_names_no_device_or_more_than_one() {
+        let _home = crate::test_support::temp_home();
+        for key in ["abcdef", "abc123"] {
+            crate::config::add_remote_allowed_key(key).unwrap();
+        }
+        for (key, reason) in [("xyz", "no device"), ("abc", "abc123")] {
+            let error = super::handle_revoke(key).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
