@@ -274,11 +274,11 @@ pub fn start_sidecar(port: u16) -> Result<Child> {
     let log = log_file();
     let out = std::fs::File::create(&log)?;
     let err = out.try_clone()?;
+    // The port is in the config. The sidecar has no option for it, and it ends
+    // when it gets an option that it does not know.
     let child = Command::new(&exe)
         .arg("--config")
         .arg(&cfg)
-        .arg("--port")
-        .arg(port.to_string())
         .stdout(std::process::Stdio::from(out))
         .stderr(std::process::Stdio::from(err))
         .spawn()
@@ -675,11 +675,15 @@ mod tests {
         assert_eq!(ensure_running().unwrap(), port);
     }
 
-    /// A sidecar that accepts connections on the port that it is given.
+    /// A sidecar that reads its port from its config. Like CLIProxyAPI, it has no
+    /// option for the port and ends when it gets an option that it does not know.
     #[cfg(unix)]
     const LISTENING_SIDECAR: &str = r#"#!/usr/bin/env perl
 use IO::Socket::INET;
-my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[3], Listen => 5) or die;
+die "unknown option: @ARGV" if @ARGV != 2;
+open(my $config, "<", $ARGV[1]) or die;
+my ($port) = map { /^port: (\d+)/ } <$config>;
+my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $port, Listen => 5) or die;
 close($server->accept) while 1;
 "#;
 
