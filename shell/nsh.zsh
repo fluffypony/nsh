@@ -124,7 +124,7 @@ __nsh_emit_iterm2_cwd() {
     [[ -n "${TMUX:-}" || "${TERM:-}" == screen* ]] && return 0
     [[ "${TERM_PROGRAM:-}" == "iTerm.app" ]] || return 0
     local path="$PWD"
-    path="${path//%/%25}"
+    path="${path//\%/%25}" # a plain % would stand for the end of the string
     path="${path// /%20}"
     path="${path//\#/%23}"
     path="${path//\?/%3F}"

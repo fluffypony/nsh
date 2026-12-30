@@ -625,6 +625,20 @@ fn zsh_keeps_the_backslashes_of_a_suggestion() {
 }
 
 #[test]
+fn zsh_tells_iterm2_the_exact_folder() {
+    for program in installed("zsh") {
+        let (home, mut command) = prepare(&program, "", "");
+        command.env("TERM_PROGRAM", "iTerm.app");
+        std::fs::create_dir(home.path().join("a%b c")).unwrap();
+        let mut shell = Shell::spawn((home, command));
+        shell.wait_for_prompt(0);
+        shell.line("cd 'a%b c'");
+        let output = String::from_utf8_lossy(&shell.output);
+        assert!(output.contains("/a%25b%20c\x1b\\"), "{output:?}");
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
