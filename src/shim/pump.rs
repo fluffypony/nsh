@@ -26,6 +26,9 @@ const MAX_ROWS_PER_SECOND: usize = 100_000;
 /// A longer line is split in the history, because output without a line break has no end.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
+/// How much of the history a question and the scrollback file get at most.
+const MAX_CONTEXT_BYTES: usize = 256 * 1024;
+
 struct Row {
     /// What the screen shows.
     shown: String,
@@ -446,7 +449,14 @@ impl CaptureEngine {
         }
 
         self.save_scrolled();
-        let lines = self.lines_from(self.history_lines.len().saturating_sub(max_lines));
+        let mut bytes = 0;
+        let recent = self.history_lines.iter().rev().take(max_lines);
+        let recent = recent.take_while(|line| {
+            bytes += line.len();
+            bytes <= MAX_CONTEXT_BYTES
+        });
+        let start = self.history_lines.len() - recent.count();
+        let lines = self.lines_from(start);
         let combined = lines[lines.len().saturating_sub(max_lines)..].join("\n");
 
         combined
@@ -1962,6 +1972,19 @@ mod tests {
         }
         assert_eq!(eng.get_lines(1000), expected(&numbered(1..=100)));
         assert_eq!(eng.get_lines(3), expected(&numbered(98..=100)));
+    }
+
+    // The reply to a question has to fit in one message of the socket.
+    #[test]
+    fn long_lines_do_not_make_the_context_too_large() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        for _ in 0..300 {
+            eng.process(format!("{}\r\n", "0123456789".repeat(1000)).as_bytes());
+        }
+        eng.process(b"the last line\r\n");
+        let context = eng.get_lines(240);
+        assert!(context.len() < 300_000, "{}", context.len());
+        assert!(context.ends_with("0123456789\nthe last line"));
     }
 
     fn remote_state(capture: &Arc<Mutex<CaptureEngine>>) -> Arc<PtyRemoteState> {
