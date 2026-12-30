@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::Config;
+use crate::config::{Config, SensitiveFileAccess};
 use crate::daemon_db::DbAccess;
 use crate::provider::chain;
 use crate::provider::{ActiveProvider, ChatRequest, ContentBlock, Message, Role, ToolChoice};
 use crate::tools::ToolDefinition;
 use crate::tools::patch_file::apply_patch_with_access;
+use crate::tools::runtime::path_access::validate_read_path_with_access;
 use crate::tools::write_file::{
     backup_to_trash, expand_tilde, print_diff, validate_path_with_access, write_nofollow,
 };
@@ -298,16 +299,20 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                 continue;
             };
 
-            let read_access_mode = config.tools.sensitive_file_access;
+            let mut read_access_mode = config.tools.sensitive_file_access;
 
             eprintln!(
                 "  \x1b[2m↳ {}\x1b[0m",
                 describe_coding_tool_action(name, input)
             );
+            if matches!(name.as_str(), "read_file" | "grep_file" | "list_directory" | "glob") {
+                read_access_mode = settle_access(input, read_access_mode).await?;
+            }
             let tool_result: anyhow::Result<crate::tools::ToolInvocationOutcome> = match name
                 .as_str()
             {
-                "read_file" => tokio::time::timeout(
+                "read_file" => wait_for_file_tool(
+                    name,
                     std::time::Duration::from_secs(30),
                     tokio::task::spawn_blocking({
                         let input = input.clone();
@@ -321,9 +326,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                         }
                     }),
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("read_file timed out after 30s"))??,
-                "grep_file" => tokio::time::timeout(
+                .await,
+                "grep_file" => wait_for_file_tool(
+                    name,
                     std::time::Duration::from_secs(30),
                     tokio::task::spawn_blocking({
                         let input = input.clone();
@@ -337,9 +342,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                         }
                     }),
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("grep_file timed out after 30s"))??,
-                "list_directory" => tokio::time::timeout(
+                .await,
+                "list_directory" => wait_for_file_tool(
+                    name,
                     std::time::Duration::from_secs(20),
                     tokio::task::spawn_blocking({
                         let input = input.clone();
@@ -351,9 +356,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                         }
                     }),
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("list_directory timed out after 20s"))??,
-                "glob" => tokio::time::timeout(
+                .await,
+                "glob" => wait_for_file_tool(
+                    name,
                     std::time::Duration::from_secs(20),
                     tokio::task::spawn_blocking({
                         let input = input.clone();
@@ -365,8 +370,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                         }
                     }),
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("glob timed out after 20s"))??,
+                .await,
                 "write_file" => Ok(crate::tools::ToolInvocationOutcome::from_result(
                     execute_write_file_tool(
                         input,
@@ -636,6 +640,37 @@ fn execute_patch_file_tool(
         prepared.path.display(),
         prepared.occurrences
     ))
+}
+
+/// Asks the user now if a file tool would have to ask, because the tool's time is limited.
+async fn settle_access(
+    input: &serde_json::Value,
+    access: SensitiveFileAccess,
+) -> anyhow::Result<SensitiveFileAccess> {
+    if access != SensitiveFileAccess::Ask {
+        return Ok(access);
+    }
+    let path = input["path"].as_str().unwrap_or(".").to_string();
+    let answer = tokio::task::spawn_blocking(move || validate_read_path_with_access(&path, access));
+    Ok(match answer.await? {
+        Ok(_) => SensitiveFileAccess::Allow,
+        Err(_) => SensitiveFileAccess::Block,
+    })
+}
+
+/// Waits for a file tool. One that takes too long has failed, and the agent goes on.
+async fn wait_for_file_tool(
+    name: &str,
+    limit: std::time::Duration,
+    run: tokio::task::JoinHandle<anyhow::Result<crate::tools::ToolInvocationOutcome>>,
+) -> anyhow::Result<crate::tools::ToolInvocationOutcome> {
+    match tokio::time::timeout(limit, run).await {
+        Ok(outcome) => outcome?,
+        Err(_) => Ok(crate::tools::ToolInvocationOutcome::failure(format!(
+            "{name} timed out after {}s",
+            limit.as_secs()
+        ))),
+    }
 }
 
 async fn execute_bash(
@@ -1295,6 +1330,32 @@ mod tests {
 
         assert_eq!(result.unwrap(), "Nothing to fix.");
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_file_tool_out_of_time_is_a_failed_call() {
+        let limit = std::time::Duration::from_millis(50);
+        let run = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Ok(crate::tools::ToolInvocationOutcome::success("too late"))
+        });
+
+        let outcome = wait_for_file_tool("glob", limit, run).await;
+
+        let (text, is_error) = outcome.unwrap().into_parts();
+        assert!(is_error && text.contains("glob timed out"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_tool_never_has_to_ask_for_access() {
+        for (path, access, settled) in [
+            ("Cargo.toml", SensitiveFileAccess::Ask, SensitiveFileAccess::Allow),
+            ("../Cargo.toml", SensitiveFileAccess::Ask, SensitiveFileAccess::Block),
+            ("Cargo.toml", SensitiveFileAccess::Block, SensitiveFileAccess::Block),
+        ] {
+            let input = json!({"path": path});
+            assert_eq!(settle_access(&input, access).await.unwrap(), settled, "{path}");
+        }
     }
 
     #[test]
