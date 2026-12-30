@@ -246,7 +246,7 @@ package_target() {
   trap 'rm -rf "${tmp}"' RETURN
   # Archive layout:
   #   - 'nsh' is the core binary (what 'nsh update' unpacks)
-  #   - 'nsh-shim' is the shim binary (installed once if missing)
+  #   - 'nsh-shim' is the shim binary (the installer puts it on PATH as 'nsh')
   cp "${bin_core}" "${tmp}/nsh${exe}"
   cp "${bin_shim}" "${tmp}/nsh-shim${exe}"
 

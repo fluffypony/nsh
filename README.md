@@ -406,7 +406,7 @@ nsh ships as two binaries:
 
 The installer puts the shim in your cargo bin directory and the core at `~/.nsh/bin/nsh-core`, overwriting any existing versions. `nsh update` only updates the core. You don't need to restart existing terminals after updating, as the next time you run `nsh` it will use the new core.
 
-The release archives on GitHub contain the same files, but named `nsh` (for the core) and `nsh-shim` (for the shim). If manually installing from an archive, copy `nsh-shim` to a directory on your `PATH` as `nsh` and copy `nsh` to `~/.nsh/bin/nsh-core`.
+The release archives on GitHub contain the same files, but named `nsh` (for the core) and `nsh-shim` (for the shim). If manually installing from an archive, copy `nsh-shim` to a directory on your `PATH` as `nsh` and copy `nsh` to `~/.nsh/bin/nsh-core`. The archive's `nsh` also works if you put it on your `PATH` on its own, but `nsh update` then has no effect.
 
 When the daemon is restarted, this is done gracefully: `nsh` sends SIGHUP to the daemon, which immediately makes space for the new daemon, waits for any outstanding requests to complete (for up to 10 seconds), stores any pending memories, then restarts using the latest version of the core.
 
