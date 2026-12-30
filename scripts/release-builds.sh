@@ -209,8 +209,15 @@ build_target() {
       ;;
     zigbuild)
       have cargo-zigbuild || error "backend 'zigbuild' selected but 'cargo-zigbuild' is not installed"
-      echo "==> cargo zigbuild --release --target ${target}"
-      cargo zigbuild --release --target "${target}"
+      # The number is the oldest glibc that the programs run on. Zig alone would take 2.31 or
+      # newer, which RHEL 8 and its relatives do not have. RISC-V has no older one than 2.27.
+      local zig_target="${target}"
+      case "${target}" in
+        riscv64gc-*-linux-gnu) zig_target="${target}.2.27" ;;
+        *-linux-gnu) zig_target="${target}.2.17" ;;
+      esac
+      echo "==> cargo zigbuild --release --target ${zig_target}"
+      cargo zigbuild --release --target "${zig_target}"
       ;;
     *)
       error "unknown backend: ${chosen}"
