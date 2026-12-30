@@ -32,8 +32,8 @@ if ($LASTEXITCODE -ne 0) { throw "Could not unpack $archivePath" }
 
 # Place both binaries when available:
 #  - Shim: install to cargo bin as 'nsh.exe' only if not already present (it's frozen)
-#  - Core: always install/update to %USERPROFILE%\.nsh\bin\nsh-core.exe
-$nshDir = Join-Path $HOME ".nsh"
+#  - Core: always install/update to %LOCALAPPDATA%\nsh\bin\nsh-core.exe
+$nshDir = Join-Path $env:LOCALAPPDATA "nsh"
 New-Item -ItemType Directory -Force -Path $nshDir | Out-Null
 $coreDir = Join-Path $nshDir "bin"
 New-Item -ItemType Directory -Force -Path $coreDir | Out-Null

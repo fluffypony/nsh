@@ -56,7 +56,7 @@ function global:prompt {
     } catch {}
 
     # --- Check for pending commands from nsh query ---
-    $pendingFile = Join-Path $HOME ".nsh\pending_$env:NSH_SESSION_ID.json"
+    $pendingFile = Join-Path $env:LOCALAPPDATA "nsh\pending_$env:NSH_SESSION_ID.json"
     if (Test-Path $pendingFile) {
         $raw = Get-Content $pendingFile -Raw -ErrorAction SilentlyContinue
         Remove-Item $pendingFile -Force -ErrorAction SilentlyContinue
@@ -76,13 +76,13 @@ function global:prompt {
     }
 
     # --- Update notifications ---
-    $msgFile = Join-Path $HOME ".nsh\nsh_msg_$env:NSH_SESSION_ID"
+    $msgFile = Join-Path $env:LOCALAPPDATA "nsh\nsh_msg_$env:NSH_SESSION_ID"
     if (Test-Path $msgFile) {
         Get-Content $msgFile | Write-Host
         Remove-Item $msgFile -Force -ErrorAction SilentlyContinue
     }
     # restart_needed and update_available markers are obsolete under shim/core split
-    $noticeFile = Join-Path $HOME ".nsh\update_notice"
+    $noticeFile = Join-Path $env:LOCALAPPDATA "nsh\update_notice"
     if (Test-Path $noticeFile) {
         # Auto-reload hooks by re-evaluating init script
         try {

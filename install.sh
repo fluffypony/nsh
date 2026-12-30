@@ -62,6 +62,12 @@ esac
 TARGET="${ARCH}-${PLATFORM}"
 info "Detected: $OS $ARCH"
 
+# Where nsh keeps its config and core program (Config::nsh_dir in src/config.rs)
+NSH_DIR="$HOME/.nsh"
+if [[ "$TARGET" == *windows* ]]; then
+    NSH_DIR="$(cygpath -u "$LOCALAPPDATA")/nsh"
+fi
+
 has_prebuilt_target() {
     local target="$1"
     for t in "${SUPPORTED_PREBUILT_TARGETS[@]}"; do
@@ -154,9 +160,9 @@ install_from_release() {
 
         # Place both binaries when available:
         #  - Shim: install to cargo bin as 'nsh' only if not already present (it's frozen)
-        #  - Core: always install/update to ~/.nsh/bin/nsh-core
+        #  - Core: always install/update to $NSH_DIR/bin/nsh-core
         mkdir -p "$INSTALL_DIR"
-        local NSH_BIN_DIR="$HOME/.nsh/bin"
+        local NSH_BIN_DIR="$NSH_DIR/bin"
         mkdir -p "$NSH_BIN_DIR"
 
         if [[ "$TARGET" == *windows* ]]; then
@@ -247,7 +253,6 @@ fi
 ok "nsh installed at $(command -v nsh)"
 
 # ── Config ──────────────────────────────────────────────
-NSH_DIR="$HOME/.nsh"
 CONFIG_FILE="$NSH_DIR/config.toml"
 mkdir -p "$NSH_DIR"
 
@@ -390,17 +395,6 @@ else
 fi
 
 echo ""
-
-# Run autoconfigure if no config exists
-if [ ! -f "$HOME/.nsh/config.toml" ]; then
-    info "Running initial configuration..."
-    if "$INSTALL_DIR/nsh" autoconfigure; then
-        :
-    else
-        warn "Auto-configuration skipped. Run 'nsh autoconfigure' to configure later."
-    fi
-    echo ""
-fi
 
 ok "nsh installed successfully!"
 echo ""
