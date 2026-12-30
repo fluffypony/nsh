@@ -333,18 +333,25 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         cut_replies = 0;
         let mut tool_results = Vec::new();
         let mut finished: Option<String> = None;
+        // The model must see an answer of the user or a failure before it is done
+        let mut more_to_do = false;
 
-        for block in &response.content {
-            let ContentBlock::ToolUse { id, name, input } = block else {
+        // `done` depends on the results of the other calls, so it comes last
+        let mut calls: Vec<_> = response.content.iter().collect();
+        calls.sort_by_key(|call| matches!(call, ContentBlock::ToolUse { name, .. } if name == "done"));
+        for call in calls {
+            let ContentBlock::ToolUse { id, name, input } = call else {
                 continue;
             };
 
             let mut read_access_mode = config.tools.sensitive_file_access;
 
-            eprintln!(
-                "  \x1b[2m↳ {}\x1b[0m",
-                describe_coding_tool_action(name, input)
-            );
+            if name != "done" || !more_to_do {
+                eprintln!(
+                    "  \x1b[2m↳ {}\x1b[0m",
+                    describe_coding_tool_action(name, input)
+                );
+            }
             if matches!(name.as_str(), "read_file" | "grep_file" | "list_directory" | "glob") {
                 read_access_mode = settle_access(input, read_access_mode).await?;
             }
@@ -436,6 +443,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                     Ok(crate::tools::ask_user::invoke(input, &ctx)?
                         .into_outcome_or_failure("ask_user"))
                 }
+                "done" if more_to_do => Ok(crate::tools::ToolInvocationOutcome::failure(
+                    "Not done yet: read the results of the other calls first.",
+                )),
                 "done" => {
                     if let Some(paths) = input["files_changed"].as_array() {
                         for path in paths.iter().filter_map(|v| v.as_str()) {
@@ -480,6 +490,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             if let Err(e) = crate::audit::log_tool_call(tool_ctx, name, input, is_error) {
                 eprintln!("  \x1b[31m↳ {e:#}\x1b[0m");
             }
+            more_to_do |= is_error
+                || name == "ask_user"
+                || (name == "bash" && !content.starts_with("exit_code=0\n"));
             let redacted = crate::redact::redact_secrets(&content, &config.redaction);
             let sanitized = crate::security::sanitize_tool_output(&redacted);
             let wrapped = crate::security::wrap_tool_result(name, &sanitized, &boundary);
@@ -1317,8 +1330,15 @@ mod tests {
     }
 
     fn tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
-        let function = json!({"name": name, "arguments": arguments.to_string()});
-        json!([{"index": 0, "id": "call-1", "function": function}])
+        tool_calls(&[(name, arguments)])
+    }
+
+    fn tool_calls(calls: &[(&str, serde_json::Value)]) -> serde_json::Value {
+        let calls = calls.iter().enumerate().map(|(index, (name, arguments))| {
+            let function = json!({"name": name, "arguments": arguments.to_string()});
+            json!({"index": index, "id": format!("call-{}", index + 1), "function": function})
+        });
+        calls.collect()
     }
 
     /// Runs the agent for at most three steps. The provider gives the replies in turn and then
@@ -1438,6 +1458,37 @@ mod tests {
             execute_bash(&input, &Config::default(), &Arc::default(), dir.path()).await.unwrap();
         assert!(output.starts_with("exit_code=1\n000") && output.len() < 8100, "{output}");
         assert!(output.contains("000\ncat: missing.txt"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_agent_is_not_done_before_it_has_seen_a_failure() {
+        let done = ("done", json!({"result": "All tests pass.", "files_changed": ["b.txt"]}));
+        let good = ("bash", json!({"command": "echo fine"}));
+        let calls = json!({"tool_calls": tool_calls(&[done.clone(), good])});
+        let (result, requests) = run_agent(vec![reply(calls)]).await;
+        assert_eq!(result.unwrap(), "All tests pass.\n\nFiles changed:\n- b.txt");
+        assert_eq!(requests.len(), 1);
+
+        for bad in [
+            ("bash", json!({"command": "cat /nope/none.txt"})),
+            ("read_file", json!({"path": "/nope/none.txt"})),
+            ("patch_file", json!({"path": "/nope/none.txt", "search": "a", "replace": "b"})),
+        ] {
+            for calls in [[bad.clone(), done.clone()], [done.clone(), bad.clone()]] {
+                let calls = json!({"tool_calls": tool_calls(&calls)});
+                let honest = tool_call("done", json!({"result": "It failed."}));
+                let replies = vec![reply(calls), reply(json!({"tool_calls": honest}))];
+                let (result, requests) = run_agent(replies).await;
+
+                assert_eq!(result.unwrap(), "It failed.", "{bad:?}");
+                let results = requests[1]["messages"].as_array().unwrap().iter();
+                let results: Vec<_> = results.filter(|message| message["role"] == "tool").collect();
+                assert_eq!(results.len(), 2, "one result for each call");
+                assert!(results[0]["content"].as_str().unwrap().contains("nope"), "{results:?}");
+                assert!(results[1]["content"].as_str().unwrap().contains("Not done yet"));
+            }
+        }
     }
 
     #[tokio::test]
