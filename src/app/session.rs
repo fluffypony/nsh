@@ -47,9 +47,12 @@ pub(super) fn handle_session_command(action: SessionAction) -> anyhow::Result<()
                 label: label.clone(),
                 caller: crate::daemon::current_caller_context(),
             };
-            match global_daemon_payload::<crate::daemon::SessionLabelUpdatePayload>(&request) {
-                Ok(response) if response.updated => eprintln!("nsh: session labeled \"{label}\""),
-                _ => eprintln!("nsh: session not found"),
+            let response =
+                global_daemon_payload::<crate::daemon::SessionLabelUpdatePayload>(&request)?;
+            if response.updated {
+                eprintln!("nsh: session labeled \"{label}\"");
+            } else {
+                eprintln!("nsh: session not found");
             }
         }
         SessionAction::LastCwd { tty } => {

@@ -11,7 +11,7 @@ pub(super) fn handle_cli_proxy_action(action: &crate::cli::CliProxyAction) -> an
     match response {
         crate::daemon::DaemonResponse::Ok { data: Some(data) } => println!("{data}"),
         crate::daemon::DaemonResponse::Ok { data: None } => println!("ok"),
-        crate::daemon::DaemonResponse::Error { message } => eprintln!("nsh: {message}"),
+        crate::daemon::DaemonResponse::Error { message } => anyhow::bail!(message),
     }
     Ok(())
 }
