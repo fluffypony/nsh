@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "nsh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmp-serde",
  "serde",
