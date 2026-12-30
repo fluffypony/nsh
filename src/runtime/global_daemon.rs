@@ -758,6 +758,8 @@ fn run_global_accept_loop(
         }
     }
 
+    #[cfg(feature = "remote")]
+    crate::runtime::remote::stop_endpoint();
     Ok(())
 }
 

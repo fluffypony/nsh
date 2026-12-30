@@ -68,6 +68,14 @@ pub fn home_relay_url() -> Option<String> {
     HOME_RELAY_URL.lock().ok().and_then(|g| g.clone())
 }
 
+static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Closes the endpoint and its connections. A daemon that restarts can live on for
+/// some seconds after the next one has started, and a revoke reaches only that one.
+pub fn stop_endpoint() {
+    STOP.notify_one();
+}
+
 /// Start the iroh remote endpoint in a background thread.
 pub fn spawn_iroh_endpoint(
     _config: &crate::config::Config,
@@ -130,7 +138,11 @@ async fn run_iroh_endpoint(secret_key: iroh::SecretKey) -> anyhow::Result<()> {
         .hooks(NshAuthHook)
         .bind()
         .await?;
+    serve(endpoint).await
+}
 
+/// Serves the paired devices until `stop_endpoint` is called.
+async fn serve(endpoint: iroh::Endpoint) -> anyhow::Result<()> {
     let node_id = endpoint.id();
     // Watch endpoint address for relay URL changes and keep cache updated
     let mut addr_watcher = endpoint.watch_addr();
@@ -182,10 +194,8 @@ async fn run_iroh_endpoint(secret_key: iroh::SecretKey) -> anyhow::Result<()> {
         }
     });
 
-    // Keep router alive until shutdown signal
     // The router runs its accept loop in the background; we block here.
-    // In practice, the global daemon thread will keep this alive until process exit.
-    tokio::signal::ctrl_c().await.ok();
+    STOP.notified().await;
     router.shutdown().await?;
     Ok(())
 }
@@ -938,6 +948,24 @@ mod tests {
                 .unwrap();
         assert!(matches!(request, crate::daemon::DaemonRequest::StreamDetach));
         router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn a_daemon_that_stops_disconnects_its_devices() {
+        let _home = temp_home();
+        let host = local_endpoint().await;
+        let addr = iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let serving = tokio::spawn(serve(host));
+        let phone = local_endpoint().await;
+        crate::config::add_remote_allowed_key(&phone.id().to_string()).unwrap();
+        let connection = phone.connect(addr, ALPN).await.unwrap();
+        ask(&connection).await.unwrap();
+
+        stop_endpoint();
+
+        wait_until_closed(&connection).await;
+        serving.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
