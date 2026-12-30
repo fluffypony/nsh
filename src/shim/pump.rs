@@ -59,10 +59,10 @@ struct Mark {
 
 impl Mark {
     /// Looks for the line where the user entered the command. Returns how many lines the screen
-    /// had below it, how long its prompt is, and whether no other prompt came after it.
-    fn command_line(&self, command: &str) -> (usize, usize, bool) {
+    /// had below it, and how long its prompt is.
+    fn command_line(&self, command: &str) -> (usize, usize) {
         let command = command.lines().next().unwrap_or_default().trim();
-        let line = self.visible.iter().enumerate().rev().find_map(|(row, line)| {
+        let line = self.visible.iter().rev().enumerate().find_map(|(below, line)| {
             let mut places = line.match_indices(command).map(|(at, _)| line.split_at(at));
             // A command without a prompt is only the echo of what was typed ahead, and the
             // prompt can have a part at the right margin
@@ -71,14 +71,9 @@ impl Mark {
                 prompt.ends_with(char::is_whitespace)
                     && (right.trim().is_empty() || right.starts_with("  "))
             })?;
-            Some((row, prompt))
+            Some((below, prompt.len()))
         });
-        let Some((row, prompt)) = line else {
-            return (usize::MAX, 0, false);
-        };
-        let below = &self.visible[row + 1..];
-        let last = !below.iter().any(|line| line.starts_with(prompt));
-        (below.len(), prompt.len(), last)
+        line.unwrap_or((usize::MAX, 0))
     }
 }
 
@@ -599,16 +594,12 @@ impl CaptureEngine {
     ) -> Option<String> {
         let started = chrono::DateTime::parse_from_rfc3339(started_at).map(SystemTime::from);
         let waiting = self.waiting.iter().map(|(mark, _)| mark).zip(0..);
-        let ((_, _, last), i) = waiting
+        let (_, i) = waiting
             .filter(|(mark, _)| started.is_ok_and(|started| mark.time >= started))
             // The open output counts in any case, because the clock can have been changed
             .chain(self.mark_state.iter().zip(self.waiting.len()..))
             .map(|(mark, i)| (mark.command_line(command), i))
             .min()?;
-        // Bash records a line that is only a subshell, but sets no mark for it
-        if command.starts_with('(') && !last {
-            return None;
-        }
         match self.waiting.remove(i) {
             Some((_, output)) => Some(output),
             None => self.capture_since_mark(max_bytes),
@@ -1522,9 +1513,11 @@ fn handle_daemon_connection_inner(
         | crate::daemon::DaemonRequest::Status => {
             handle_local_capture_request(request, capture, max_output_bytes)
         }
-        // Record needs special handling: capture output locally, then forward
+        // Record needs special handling: capture output locally, then forward. The hooks send no
+        // duration when they set no mark, and then every output here is that of another command
         crate::daemon::DaemonRequest::Record {
             output: None,
+            duration_ms: Some(_),
             command,
             started_at,
             ..
@@ -2196,21 +2189,19 @@ mod tests {
         assert_eq!(eng.output_of("pwd", &started, 65536).unwrap(), "/tmp");
     }
 
-    // The bash hook sends a record for a line that is only a subshell, but sets no mark for it.
+    // The prompt can end without a space or show only `!!`. And bash sets the mark after a subshell
+    // that the line starts with, when the line can have scrolled away.
     #[test]
-    fn a_record_without_a_mark_does_not_take_another_output() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
-        let started = started(0);
-        enter(&mut eng, "make");
-        eng.process(b"built\r\n~ $ (exit 7)\r\n");
-        assert_eq!(eng.output_of("(exit 7)", &started, 65536), None);
-        enter(&mut eng, "(ls) | wc");
-        eng.process(b"1 1 11\r\n");
-        assert_eq!(eng.output_of("(exit 7)", &started, 65536), None);
-        assert_eq!(eng.output_of("(ls) | wc", &started, 65536).unwrap(), "1 1 11");
-        assert_eq!(eng.output_of("(exit 7)", &started, 65536), None);
-        let output = eng.output_of("make", &started, 65536).unwrap();
-        assert_eq!(output, "built\n~ $ (exit 7)\n~ $ (ls) | wc");
+    fn a_command_whose_line_is_not_found_gets_its_output() {
+        let scrolled = format!("~ $ (ls) && pwd\r\n{}", numbered(1..=50));
+        for before in ["~%(ls) && pwd\r\n", "~ $ !!\r\n(ls) && pwd\r\n", &scrolled] {
+            let mut eng = engine_with_earlier_output(5);
+            eng.process(before.as_bytes());
+            eng.mark();
+            eng.process(b"/tmp\r\n");
+            let output = eng.output_of("(ls) && pwd", &started(0), 65536);
+            assert_eq!(output.as_deref(), Some("/tmp"), "{before:?}");
+        }
     }
 
     #[test]
@@ -2592,7 +2583,7 @@ mod tests {
             nsh_proto::sync_framing::read_frame(&mut &client).unwrap();
         };
         let started_at = started(0);
-        let recorded = |command: &str| {
+        let recorded = |command: &str, duration_ms: Option<i64>| {
             send(&DaemonRequest::Record {
                 session: "test".into(),
                 command: command.into(),
@@ -2602,7 +2593,7 @@ mod tests {
                 tty: "/dev/ttys999".into(),
                 pid: 1,
                 shell: "zsh".into(),
-                duration_ms: Some(0),
+                duration_ms,
                 output: None,
             });
             let DaemonRequest::Record { output, .. } = records.recv().unwrap() else {
@@ -2614,12 +2605,17 @@ mod tests {
 
         show("~ $ echo one\r\n");
         send(&DaemonRequest::CaptureMark { session: "test".into() });
-        show("one\r\n~ $ echo two\r\n");
+        // Bash sets no mark for a line that is only a subshell
+        show("one\r\n~ $ (exit 7)\r\n");
+        assert_eq!(recorded("(exit 7)", None), None);
+        show("~ $ echo two\r\n");
         send(&DaemonRequest::CaptureMark { session: "test".into() });
         show("two\r\n");
-        assert_eq!(recorded("echo one").as_deref(), Some("one\n~ $ echo two"));
-        assert_eq!(recorded("echo two").as_deref(), Some("two"));
-        assert_eq!(recorded("echo three"), None);
+        assert_eq!(recorded("(exit 7)", None), None);
+        let one = "one\n~ $ (exit 7)\n~ $ echo two";
+        assert_eq!(recorded("echo one", Some(0)).as_deref(), Some(one));
+        assert_eq!(recorded("echo two", Some(0)).as_deref(), Some("two"));
+        assert_eq!(recorded("echo three", Some(0)), None);
     }
 
     #[test]

@@ -313,7 +313,8 @@ __nsh_prompt_command() {
         fi
     fi
 
-    local duration_ms=0
+    # Empty for a line that is only a subshell. This tells nsh that there was no mark for its output
+    local duration_ms=""
     if [[ -n "${__nsh_cmd_start_epoch:-}" ]]; then
         duration_ms=$(( ($(date +%s) - ${__nsh_cmd_start_epoch}) * 1000 ))
         __nsh_cmd_start_epoch=""
@@ -367,7 +368,7 @@ __nsh_prompt_command() {
             --cwd "$PWD" \
             --exit-code "$exit_code" \
             --started-at "$start" \
-            --duration-ms "$duration_ms" \
+            ${duration_ms:+"--duration-ms=$duration_ms"} \
             --tty "$NSH_TTY" \
             --pid "$$" \
             --shell "bash" >/dev/null 2>&1 &)

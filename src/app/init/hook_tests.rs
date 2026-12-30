@@ -549,11 +549,15 @@ fn bash_records_each_command_with_its_own_exit_code() {
         }
         shell.assert_recorded(&expected);
         let calls = shell.calls();
-        let sleep = calls
-            .iter()
-            .find(|call| call.contains(&"sleep 1".into()))
-            .unwrap();
-        assert!(sleep[13].parse::<u64>().unwrap() >= 1000, "{sleep:?}");
+        let duration = |command: &str| -> Option<u64> {
+            let mut calls = calls.iter();
+            let call = calls.find(|call| call.contains(&command.into())).unwrap();
+            let duration = call.iter().find_map(|word| word.strip_prefix("--duration-ms="));
+            duration.map(|duration| duration.parse().unwrap())
+        };
+        assert!(duration("sleep 1") >= Some(1000), "{calls:?}");
+        // The wrapper looks for no output then, because the line has set no mark
+        assert_eq!(duration("(exit 7)"), None);
     }
 }
 
