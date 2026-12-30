@@ -253,23 +253,46 @@ pub fn start_sidecar(port: u16) -> Result<Child> {
     Ok(child)
 }
 
+/// The process in the pid file, if it is the sidecar. After a crash or a reboot
+/// the number can belong to a dead child or to another program.
+#[cfg(unix)]
+fn sidecar_pid() -> Option<i32> {
+    let pid: i32 = std::fs::read_to_string(pid_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    #[cfg(target_os = "linux")]
+    let command = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let command = Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?
+        .stdout;
+    // Match only the ASCII part of the path: ps can escape the rest.
+    String::from_utf8_lossy(&command)
+        .replace('\0', " ")
+        .contains("cliproxyapi --config ")
+        .then_some(pid)
+}
+
 pub fn stop_sidecar() -> Result<()> {
-    if let Ok(pid_str) = std::fs::read_to_string(pid_file())
-        && let Ok(pid) = pid_str.trim().parse::<i32>()
-    {
-        #[cfg(unix)]
-        // SAFETY: pid was parsed from the pid file written at sidecar startup.
-        // Sending SIGTERM to a valid PID is the standard graceful shutdown
-        // mechanism; if the process already exited the signal is harmlessly ignored.
+    #[cfg(unix)]
+    if let Some(pid) = sidecar_pid() {
+        // SAFETY: sidecar_pid checked that this pid is the sidecar. SIGTERM is the
+        // standard graceful shutdown; if the process has just exited it does nothing.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .output();
-        }
+    }
+    #[cfg(windows)]
+    if let Ok(pid_str) = std::fs::read_to_string(pid_file())
+        && let Ok(pid) = pid_str.trim().parse::<i32>()
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .output();
     }
     let _ = std::fs::remove_file(pid_file());
     let _ = std::fs::remove_file(port_file());
@@ -277,31 +300,50 @@ pub fn stop_sidecar() -> Result<()> {
 }
 
 pub fn is_sidecar_running() -> bool {
-    if let Ok(pid_str) = std::fs::read_to_string(pid_file())
-        && let Ok(pid) = pid_str.trim().parse::<i32>()
+    #[cfg(unix)]
     {
-        #[cfg(unix)]
-        // SAFETY: libc::kill with signal 0 checks process existence without
-        // delivering a signal. The pid was parsed from a trusted pid file.
-        unsafe {
-            return libc::kill(pid, 0) == 0;
+        sidecar_pid().is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        pid_file().exists() && port_file().exists()
+    }
+}
+
+/// Waits up to ten seconds for the sidecar to accept connections, as long as it is alive.
+fn accepts_connections(port: u16, mut is_alive: impl FnMut() -> bool) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while is_alive() && std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
+            return true;
         }
-        #[cfg(not(unix))]
-        {
-            return port_file().exists();
-        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     false
 }
 
 pub fn ensure_running() -> Result<u16> {
+    // Two callers at the same time would start two sidecars.
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+
     if is_sidecar_running()
         && let Some(p) = get_port()
+        && accepts_connections(p, || true)
     {
         return Ok(p);
     }
+    stop_sidecar()?;
     let port = pick_random_port()?;
-    let _ = start_sidecar(port)?;
+    let mut child = start_sidecar(port)?;
+    let started = accepts_connections(port, || matches!(child.try_wait(), Ok(None)));
+    // Without a wait, a sidecar that dies later stays in the process table.
+    std::thread::spawn(move || child.wait());
+    if !started {
+        stop_sidecar()?;
+        anyhow::bail!("CLIProxyAPI did not start. See {}", log_file().display());
+    }
     Ok(port)
 }
 
@@ -527,6 +569,100 @@ mod tests {
         let detected = detect_existing_oauth_tokens();
         assert!(detected.iter().any(|entry| entry.provider == "gemini_sub"));
         assert!(detected.iter().any(|entry| entry.provider == "claude_sub"));
+    }
+
+    /// A sidecar that accepts connections on the port that it is given.
+    #[cfg(unix)]
+    const LISTENING_SIDECAR: &str = r#"#!/usr/bin/env perl
+use IO::Socket::INET;
+my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[3], Listen => 5) or die;
+close($server->accept) while 1;
+"#;
+
+    #[cfg(unix)]
+    fn install_sidecar(script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin_dir()).unwrap();
+        std::fs::write(exe_path(), script).unwrap();
+        std::fs::set_permissions(exe_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn accepts_connections_on(port: u16) -> bool {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_sidecar_that_died_is_started_again() {
+        let _home = temp_home_env();
+        install_sidecar(LISTENING_SIDECAR);
+        let _stop = scopeguard::guard((), |_| stop_sidecar().unwrap());
+
+        let port = ensure_running().unwrap();
+        assert!(accepts_connections_on(port));
+        assert_eq!(ensure_running().unwrap(), port, "a live sidecar is kept");
+
+        let pid: i32 = std::fs::read_to_string(pid_file())
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: the pid is that of the sidecar that this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        for _ in 0..100 {
+            if !is_sidecar_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_sidecar_running(), "a dead sidecar must not count as running");
+
+        assert!(accepts_connections_on(ensure_running().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_pid_file_that_names_another_program_is_not_trusted() {
+        let _home = temp_home_env();
+        install_sidecar(LISTENING_SIDECAR);
+        let _stop = scopeguard::guard((), |_| stop_sidecar().unwrap());
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let write_stale_files = || {
+            std::fs::write(pid_file(), other.id().to_string()).unwrap();
+            std::fs::write(port_file(), "1").unwrap();
+        };
+
+        write_stale_files();
+        let running = is_sidecar_running();
+        stop_sidecar().unwrap();
+        write_stale_files();
+        let port = ensure_running().unwrap();
+        let started = accepts_connections_on(port);
+        stop_sidecar().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let other_ended = other.try_wait().unwrap();
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(!running, "another program must not count as the sidecar");
+        assert!(started, "the sidecar should be started on port {port}");
+        assert_eq!(other_ended, None, "the other program must be left alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_sidecar_that_ends_at_once_is_an_error() {
+        let _home = temp_home_env();
+        install_sidecar("#!/bin/sh\nexit 3\n");
+
+        let error = ensure_running().unwrap_err().to_string();
+
+        assert!(error.contains("cliproxyapi.log"), "{error}");
+        assert_eq!(get_port(), None);
+        assert!(!is_sidecar_running());
     }
 
     #[test]
