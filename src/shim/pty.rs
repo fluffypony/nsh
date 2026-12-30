@@ -71,8 +71,9 @@ pub fn run_wrapped_shell(
         anyhow::bail!("exec failed (already wrapped): {err}");
     }
 
-    // Find the shell first. An error in the new terminal would vanish together with it
-    let shell_path = which::which(shell)
+    // Find the shell before the terminal changes, so that an error is easy to see
+    let directory = std::env::current_dir().unwrap_or_default();
+    let shell_path = which::which_in(shell, std::env::var_os("PATH"), directory)
         .map_err(|error| anyhow::anyhow!("cannot start the shell {shell}: {error}"))?;
     let pty = create_pty()?;
 
@@ -158,7 +159,9 @@ pub fn run_wrapped_shell(
     let argv0_cstr = std::ffi::CString::new(argv0).expect("valid shell name");
     let shell_cstr =
         std::ffi::CString::new(shell_path.as_os_str().as_bytes()).expect("valid shell path");
-    let exec_error = format!("nsh wrap error: cannot start the shell {shell}\n");
+    // The child reports an error to the real terminal. The new one can vanish unread
+    let exec_error = format!("nsh wrap error: cannot start the shell {shell}\r\n");
+    let real_stderr = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stderr(), 3)?;
     const NSH_ENV_FILTER: &[&str] = &[
         "NSH_ORIG_TTY",
         "NSH_PTY_ACTIVE",
@@ -228,7 +231,11 @@ pub fn run_wrapped_shell(
             unsafe {
                 let argv = [argv0_cstr.as_ptr(), std::ptr::null()];
                 libc::execve(shell_cstr.as_ptr(), argv.as_ptr(), env_ptrs.as_ptr());
-                libc::write(2, exec_error.as_ptr().cast(), exec_error.len());
+                libc::write(
+                    real_stderr.as_raw_fd(),
+                    exec_error.as_ptr().cast(),
+                    exec_error.len(),
+                );
                 libc::_exit(127);
             }
         }
@@ -344,6 +351,10 @@ mod tests {
     #[ignore]
     fn the_wrapper_itself() {
         if let Ok(shell) = std::env::var("NSH_TEST_SHELL") {
+            // A shell has to start in a deleted directory too
+            let deleted = tempfile::tempdir().unwrap();
+            std::env::set_current_dir(&deleted).unwrap();
+            deleted.close().unwrap();
             let args = ["nsh", "wrap", "--shell"].into_iter().chain(shell.split(' '));
             crate::shim::run_wrap(args.map(String::from).collect());
         }
@@ -363,6 +374,9 @@ mod tests {
             .env("LEGACY_NAME", std::ffi::OsStr::from_bytes(b"Jos\xe9"))
             .env("HOME", home.path())
             .env_remove("NSH_PTY_ACTIVE")
+            .env_remove("PATH")
+            // Only a shell without a path needs this
+            .envs((!shell.contains('/')).then_some(("PATH", "/bin:/usr/bin")))
             .stdin(terminal.slave.try_clone().unwrap())
             .stdout(terminal.slave.try_clone().unwrap())
             .stderr(terminal.slave.try_clone().unwrap())
