@@ -6,22 +6,21 @@ pub(super) fn handle_history_command(action: HistoryAction) -> anyhow::Result<()
     match action {
         HistoryAction::Search { query, limit } => {
             let request = crate::daemon::DaemonRequest::SearchHistory { query, limit };
-            match global_daemon_payload::<crate::daemon::HistorySearchPayload>(&request) {
-                Ok(response) if response.results.is_empty() => eprintln!("No results found."),
-                Ok(response) => {
-                    for result in response.results {
-                        let code = result
-                            .exit_code
-                            .map(|exit| format!(" (exit {exit})"))
-                            .unwrap_or_default();
-                        println!("[{}]{code} {}", result.started_at, result.cmd_highlight);
-                        if let Some(highlight) = result.output_highlight {
-                            let preview: String = highlight.chars().take(200).collect();
-                            println!("  {preview}");
-                        }
-                    }
+            let results =
+                global_daemon_payload::<crate::daemon::HistorySearchPayload>(&request)?.results;
+            if results.is_empty() {
+                eprintln!("No results found.");
+            }
+            for result in results {
+                let code = result
+                    .exit_code
+                    .map(|exit| format!(" (exit {exit})"))
+                    .unwrap_or_default();
+                println!("[{}]{code} {}", result.started_at, result.cmd_highlight);
+                if let Some(highlight) = result.output_highlight {
+                    let preview: String = highlight.chars().take(200).collect();
+                    println!("  {preview}");
                 }
-                Err(error) => eprintln!("nsh: {error}"),
             }
         }
     }
@@ -37,13 +36,11 @@ pub(super) fn handle_cost_command(period: String) -> anyhow::Result<()> {
         _ => crate::db::UsagePeriod::Month,
     };
     let request = crate::daemon::DaemonRequest::GetUsageStats { period: usage_period };
-    let stats = match global_daemon_payload::<crate::daemon::UsageStatsPayload>(&request) {
-        Ok(response) if !response.stats.is_empty() => response.stats,
-        _ => {
-            eprintln!("No usage data recorded yet.");
-            return Ok(());
-        }
-    };
+    let stats = global_daemon_payload::<crate::daemon::UsageStatsPayload>(&request)?.stats;
+    if stats.is_empty() {
+        eprintln!("No usage data recorded yet.");
+        return Ok(());
+    }
     eprintln!("Model                               Calls  Input Tok  Output Tok  Cost (USD)");
     eprintln!("─────────────────────────────────────────────────────────────────────────────");
     let mut total_cost = 0.0_f64;
@@ -106,5 +103,36 @@ pub(super) fn handle_history_import_run_command() {
     crate::history_import::clear_import_lock();
     if let Err(error) = result {
         tracing::debug!("background history import failed: {error}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::daemon::{DaemonResponse, UsageStatsPayload};
+
+    #[test]
+    #[serial_test::serial]
+    fn a_daemon_error_is_not_reported_as_an_empty_result() {
+        let _home = crate::test_support::temp_home();
+        let _requests =
+            crate::test_support::fake_global_daemon(DaemonResponse::error("daemon shutting down"));
+
+        let search = HistoryAction::Search {
+            query: "make".into(),
+            limit: 5,
+        };
+        assert!(handle_history_command(search).is_err());
+        assert!(handle_cost_command("all".into()).is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn no_usage_data_is_not_an_error() {
+        let _home = crate::test_support::temp_home();
+        let empty = DaemonResponse::ok_with_payload(UsageStatsPayload { stats: vec![] });
+        let _requests = crate::test_support::fake_global_daemon(empty);
+
+        handle_cost_command("all".into()).unwrap();
     }
 }
