@@ -800,9 +800,11 @@ fn zsh_asks_nothing_for_a_line_of_a_heredoc() {
 #[test]
 fn fish_keeps_the_lines_of_a_suggestion() {
     for program in installed("fish") {
-        let mut shell = Shell::open(&program, "", "");
-        shell.suggest(SUGGESTION, false);
-        confirm_suggestion(&mut shell);
+        for mode in ["fish_default_key_bindings", "fish_vi_key_bindings"] {
+            let mut shell = Shell::open(&program, mode, "");
+            shell.suggest(SUGGESTION, false);
+            confirm_suggestion(&mut shell);
+        }
     }
 }
 

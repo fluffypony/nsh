@@ -265,6 +265,13 @@ function __nsh_postexec --on-event fish_postexec
 end
 
 # ── Check for pending commands ──────────────────────────
+function __nsh_fill_command_line
+    bind -e \e\[0n
+    bind -M insert -e \e\[0n
+    commandline -r -- "$__nsh_pending_cmd"
+    commandline -f repaint
+end
+
 function __nsh_check_pending --on-event fish_prompt
     command -q nsh; or return
     # Atomic JSON payload file (new format)
@@ -286,8 +293,14 @@ function __nsh_check_pending --on-event fish_prompt
                 return
             end
             printf '\x1b[2m  nsh: next step from previous task — Enter to continue, edit to modify, Ctrl-C to cancel\x1b[0m\n' >&2
-            commandline -r -- "$cmd"
-            commandline -f repaint
+            if string match -q '3.*' -- $version
+                # The command line opens only after this event, so wait for the terminal's answer.
+                bind \e\[0n __nsh_fill_command_line
+                bind -M insert \e\[0n __nsh_fill_command_line
+                printf '\e[5n'
+            else
+                __nsh_fill_command_line
+            end
         end
         return
     end
