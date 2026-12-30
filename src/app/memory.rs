@@ -1,18 +1,20 @@
 use crate::cli::MemoryAction;
 
-fn clear_memories(request: &crate::daemon::DaemonRequest) -> anyhow::Result<()> {
-    match super::daemon_runtime::send_to_global_or_fallback(request)? {
-        crate::daemon::DaemonResponse::Error { message } => {
-            anyhow::bail!("failed to clear memories: {message}")
-        }
-        crate::daemon::DaemonResponse::Ok { .. } => Ok(()),
-    }
+use super::daemon_runtime::{global_daemon_payload, optional_global_daemon_payload};
+
+/// A refusal of the daemon is an error, like a daemon that does not answer.
+fn ask_daemon(
+    request: &crate::daemon::DaemonRequest,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    optional_global_daemon_payload(request)
+}
+
+fn print_json(data: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(data)?);
+    Ok(())
 }
 
 pub(super) fn handle_memory_command(action: MemoryAction) -> anyhow::Result<()> {
-    if !super::daemon_runtime::ensure_daemon_ready(false)? {
-        return Ok(());
-    }
     match action {
         MemoryAction::Search {
             query,
@@ -30,92 +32,54 @@ pub(super) fn handle_memory_command(action: MemoryAction) -> anyhow::Result<()> 
                 limit,
                 caller: crate::daemon::current_caller_context(),
             };
-            match super::daemon_runtime::send_to_global_or_fallback(&request)? {
-                crate::daemon::DaemonResponse::Ok { data: Some(data) } => {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                }
-                crate::daemon::DaemonResponse::Ok { data: None } => {
-                    println!("No results");
-                }
-                crate::daemon::DaemonResponse::Error { message } => {
-                    eprintln!("error: {message}");
-                }
+            match ask_daemon(&request)? {
+                Some(data) => print_json(&data)?,
+                None => println!("No results"),
             }
         }
         MemoryAction::Stats => {
             let request = crate::daemon::DaemonRequest::MemoryStats;
-            match super::daemon_runtime::send_to_global_or_fallback(&request)? {
-                crate::daemon::DaemonResponse::Ok { data: Some(data) } => {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                }
-                crate::daemon::DaemonResponse::Ok { data: None } => {
-                    eprintln!("nsh: no memory stats available");
-                }
-                crate::daemon::DaemonResponse::Error { message } => {
-                    eprintln!("nsh: memory stats failed: {message}");
-                }
+            match ask_daemon(&request)? {
+                Some(data) => print_json(&data)?,
+                None => eprintln!("nsh: no memory stats available"),
             }
         }
         MemoryAction::Core => {
             let request = crate::daemon::DaemonRequest::MemoryGetCore {
                 caller: crate::daemon::current_caller_context(),
             };
-            match super::daemon_runtime::send_to_global_or_fallback(&request)? {
-                crate::daemon::DaemonResponse::Ok { data: Some(data) } => {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                }
-                crate::daemon::DaemonResponse::Ok { data: None } => {
-                    eprintln!("nsh: no core memory blocks found");
-                }
-                crate::daemon::DaemonResponse::Error { message } => {
-                    eprintln!("nsh: core memory read failed: {message}");
-                }
+            match ask_daemon(&request)? {
+                Some(data) => print_json(&data)?,
+                None => eprintln!("nsh: no core memory blocks found"),
             }
         }
         MemoryAction::Maintain => {
             eprintln!("Queueing memory decay...");
-            if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                &crate::daemon::DaemonRequest::MemoryRunDecay,
-            ) {
-                eprintln!("nsh: failed to queue decay: {e}");
-            }
+            ask_daemon(&crate::daemon::DaemonRequest::MemoryRunDecay)?;
             eprintln!("Queueing memory reflection...");
-            if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                &crate::daemon::DaemonRequest::MemoryRunReflection,
-            ) {
-                eprintln!("nsh: failed to queue reflection: {e}");
-            }
+            ask_daemon(&crate::daemon::DaemonRequest::MemoryRunReflection)?;
             eprintln!("Memory maintenance queued.");
         }
         MemoryAction::Bootstrap => {
             eprintln!("Queueing memory bootstrap scan...");
-            if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                &crate::daemon::DaemonRequest::MemoryBootstrapScan,
-            ) {
-                eprintln!("nsh: failed to queue bootstrap: {e}");
-            }
+            ask_daemon(&crate::daemon::DaemonRequest::MemoryBootstrapScan)?;
             eprintln!("Bootstrap scan queued.");
         }
         MemoryAction::Clear { r#type } => {
             if let Some(ref memory_type) = r#type {
-                let parsed_type = match crate::memory::types::MemoryType::parse(memory_type) {
-                    Ok(memory_type) => memory_type,
-                    Err(_) => {
-                        eprintln!(
-                            "Unknown memory type '{}'. Valid types: episodic, semantic, procedural, resource, knowledge, core",
-                            memory_type,
-                        );
-                        return Ok(());
-                    }
+                let Ok(parsed_type) = crate::memory::types::MemoryType::parse(memory_type) else {
+                    anyhow::bail!(
+                        "unknown memory type '{memory_type}'. Valid types: episodic, semantic, procedural, resource, knowledge, core"
+                    );
                 };
-                clear_memories(&crate::daemon::DaemonRequest::MemoryClearByType {
+                ask_daemon(&crate::daemon::DaemonRequest::MemoryClearByType {
                     memory_type: parsed_type,
                     confirmed: true,
                     caller: crate::daemon::current_caller_context(),
                 })?;
                 eprintln!("{memory_type} memories cleared.");
             } else {
-                clear_memories(&crate::daemon::DaemonRequest::MemoryClearAll {
+                ask_daemon(&crate::daemon::DaemonRequest::MemoryClearAll {
                     confirmed: true,
                     caller: crate::daemon::current_caller_context(),
                 })?;
@@ -123,47 +87,65 @@ pub(super) fn handle_memory_command(action: MemoryAction) -> anyhow::Result<()> 
             }
         }
         MemoryAction::Decay => {
-            if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                &crate::daemon::DaemonRequest::MemoryRunDecay,
-            ) {
-                eprintln!("nsh: failed to queue decay: {e}");
-            } else {
-                eprintln!("Memory decay queued.");
-            }
+            ask_daemon(&crate::daemon::DaemonRequest::MemoryRunDecay)?;
+            eprintln!("Memory decay queued.");
         }
         MemoryAction::Reflect => {
-            if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                &crate::daemon::DaemonRequest::MemoryRunReflection,
-            ) {
-                eprintln!("nsh: failed to queue reflection: {e}");
-            } else {
-                eprintln!("Memory reflection queued.");
-            }
+            ask_daemon(&crate::daemon::DaemonRequest::MemoryRunReflection)?;
+            eprintln!("Memory reflection queued.");
         }
         MemoryAction::Export { format: _ } => {
             let request = crate::daemon::DaemonRequest::MemoryExportAll;
-            match super::daemon_runtime::send_to_global_or_fallback(&request)? {
-                crate::daemon::DaemonResponse::Ok { data: Some(data) } => {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                }
-                crate::daemon::DaemonResponse::Ok { data: None } => {
-                    eprintln!("nsh: no memory data to export");
-                }
-                crate::daemon::DaemonResponse::Error { message } => {
-                    eprintln!("nsh: memory export failed: {message}");
-                }
+            match ask_daemon(&request)? {
+                Some(data) => print_json(&data)?,
+                None => eprintln!("nsh: no memory data to export"),
             }
         }
         MemoryAction::Telemetry => {
             let request = crate::daemon::DaemonRequest::MemoryStats;
-            match super::daemon_runtime::global_daemon_payload::<
-                crate::daemon::MemoryTelemetryPayload,
-            >(&request)
-            {
-                Ok(telemetry) => println!("{}", serde_json::to_string_pretty(&telemetry)?),
-                Err(error) => eprintln!("error: {error}"),
-            }
+            let telemetry =
+                global_daemon_payload::<crate::daemon::MemoryTelemetryPayload>(&request)?;
+            println!("{}", serde_json::to_string_pretty(&telemetry)?);
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::daemon::DaemonResponse;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_refusal_of_the_daemon_is_an_error() {
+        for (reply, succeeds) in [
+            (DaemonResponse::ok(), true),
+            (DaemonResponse::error("database is locked"), false),
+        ] {
+            let _home = crate::test_support::temp_home();
+            let _requests = crate::test_support::fake_global_daemon(reply);
+            for (name, action) in [
+                ("stats", MemoryAction::Stats),
+                ("core", MemoryAction::Core),
+                ("maintain", MemoryAction::Maintain),
+                ("bootstrap", MemoryAction::Bootstrap),
+                ("decay", MemoryAction::Decay),
+                ("reflect", MemoryAction::Reflect),
+                ("clear", MemoryAction::Clear { r#type: None }),
+                ("export", MemoryAction::Export { format: None }),
+            ] {
+                assert_eq!(handle_memory_command(action).is_ok(), succeeds, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn clear_refuses_an_unknown_memory_type() {
+        let clear = MemoryAction::Clear {
+            r#type: Some("facts".into()),
+        };
+        let error = handle_memory_command(clear).unwrap_err().to_string();
+        assert!(error.contains("unknown memory type 'facts'"), "{error}");
+    }
 }
