@@ -2513,6 +2513,40 @@ mod query_loop_tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_next_to_empty_text_is_the_answer() {
+        let db = test_db();
+        let refusal = sse(&[json!({"choices": [{
+            "delta": {"content": "", "refusal": "I cannot help with that."},
+            "finish_reason": "stop",
+        }]})]);
+        let (result, requests) = run_script(&db, vec![refusal]).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        let stored = db.get_conversations("s1", 10).unwrap();
+        assert_eq!(stored[0].response, "I cannot help with that.");
+    }
+
+    #[tokio::test]
+    async fn a_failure_in_a_reply_without_streaming_ends_the_query() {
+        let error = json!({"code": 400, "message": "Upstream said no"});
+        let half = json!({"message": {"content": "Half"}, "finish_reason": "error", "error": error});
+        let refusal = json!({"content": null, "refusal": "Not allowed."});
+        let filtered = json!({"message": refusal, "finish_reason": "content_filter"});
+        for (reply, reason) in [
+            (json!({"error": error}), "Upstream said no"),
+            (json!({"choices": [half]}), "Upstream said no"),
+            (json!({"choices": [filtered]}), "Not allowed."),
+        ] {
+            let no_stream = ResponseTemplate::new(400);
+            let reply = ResponseTemplate::new(200).set_body_json(reply);
+            let (result, requests) = run_script(&test_db(), vec![no_stream, reply]).await;
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains(reason), "{message}");
+            assert_eq!(requests.len(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn a_cut_answer_is_shown_and_not_requested_for_ever() {
         let db = test_db();
         let cut = |arguments| reply("", &[("chat", arguments)], "length");

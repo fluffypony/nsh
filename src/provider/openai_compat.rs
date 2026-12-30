@@ -2830,22 +2830,14 @@ pub fn spawn_openai_stream(
                 continue;
             }
 
-            let finish_reason = chunk["choices"][0]["finish_reason"].as_str();
-            let error = &chunk["error"];
-            if !error.is_null() || finish_reason == Some("error") {
-                let text = error["message"].as_str().or(error.as_str());
-                let error = ProviderError {
-                    status: error["code"].as_u64().and_then(|code| code.try_into().ok()),
-                    message: text.unwrap_or("the reply ended with an error").to_string(),
-                };
+            if let Some(error) = super::reported_error(&chunk) {
                 let _ = tx.send(StreamEvent::Error(error)).await;
                 return;
             }
 
-            let delta = &chunk["choices"][0]["delta"];
-            if let Some(content) = delta["content"].as_str().or(delta["refusal"].as_str())
-                && !content.is_empty()
-            {
+            let choice = &chunk["choices"][0];
+            let delta = &choice["delta"];
+            if let Some(content) = super::text_or_refusal(delta) {
                 let _ = tx.send(StreamEvent::TextDelta(content.to_string())).await;
             }
             if let Some(tool_calls) = delta["tool_calls"].as_array() {
@@ -2883,12 +2875,11 @@ pub fn spawn_openai_stream(
                     }
                 }
             }
-            // Gemini adds the cause after a colon.
-            if finish_reason.is_some_and(|reason| reason.starts_with("content_filter")) {
-                let text = "the content filter of the provider stopped the reply";
-                let _ = tx.send(StreamEvent::Refused(text.into())).await;
+            if let Some(reason) = super::filtered(choice) {
+                let _ = tx.send(StreamEvent::Refused(reason.into())).await;
                 return;
             }
+            let finish_reason = choice["finish_reason"].as_str();
             if finish_reason == Some("length") {
                 let _ = tx.send(StreamEvent::Truncated).await;
             }

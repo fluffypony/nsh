@@ -148,6 +148,13 @@ pub fn error_status(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<ProviderError>()?.status
 }
 
+/// The error for a reply without streaming that the model or a filter refused to give. It
+/// has the status that OpenRouter uses for this.
+fn declined(message: String) -> anyhow::Error {
+    let status = Some(403);
+    ProviderError { status, message }.into()
+}
+
 #[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<Message>;
@@ -319,19 +326,59 @@ pub fn with_transport_hint(
     out
 }
 
+/// The error in a reply or in a part of one, which had the HTTP status 200. OpenRouter
+/// puts it at the top or into the choice.
+fn reported_error(json: &serde_json::Value) -> Option<ProviderError> {
+    let choice = &json["choices"][0];
+    let error = match &json["error"] {
+        serde_json::Value::Null => &choice["error"],
+        error => error,
+    };
+    if error.is_null() && choice["finish_reason"] != "error" {
+        return None;
+    }
+    let text = error["message"].as_str().or(error.as_str());
+    Some(ProviderError {
+        status: error["code"].as_u64().and_then(|code| code.try_into().ok()),
+        message: text.unwrap_or("the reply ended with an error").to_string(),
+    })
+}
+
+/// The text of a message or of a part of one. A refusal has a field of its own, and the
+/// content next to it is null or empty.
+fn text_or_refusal(message: &serde_json::Value) -> Option<&str> {
+    [&message["content"], &message["refusal"]]
+        .into_iter()
+        .filter_map(|text| text.as_str())
+        .find(|text| !text.is_empty())
+}
+
+/// What to tell the user if a content filter ended the reply.
+fn filtered(choice: &serde_json::Value) -> Option<&'static str> {
+    // Gemini adds the cause after a colon.
+    let filtered = choice["finish_reason"].as_str()?.starts_with("content_filter");
+    filtered.then_some("the content filter of the provider stopped the reply")
+}
+
 /// Parse an OpenAI-format JSON response into our Message type.
 pub fn parse_openai_response(json: &serde_json::Value) -> anyhow::Result<Message> {
+    if let Some(error) = reported_error(json) {
+        return Err(error.into());
+    }
     let choice = json["choices"]
         .get(0)
         .ok_or_else(|| anyhow::anyhow!("No choices in response"))?;
     let msg = &choice["message"];
+    let text = text_or_refusal(msg);
+    if let Some(reason) = filtered(choice) {
+        let text = text.map(|text| format!(": {text}")).unwrap_or_default();
+        return Err(declined(format!("{reason}{text}")));
+    }
 
     let mut content = Vec::new();
 
     // Text content
-    if let Some(text) = msg["content"].as_str()
-        && !text.is_empty()
-    {
+    if let Some(text) = text {
         content.push(ContentBlock::Text {
             text: text.to_string(),
         });

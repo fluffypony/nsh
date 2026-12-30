@@ -136,6 +136,13 @@ fn native_model_id(model: &str) -> String {
     }
 }
 
+fn refusal_text(end: &serde_json::Value) -> String {
+    match end["stop_details"]["explanation"].as_str() {
+        Some(why) => format!("the model refused to answer: {why}"),
+        None => "the model refused to answer".to_string(),
+    }
+}
+
 async fn error_response(response: reqwest::Response) -> anyhow::Error {
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
@@ -174,6 +181,9 @@ impl LlmProvider for AnthropicProvider {
             return Err(error_response(resp).await);
         }
         let json: serde_json::Value = resp.json().await?;
+        if json["stop_reason"] == "refusal" {
+            return Err(super::declined(refusal_text(&json)));
+        }
         let mut content = Vec::new();
         if let Some(blocks) = json["content"].as_array() {
             for block in blocks {
@@ -319,11 +329,7 @@ impl LlmProvider for AnthropicProvider {
                     }
                     "message_delta" => match data["delta"]["stop_reason"].as_str() {
                         Some("refusal") => {
-                            let mut text = "the model refused to answer".to_string();
-                            if let Some(why) = data["delta"]["stop_details"]["explanation"].as_str()
-                            {
-                                text = format!("{text}: {why}");
-                            }
+                            let text = refusal_text(&data["delta"]);
                             let _ = tx.send(StreamEvent::Refused(text)).await;
                             return;
                         }
@@ -1404,6 +1410,26 @@ mod tests {
         let req = make_request(vec![], vec![], ToolChoice::Auto);
         let msg = provider.complete(req).await.unwrap();
         assert!(msg.content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_complete_refusal() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [],
+                "stop_reason": "refusal",
+                "stop_details": {"type": "refusal", "explanation": "Not allowed."}
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = make_provider_with_base_url(&server.uri());
+        let req = make_request(vec![], vec![], ToolChoice::Auto);
+        let err = provider.complete(req).await.unwrap_err();
+        assert!(err.to_string().contains("Not allowed."), "{err}");
     }
 
     #[tokio::test]
