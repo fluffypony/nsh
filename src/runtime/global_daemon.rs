@@ -675,6 +675,7 @@ fn run_global_accept_loop(
     active_sessions: ActiveSessions,
     last_activity: Arc<Mutex<Instant>>,
     restart_pending: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
     drain_limit: Duration,
     state_bus: Arc<crate::runtime::state_bus::StateBus>,
 ) -> anyhow::Result<()> {
@@ -690,6 +691,11 @@ fn run_global_accept_loop(
     let mut restart_requested_at: Option<Instant> = None;
 
     loop {
+        if stop_requested.load(Ordering::Relaxed) {
+            log_daemon("server.lifecycle", "asked to stop; shutting down");
+            restart_pending.store(false, Ordering::Relaxed);
+            break;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if !crate::util::check_peer_uid(&stream, false) {
@@ -790,6 +796,35 @@ fn notify_sessions_about_hook_restart(active_sessions: &ActiveSessions) {
             let _ = std::fs::write(dir.join(format!("nsh_msg_{}", session_id)), message);
         }
     }
+}
+
+/// Unlike `join`, gives up at the deadline: a model call or an open connection
+/// can keep a thread busy for minutes.
+fn wait_for_thread(thread: &std::thread::JoinHandle<()>, deadline: Instant) {
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Saves what is still in the memory buffer when the daemon exits. Not a task
+/// for the memory thread, which may be stuck in a model call.
+fn spawn_final_memory_flush(
+    memory: Arc<crate::memory::MemorySystem>,
+    config: crate::config::Config,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let flushed = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|runtime| {
+                let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
+                runtime.block_on(memory.flush_ingestion(&llm))
+            });
+        if let Err(error) = flushed {
+            log_daemon("memory.flush.error", &error.to_string());
+        }
+    })
 }
 
 fn maybe_reexec_global_daemon(
@@ -902,6 +937,8 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     };
 
     spawn_background_monitors(Arc::clone(&restart_pending), Arc::clone(&active_sessions))?;
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop_requested))?;
     run_global_accept_loop(
         &listener,
         &write_tx,
@@ -910,22 +947,30 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Arc::clone(&active_sessions),
         Arc::clone(&last_activity),
         Arc::clone(&restart_pending),
+        stop_requested,
         Duration::from_secs(10),
         Arc::clone(&state_bus),
     )?;
 
+    // Step aside first: new clients must not wait for the work that is left,
+    // and the lock would keep a new daemon from starting.
+    drop(listener);
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_file(&pid_path);
+    drop(lock_file);
+
     drop(write_tx);
     drop(read_tx);
     drop(memory_tx);
-    let _ = write_thread.join();
-    let _ = memory_thread.join();
-    for thread in read_threads {
-        let _ = thread.join();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // An open connection keeps the writer alive. Leave time for the flush.
+    wait_for_thread(&write_thread, deadline - Duration::from_secs(3));
+    wait_for_thread(&spawn_final_memory_flush(memory, config.clone()), deadline);
+    wait_for_thread(&memory_thread, deadline);
+    for thread in &read_threads {
+        wait_for_thread(thread, deadline);
     }
-    let _ = std::fs::remove_file(&socket_path);
-    let _ = std::fs::remove_file(&pid_path);
     log_daemon("server.lifecycle", "stopped global daemon");
-    drop(lock_file);
 
     maybe_reexec_global_daemon(&restart_pending, &restart_cooldown_marker);
     Ok(())
@@ -1007,11 +1052,21 @@ fn run_memory_thread(
     };
 
     let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
+    let buffer_age = Duration::from_secs(config.memory.ingestion_buffer_age_secs.max(1));
 
-    // Process tasks: recv() blocks this thread until a task arrives (or channel closes).
+    // Process tasks: recv_timeout() blocks this thread until a task arrives (or channel closes).
     // Each task is executed via block_on for the async LLM calls, wrapped in
     // catch_unwind to prevent a panic from killing the memory thread.
-    while let Ok(task) = rx.recv() {
+    loop {
+        let task = match rx.recv_timeout(buffer_age) {
+            Ok(task) => task,
+            // The writer looks at the buffer's age only when a command arrives.
+            Err(mpsc::RecvTimeoutError::Timeout) if memory.should_flush_ingestion() => {
+                MemoryTask::FlushIngestion
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let task_kind = MemoryTaskKind::from_task(&task);
         let task_name = task_kind.status_key();
         memory_task_tracker.mark_running(task_kind);
@@ -2443,6 +2498,7 @@ mod tests_lifecycle {
                 ActiveSessions::default(),
                 Arc::new(Mutex::new(Instant::now())),
                 restart,
+                Arc::default(),
                 drain_limit,
                 Arc::default(),
             )
@@ -2500,6 +2556,11 @@ mod tests_lifecycle {
                 "the daemon did not start"
             );
             daemon
+        }
+
+        fn signal(&self, signal: i32) {
+            // SAFETY: the pid is our own child, which has not been waited for.
+            unsafe { libc::kill(self.0.id() as i32, signal) };
         }
 
         fn log() -> String {
@@ -2572,6 +2633,122 @@ mod tests_lifecycle {
 
         assert!(!marker.exists());
         assert!(!DaemonProcess::log().contains("restart marker detected"));
+    }
+
+    fn failed_command(command: &str) -> DaemonRequest {
+        DaemonRequest::Record {
+            session: "s1".into(),
+            command: command.into(),
+            cwd: "/tmp".into(),
+            exit_code: 1,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            tty: String::new(),
+            pid: 0,
+            shell: "zsh".into(),
+            duration_ms: Some(5),
+            output: Some("something went wrong".into()),
+        }
+    }
+
+    fn remembered_commands() -> Vec<String> {
+        let path = crate::config::Config::nsh_dir().join("nsh.db");
+        let db = rusqlite::Connection::open(path).expect("open database");
+        let mut rows = db
+            .prepare("SELECT command FROM episodic_memory WHERE command IS NOT NULL ORDER BY command")
+            .expect("read memory");
+        rows.query_map([], |row| row.get(0))
+            .expect("read memory")
+            .flatten()
+            .collect()
+    }
+
+    /// A model server that takes every request and never answers.
+    fn start_silent_model() -> (u16, mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind model server");
+        let port = listener.local_addr().expect("address").port();
+        let (asked_tx, asked) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming().flatten() {
+                open.push(stream);
+                let _ = asked_tx.send(());
+            }
+        });
+        (port, asked)
+    }
+
+    #[test]
+    #[serial]
+    fn restart_neither_waits_for_the_model_nor_forgets_commands() {
+        let _home = temp_home();
+        let (port, asked) = start_silent_model();
+        let old = DaemonProcess::start(port);
+        ask_daemon(&failed_command("make first")).expect("record");
+        ask_daemon(&DaemonRequest::MemoryFlushIngestion).expect("flush");
+        asked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the daemon waits for the model");
+        ask_daemon(&failed_command("make second")).expect("record");
+
+        old.signal(libc::SIGHUP);
+
+        assert!(
+            wait_until(Duration::from_secs(6), || {
+                !crate::daemon::global_daemon_socket_path().exists()
+            }),
+            "clients still go to the daemon that is about to exit"
+        );
+        // Fails if the old daemon still holds the lock.
+        let _new = DaemonProcess::start(port);
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                remembered_commands() == ["make first", "make second"]
+            }),
+            "remembered: {:?}",
+            remembered_commands()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn stopped_daemon_saves_the_memory_buffer() {
+        let _home = temp_home();
+        let mut daemon = DaemonProcess::start(1);
+        ask_daemon(&failed_command("make only")).expect("record");
+
+        daemon.signal(libc::SIGTERM);
+
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                daemon.0.try_wait().expect("wait").is_some()
+            }),
+            "the daemon did not stop"
+        );
+        assert_eq!(remembered_commands(), ["make only"]);
+    }
+
+    #[test]
+    fn memory_buffer_is_flushed_when_no_more_commands_come() {
+        let mut config = crate::config::Config::default();
+        config.memory.ingestion_buffer_age_secs = 1;
+        let memory = Arc::new(
+            crate::memory::MemorySystem::open(config.memory.clone(), ":memory:".into())
+                .expect("open memory"),
+        );
+        memory.record_event(crate::memory::ingestion::make_test_event("make last", 0));
+        let (_memory_tx, memory_rx) = mpsc::channel();
+        let for_thread = Arc::clone(&memory);
+        std::thread::spawn(move || {
+            let guards = MemoryQueueGuards::new();
+            run_memory_thread(for_thread, memory_rx, config, guards, Default::default());
+        });
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                memory.stats().expect("stats").episodic_count == 1
+            }),
+            "the event stays in the buffer until the next command"
+        );
     }
 }
 

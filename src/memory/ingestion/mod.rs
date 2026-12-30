@@ -32,8 +32,9 @@ impl IngestionBuffer {
     }
 
     pub fn should_flush(&self) -> bool {
-        self.events.len() >= self.max_buffer_size
-            || self.last_flush.elapsed() >= self.max_buffer_age
+        !self.events.is_empty()
+            && (self.events.len() >= self.max_buffer_size
+                || self.last_flush.elapsed() >= self.max_buffer_age)
     }
 
     pub fn flush(&mut self) -> Vec<ShellEvent> {

@@ -109,6 +109,24 @@ impl<'a> MemoryIngestionPipeline<'a> {
                 (core, recent, semantic, procedural)
             };
 
+            // The model can fail, take too long or be cut off by the daemon's exit.
+            // Until it answers, plain episodes hold the place of these events.
+            let placeholders = {
+                let conn = self.db.lock().unwrap();
+                complex_events
+                    .iter()
+                    .map(|event| {
+                        let mut event = event.clone();
+                        event.command = event
+                            .command
+                            .as_deref()
+                            .map(crate::memory::privacy::redact_secrets_for_memory);
+                        let episode = ingestion::fast_path_episodic(&event);
+                        crate::memory::store::episodic::insert(&conn, &episode)
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?
+            };
+
             let ops = ingestion::extractor::extract_memory_ops(
                 &complex_events,
                 &core,
@@ -124,6 +142,7 @@ impl<'a> MemoryIngestionPipeline<'a> {
             for op in &ops {
                 store.apply_op(op)?;
             }
+            crate::memory::store::episodic::delete(&conn, &placeholders)?;
             all_ops.extend(ops);
         }
 
@@ -315,6 +334,62 @@ mod tests {
             let count = crate::memory::store::episodic::count(&conn).unwrap();
             assert!(count >= 1, "should persist at least one episodic event, got {count}");
         }
+    }
+
+    struct UnreachableLlm;
+
+    #[async_trait::async_trait]
+    impl crate::memory::llm_adapter::MemoryLlmClient for UnreachableLlm {
+        async fn complete_json(&self, _prompt: &str) -> anyhow::Result<serde_json::Value> {
+            anyhow::bail!("no route to host")
+        }
+    }
+
+    fn episodes(
+        db: &std::sync::Arc<Mutex<rusqlite::Connection>>,
+    ) -> Vec<crate::memory::types::EpisodicEvent> {
+        crate::memory::store::episodic::list_all(&db.lock().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn events_are_kept_when_the_model_cannot_be_reached() {
+        let (db, config) = setup_memory();
+        let buffer = Mutex::new(IngestionBuffer::new(15, 60));
+        let pipeline = MemoryIngestionPipeline::new(&db, &config, &buffer, &[]);
+        let secret = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        pipeline.record_event(make_event(&format!("GITHUB_TOKEN={secret} cargo publish"), 101));
+
+        assert!(pipeline.flush_ingestion(&UnreachableLlm).await.is_err());
+
+        let saved = episodes(&db);
+        assert_eq!(saved.len(), 1, "the failed command was lost");
+        assert!(saved[0].summary.contains("cargo publish"), "{saved:?}");
+        assert!(!format!("{saved:?}").contains(secret), "{saved:?}");
+    }
+
+    #[tokio::test]
+    async fn answer_of_the_model_replaces_the_plain_episode() {
+        let (db, config) = setup_memory();
+        let buffer = Mutex::new(IngestionBuffer::new(15, 60));
+        let pipeline = MemoryIngestionPipeline::new(&db, &config, &buffer, &[]);
+        let llm = MockLlm {
+            response: serde_json::json!([{
+                "op": "EpisodicInsert",
+                "event": {
+                    "event_type": "command_error",
+                    "actor": "user",
+                    "summary": "Publishing failed: not logged in",
+                    "search_keywords": "cargo publish login"
+                }
+            }]),
+        };
+        pipeline.record_event(make_event("cargo publish", 101));
+
+        pipeline.flush_ingestion(&llm).await.unwrap();
+
+        let saved = episodes(&db);
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(saved[0].summary, "Publishing failed: not logged in");
     }
 
     #[test]
