@@ -151,7 +151,7 @@ pub fn send_to_global(request: &DaemonRequest) -> anyhow::Result<DaemonResponse>
 fn send_to_global_once(request: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
     let socket_path = crate::daemon::global_daemon_socket_path();
     let mut stream = UnixStream::connect(&socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(request.reply_timeout()))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
     log_daemon_client(

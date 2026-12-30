@@ -8232,8 +8232,8 @@ use rusqlite::params;
         .unwrap();
 
         let config = crate::config::Config::default();
-        let result = db.run_doctor(30, true, true, &config);
-        assert!(result.is_ok());
+        let report = db.run_doctor(30, true, true, &config).unwrap();
+        assert!(!report.failed, "{}", report.text);
     }
 
     #[test]
@@ -8269,8 +8269,8 @@ use rusqlite::params;
         .unwrap();
 
         let config = crate::config::Config::default();
-        let result = db.run_doctor(365, false, false, &config);
-        assert!(result.is_ok());
+        let report = db.run_doctor(365, false, false, &config).unwrap();
+        assert!(!report.failed, "{}", report.text);
     }
 
     #[test]

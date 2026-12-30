@@ -9,6 +9,13 @@ pub enum UsagePeriod {
     All,
 }
 
+/// What the checks of `nsh doctor` found. A warning alone does not set `failed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub text: String,
+    pub failed: bool,
+}
+
 pub struct ResourceMemoryWrite<'a> {
     pub resource_type: &'a str,
     pub file_path: Option<&'a str>,

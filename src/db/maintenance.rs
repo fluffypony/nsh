@@ -1,7 +1,10 @@
+use std::fmt::Write as _;
+
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 
 use super::Db;
+use super::types::DoctorReport;
 
 impl Db {
     /// Prune old data beyond retention period
@@ -97,36 +100,41 @@ impl Db {
         no_prune: bool,
         no_vacuum: bool,
         config: &crate::config::Config,
-    ) -> anyhow::Result<()> {
-        eprintln!("nsh doctor: checking system health...\n");
+    ) -> anyhow::Result<DoctorReport> {
+        fn outcome(failed: &mut bool, result: Result<String, impl std::fmt::Display>) -> String {
+            result.unwrap_or_else(|e| {
+                *failed = true;
+                format!("FAILED: {e}")
+            })
+        }
+        let mut out = String::new();
+        let mut failed = false;
 
         // 1. Config file validation
-        eprint!("  Config file... ");
+        write!(out, "  Config file... ")?;
         let config_path = crate::config::Config::path();
         if config_path.exists() {
             match std::fs::read_to_string(&config_path) {
                 Ok(content) => match toml::from_str::<toml::Value>(&content) {
-                    Ok(_) => eprintln!("OK ({})", config_path.display()),
-                    Err(e) => eprintln!("PARSE ERROR: {e}"),
+                    Ok(_) => writeln!(out, "OK ({})", config_path.display())?,
+                    Err(e) => {
+                        failed = true;
+                        // The error quotes the bad line, which can hold an API key.
+                        let error = crate::redact::redact_secrets(&e.to_string(), &config.redaction);
+                        writeln!(out, "PARSE ERROR: {error}")?;
+                    }
                 },
-                Err(e) => eprintln!("READ ERROR: {e}"),
+                Err(e) => {
+                    failed = true;
+                    writeln!(out, "READ ERROR: {e}")?;
+                }
             }
         } else {
-            eprintln!("not found (using defaults)");
+            writeln!(out, "not found (using defaults)")?;
         }
 
-        // 2. API key reachability
-        eprint!("  API key ({})... ", config.provider.default);
-        match config.provider.auth(&config.provider.default) {
-            Some(a) => match a.resolve_api_key(&config.provider.default) {
-                Ok(_) => eprintln!("OK"),
-                Err(e) => eprintln!("MISSING: {e}"),
-            },
-            None => eprintln!("no auth configured"),
-        }
-
-        // 3. Shell hook integrity
-        eprint!("  Shell hooks... ");
+        // 2. Shell hook integrity
+        write!(out, "  Shell hooks... ")?;
         let shell = std::env::var("SHELL").unwrap_or_default();
         let shell_name = shell.rsplit('/').next().unwrap_or("");
         let rc_path = match shell_name {
@@ -153,19 +161,19 @@ impl Db {
             if path.exists() {
                 let content = std::fs::read_to_string(path).unwrap_or_default();
                 if content.contains("nsh init") || content.contains("nsh wrap") {
-                    eprintln!("OK ({})", path.display());
+                    writeln!(out, "OK ({})", path.display())?;
                 } else {
-                    eprintln!("MISSING — nsh init not found in {}", path.display());
+                    writeln!(out, "MISSING — nsh init not found in {}", path.display())?;
                 }
             } else {
-                eprintln!("rc file not found: {}", path.display());
+                writeln!(out, "rc file not found: {}", path.display())?;
             }
         } else {
-            eprintln!("unknown shell: {shell_name}");
+            writeln!(out, "unknown shell: {shell_name}")?;
         }
 
-        // 4. DB size report
-        eprint!("  Database... ");
+        // 3. DB size report
+        write!(out, "  Database... ")?;
         let db_path = crate::config::Config::nsh_dir().join("nsh.db");
         let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
         let db_size_str = if db_size > 1_048_576 {
@@ -173,44 +181,43 @@ impl Db {
         } else {
             format!("{:.1} KB", db_size as f64 / 1024.0)
         };
-        eprintln!("{db_size_str}");
+        writeln!(out, "{db_size_str}")?;
 
-        // 5. FTS5 integrity
-        eprint!("  FTS5 integrity... ");
+        // 4. FTS5 integrity
+        write!(out, "  FTS5 integrity... ")?;
         match self.check_fts_integrity() {
-            Ok(()) => eprintln!("OK"),
+            Ok(()) => writeln!(out, "OK")?,
             Err(e) => {
-                eprintln!("FAILED: {e}");
-                eprint!("  Rebuilding FTS5 index... ");
-                self.rebuild_fts()?;
-                eprintln!("done");
+                writeln!(out, "FAILED: {e}")?;
+                let rebuilt = self.rebuild_fts().map(|()| "done".into());
+                writeln!(out, "  Rebuilding FTS5 index... {}", outcome(&mut failed, rebuilt))?;
             }
         }
 
-        eprint!("  FTS5 optimize... ");
-        self.optimize_fts()?;
-        eprintln!("OK");
+        let optimized = self.optimize_fts().map(|()| "OK".into());
+        writeln!(out, "  FTS5 optimize... {}", outcome(&mut failed, optimized))?;
 
-        // 6. Orphaned sessions
-        eprint!("  Orphaned sessions... ");
-        let cleaned = self.cleanup_orphaned_sessions()?;
-        eprintln!("{cleaned} cleaned");
+        // 5. Orphaned sessions
+        let cleaned = self
+            .cleanup_orphaned_sessions()
+            .map(|cleaned| format!("{cleaned} cleaned"));
+        writeln!(out, "  Orphaned sessions... {}", outcome(&mut failed, cleaned))?;
 
-        // 7. Missing summaries count
-        eprint!("  Missing summaries... ");
+        // 6. Missing summaries count
+        write!(out, "  Missing summaries... ")?;
         let missing_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM commands WHERE output IS NOT NULL AND summary IS NULL AND summary_status IS NULL",
             [],
             |row| row.get(0),
         ).unwrap_or(0);
         if missing_count > 0 {
-            eprintln!("{missing_count} commands without summaries");
+            writeln!(out, "{missing_count} commands without summaries")?;
         } else {
-            eprintln!("none");
+            writeln!(out, "none")?;
         }
 
         // Memory system check
-        eprint!("  Memory tables... ");
+        write!(out, "  Memory tables... ")?;
         let memory_count: i64 = self
             .conn
             .query_row(
@@ -223,16 +230,16 @@ impl Db {
                 |row| row.get(0),
             )
             .unwrap_or(0);
-        eprintln!("{memory_count} total memory entries");
+        writeln!(out, "{memory_count} total memory entries")?;
 
-        eprint!("  Core memory... ");
+        write!(out, "  Core memory... ")?;
         let core_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM core_memory", [], |row| row.get(0))
             .unwrap_or(0);
-        eprintln!("{core_count} blocks");
+        writeln!(out, "{core_count} blocks")?;
 
-        eprint!("  Memory FTS5 integrity... ");
+        write!(out, "  Memory FTS5 integrity... ")?;
         let mut mem_fts_ok = true;
         for table in [
             "episodic_memory_fts",
@@ -245,30 +252,32 @@ impl Db {
                 &format!("INSERT INTO {table}({table}) VALUES('integrity-check')"),
                 [],
             ) {
-                eprintln!("FAILED ({table}): {e}");
-                let _ = self
+                write!(out, "FAILED ({table}): {e}. Rebuilding... ")?;
+                let rebuilt = self
                     .conn
-                    .execute_batch(&format!("INSERT INTO {table}({table}) VALUES('rebuild')"));
+                    .execute_batch(&format!("INSERT INTO {table}({table}) VALUES('rebuild')"))
+                    .map(|()| "done".into());
+                writeln!(out, "{}", outcome(&mut failed, rebuilt))?;
                 mem_fts_ok = false;
             }
         }
         if mem_fts_ok {
-            eprintln!("OK");
+            writeln!(out, "OK")?;
         }
 
-        eprint!("  Core memory usage... ");
+        write!(out, "  Core memory usage... ")?;
         for block in self.core_memory().unwrap_or_default() {
             let pct = if block.char_limit > 0 {
                 (block.value.len() as f64 / block.char_limit as f64 * 100.0) as usize
             } else {
                 0
             };
-            eprint!("{}={}% ", block.label, pct);
+            write!(out, "{}={}% ", block.label, pct)?;
         }
-        eprintln!();
+        writeln!(out)?;
 
-        // 8. Orphaned socket/PID files
-        eprint!("  Orphaned files... ");
+        // 7. Orphaned socket/PID files
+        write!(out, "  Orphaned files... ")?;
         let nsh_dir = crate::config::Config::nsh_dir();
         let mut orphaned_count = 0;
         if let Ok(entries) = std::fs::read_dir(&nsh_dir) {
@@ -320,56 +329,63 @@ impl Db {
                 }
             }
         }
-        eprintln!("{orphaned_count} removed");
+        writeln!(out, "{orphaned_count} removed")?;
 
-        // 9. Pruning
+        // 8. Pruning
         if !no_prune {
-            eprint!("  Pruning old data ({retention_days} days)... ");
-            let pruned = self.prune(retention_days)?;
-            eprintln!("{pruned} commands removed");
+            let pruned = self
+                .prune(retention_days)
+                .map(|pruned| format!("{pruned} commands removed"));
+            writeln!(
+                out,
+                "  Pruning old data ({retention_days} days)... {}",
+                outcome(&mut failed, pruned)
+            )?;
         } else {
-            eprintln!("  Pruning... skipped (--no-prune)");
+            writeln!(out, "  Pruning... skipped (--no-prune)")?;
         }
 
-        // 10. Vacuum
+        // 9. Vacuum
         if !no_vacuum {
-            eprint!("  Incremental vacuum... ");
-            self.conn.execute_batch("PRAGMA incremental_vacuum")?;
-            eprintln!("OK");
+            let vacuumed = self
+                .conn
+                .execute_batch("PRAGMA incremental_vacuum")
+                .map(|()| "OK".into());
+            writeln!(out, "  Incremental vacuum... {}", outcome(&mut failed, vacuumed))?;
         } else {
-            eprintln!("  Vacuum... skipped (--no-vacuum)");
+            writeln!(out, "  Vacuum... skipped (--no-vacuum)")?;
         }
 
-        // 11. Integrity check
-        eprint!("  Integrity check... ");
-        let result: String = self
+        // 10. Integrity check
+        let integrity = self
             .conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-        eprintln!("{result}");
+            .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())
+            .and_then(|result| if result == "ok" { Ok(result) } else { Err(result) });
+        writeln!(out, "  Integrity check... {}", outcome(&mut failed, integrity))?;
 
-        // 12. Remote access
-        eprint!("  Remote access... ");
+        // 11. Remote access
+        write!(out, "  Remote access... ")?;
         if config.remote.enabled {
             let key_path = crate::config::Config::nsh_dir().join("remote_key");
             if key_path.exists() {
-                eprintln!(
+                writeln!(
+                    out,
                     "enabled ({} authorized keys)",
                     config.remote.allowed_keys.len()
-                );
+                )?;
             } else {
-                eprintln!("enabled but no key generated (run `nsh remote pair`)");
+                writeln!(out, "enabled but no key generated (run `nsh remote pair`)")?;
             }
         } else {
-            eprintln!("disabled");
+            writeln!(out, "disabled")?;
         }
 
-        // 13. Memory health section
+        // 12. Memory health section
         let mem_health = self.build_memory_health_section();
-        eprint!("{mem_health}");
+        write!(out, "{mem_health}")?;
 
-        eprintln!("\nnsh doctor: done");
-
-        Ok(())
+        Ok(DoctorReport { text: out, failed })
     }
 
     pub(crate) fn build_memory_health_section(&self) -> String {

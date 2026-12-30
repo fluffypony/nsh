@@ -45,6 +45,7 @@ pub(super) fn handle_doctor_command(
     }
 
     let config = crate::config::Config::load().unwrap_or_default();
+    eprintln!("nsh doctor: checking system health...\n");
     let global_running = crate::daemon_client::is_global_daemon_running();
     eprintln!(
         "  Global daemon: {}",
@@ -64,20 +65,43 @@ pub(super) fn handle_doctor_command(
         ),
         Err(_) => eprintln!("unknown (not in an nsh-wrapped shell)"),
     }
+    // Not a check for the daemon: a key that the shell exports may be missing in its environment.
+    let provider = &config.provider.default;
+    eprint!("  API key ({provider})... ");
+    let auth = config.provider.auth(provider);
+    match auth.map(|auth| auth.resolve_api_key(provider)) {
+        Some(Ok(_)) => eprintln!("OK"),
+        _ if provider == "ollama" => eprintln!("not needed"),
+        Some(Err(error)) => eprintln!("MISSING: {error}"),
+        None => eprintln!("no auth configured"),
+    }
     let retention = prune_days.unwrap_or(config.context.retention_days);
     let request = crate::daemon::DaemonRequest::RunDoctor {
         retention_days: retention,
         no_prune,
         no_vacuum,
     };
+    let mut failed = false;
     match super::daemon_runtime::send_to_global_or_fallback(&request) {
-        Ok(crate::daemon::DaemonResponse::Error { message }) => anyhow::bail!(message),
-        Ok(_) => {}
+        Ok(response) => match response.into_optional_payload::<crate::db::DoctorReport>()? {
+            Some(report) => {
+                eprint!("{}", report.text);
+                failed = report.failed;
+            }
+            None => eprintln!(
+                "  Database checks... done by an older daemon that does not say what it found \
+                 (run `nsh restart`, then `nsh doctor`)"
+            ),
+        },
         Err(error) => {
             eprintln!("  Database maintenance skipped (daemon unavailable: {error})");
         }
     }
     cleanup_staged_updates();
+    if failed {
+        anyhow::bail!("some checks failed, see above");
+    }
+    eprintln!("\nnsh doctor: done");
     Ok(())
 }
 

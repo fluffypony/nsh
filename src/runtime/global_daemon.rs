@@ -1811,9 +1811,10 @@ fn try_execute_write(
             no_vacuum,
         } => {
             let config = crate::config::Config::load().unwrap_or_default();
-            db.run_doctor(retention_days, no_prune, no_vacuum, &config)
+            let report = db
+                .run_doctor(retention_days, no_prune, no_vacuum, &config)
                 .context("failed to run doctor checks")?;
-            Ok(DaemonResponse::ok())
+            Ok(DaemonResponse::ok_with_payload(report))
         }
         other => {
             let _ = other;
@@ -3210,6 +3211,7 @@ fn handle_global_connection(
         return;
     }
 
+    let reply_timeout = request.reply_timeout();
     let is_write = is_write_request(&request);
     let send_result = if is_write {
         write_tx
@@ -3235,7 +3237,7 @@ fn handle_global_connection(
         return;
     }
 
-    match reply_rx.recv_timeout(Duration::from_secs(30)) {
+    match reply_rx.recv_timeout(reply_timeout) {
         Ok(resp) => {
             log_daemon("server.connection.response", &format!("{resp:?}"));
             if let Err(e) = write_response(&stream, &resp) {
@@ -3433,6 +3435,45 @@ fn write_response(
 ) -> std::io::Result<()> {
     let mut w = std::io::BufWriter::with_capacity(256 * 1024, stream);
     nsh_proto::sync_framing::write_message(&mut w, resp)
+}
+
+#[cfg(all(test, unix))]
+mod tests_replies {
+    use super::{MemoryQueueGuards, MemoryTaskTracker, execute_write};
+    use crate::daemon::DaemonRequest;
+    use crate::test_support::EnvVarGuard;
+
+    #[test]
+    #[serial_test::serial]
+    fn doctor_reply_carries_the_report() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        std::fs::create_dir(home.path().join(".nsh")).unwrap();
+        std::fs::write(home.path().join(".nsh/config.toml"), "[provider\n").unwrap();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let memory = crate::memory::MemorySystem::open_in_memory().unwrap();
+        let (memory_tx, _memory_rx) = std::sync::mpsc::channel();
+
+        let response = execute_write(
+            &db,
+            DaemonRequest::RunDoctor {
+                retention_days: 30,
+                no_prune: true,
+                no_vacuum: true,
+            },
+            &memory,
+            &MemoryTaskTracker::default(),
+            &memory_tx,
+            &MemoryQueueGuards::new(),
+            &mut std::collections::HashMap::new(),
+        );
+
+        let report: serde_json::Value = response.into_payload().expect("a report");
+        let text = report["text"].as_str().unwrap();
+        assert!(text.contains("Config file... PARSE ERROR"), "{text}");
+        assert!(text.contains("Integrity check... ok"), "{text}");
+        assert_eq!(report["failed"], true);
+    }
 }
 
 #[cfg(all(test, unix))]

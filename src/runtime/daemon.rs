@@ -487,6 +487,19 @@ pub struct MemoryTelemetryPayload {
     pub last_reflection_at: String,
 }
 
+#[cfg(unix)]
+impl DaemonRequest {
+    /// How long the daemon and its client wait for the answer to this request.
+    pub fn reply_timeout(&self) -> std::time::Duration {
+        let seconds = match self {
+            // Reads all of a database that can hold gigabytes.
+            Self::RunDoctor { .. } => 60 * 60,
+            _ => 30,
+        };
+        std::time::Duration::from_secs(seconds)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", content = "c", rename_all = "snake_case")]
 pub enum DaemonResponse {
