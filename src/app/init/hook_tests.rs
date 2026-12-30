@@ -597,6 +597,19 @@ fn zsh_stays_in_its_session_after_a_reload() {
 }
 
 #[test]
+fn zsh_looks_for_new_hooks() {
+    for program in installed("zsh") {
+        let mut shell = Shell::open(&program, "", "");
+        std::fs::write(shell.path("hash"), "new").unwrap();
+        assert!(
+            shell.line("true").contains("hooks reloaded"),
+            "{}",
+            shell.screen()
+        );
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));

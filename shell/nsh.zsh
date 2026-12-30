@@ -454,6 +454,7 @@ alias '?!'='noglob nsh_query_private'
 
 # Hook installation (idempotent: remove then add)
 autoload -Uz add-zsh-hook
+zmodload zsh/datetime 2>/dev/null # for EPOCHSECONDS
 __nsh_install_accept_line_widget
 add-zsh-hook -d preexec __nsh_preexec 2>/dev/null
 add-zsh-hook -d precmd __nsh_run_deferred 2>/dev/null
