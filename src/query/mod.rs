@@ -887,6 +887,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         };
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        let mut done_calls: Vec<(String, String)> = Vec::new();
 
         for block in &response.content {
             if let ContentBlock::ToolUse { id, name, input } = block {
@@ -1064,11 +1065,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         push_outcome_tool_result(&mut tool_results, id.clone(), name, result, boundary, config);
                     }
                     "done" => {
-                        has_terminal_tool = true;
                         let result = input["result"].as_str().unwrap_or("Task completed.");
-                        let th = crate::tui::theme::current_theme();
-                        eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
-                        tool_results.log(id, false);
+                        done_calls.push((id.clone(), result.to_string()));
                     }
 
                     "ask_user" => {
@@ -1286,11 +1284,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     }
                 }
             }
-        }
-
-        if has_terminal_tool {
-            loop_state.flush_deferred_chat_renders(session)?;
-            return Ok(());
         }
 
         if loop_state.abort_tool_loop {
@@ -1591,6 +1584,31 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     is_error,
                 });
             }
+        }
+
+        if has_terminal_tool {
+            loop_state.flush_deferred_chat_renders(session)?;
+            return Ok(());
+        }
+
+        // The model must see an answer of the user or a failure before it is done.
+        let more_to_do = !ask_user_calls.is_empty()
+            || tool_results
+                .blocks
+                .iter()
+                .any(|result| matches!(result, ContentBlock::ToolResult { is_error: true, .. }));
+        if !more_to_do && let Some((_, result)) = done_calls.last() {
+            for (id, _) in &done_calls {
+                tool_results.log(id, false);
+            }
+            loop_state.flush_deferred_chat_renders(session)?;
+            let th = crate::tui::theme::current_theme();
+            eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
+            return Ok(());
+        }
+        for (id, _) in done_calls {
+            let note = "Not done yet: read the results of the other calls first.";
+            push_wrapped_tool_result(&mut tool_results, id, "done", note, true, boundary);
         }
 
         // Execute ask_user sequentially
@@ -2451,6 +2469,36 @@ mod query_loop_tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["max_tokens"], 8192);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn calls_sent_with_done_run_before_the_query_ends() {
+        let done = ("done", r#"{"result":"ok"}"#);
+        let fact = json!({
+            "name": "staging",
+            "category": "project",
+            "summary": "in eu-west-1",
+            "search_keywords": "staging region",
+        });
+        let fact = json!({"memory_type": "semantic", "data": fact}).to_string();
+        let store = ("store_memory", fact.as_str());
+        let db = test_db();
+        let (result, requests) =
+            run_script(&db, vec![reply("", &[store, done], "tool_calls")]).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(db.list_all_semantic().unwrap().len(), 1);
+
+        // A failed call goes back to the model, with one result for each call.
+        let bad = ("read_file", r#"{"path":"/nope/none.txt"}"#);
+        let replies = vec![
+            reply("", &[bad, done], "tool_calls"),
+            reply("", &[done], "tool_calls"),
+        ];
+        let (result, requests) = run_script(&test_db(), replies).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 2);
+        check_history(&requests[1]);
     }
 }
 
