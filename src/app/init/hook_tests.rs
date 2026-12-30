@@ -576,6 +576,28 @@ fn bash_redacts_only_the_command_after_redact_next() {
     }
 }
 
+// A slow terminal takes the output of a command when the file is already gone.
+#[test]
+fn hidden_output_is_between_two_marks() {
+    for program in ["zsh", "bash", "fish", "pwsh"].into_iter().flat_map(installed) {
+        let mut shell = Shell::open(&program, "", "");
+        // The shells show these lines too, but only the programs print the words
+        for line in ["nsh redact-next", "sh -c 'echo hid$@den'", "sh -c 'echo sho$@wn'"] {
+            shell.line(line);
+        }
+        let output = String::from_utf8_lossy(&shell.output);
+        let parts: Vec<&str> = output.split(";nsh=").collect();
+        let [before, hidden, after] = parts[..] else {
+            panic!("{}: {output:?}", program.display());
+        };
+        assert!(!before.contains("hidden\r\n"), "{}: {before:?}", program.display());
+        assert!(hidden.starts_with("hidden\x07"), "{}: {hidden:?}", program.display());
+        assert!(hidden.contains("hidden\r\n"), "{}: {hidden:?}", program.display());
+        assert!(after.starts_with("shown\x07"), "{}: {after:?}", program.display());
+        assert!(after.contains("shown\r\n"), "{}: {after:?}", program.display());
+    }
+}
+
 #[test]
 fn powershell_redacts_only_the_command_after_redact_next() {
     let is_active = "if (Test-Path ~/.nsh/redact_active_test) { 'act' + 'ive' }";

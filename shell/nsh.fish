@@ -132,6 +132,8 @@ function __nsh_preexec --on-event fish_preexec
     if test -f $redact_next
         command rm -f $redact_next
         command touch "$HOME/.nsh/redact_active_$NSH_SESSION_ID"
+        # The output also needs a mark, because a slow terminal can take it after the command has ended
+        printf '\033]133;C;nsh=hidden\007'
     end
 end
 
@@ -157,7 +159,11 @@ function __nsh_postexec --on-event fish_postexec
     end
 
     # Remove redact_active flag
-    command rm -f "$HOME/.nsh/redact_active_$NSH_SESSION_ID" 2>/dev/null
+    set -l redact_active "$HOME/.nsh/redact_active_$NSH_SESSION_ID"
+    if test -e $redact_active
+        command rm -f $redact_active
+        printf '\033]133;A;nsh=shown\007'
+    end
 
     # Synchronous CWD persist — atomic tmp+mv, no subprocess
     if set -q NSH_TTY

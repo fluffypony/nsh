@@ -182,7 +182,7 @@ pub(crate) fn show_secrets(
         return Ok(format!("No stored secret matches \"{caption_query}\"."));
     }
 
-    pause_terminal_capture().context("Cannot show the secret")?;
+    pause_terminal_capture(terminal).context("Cannot show the secret")?;
     let mut report = String::from("You do not get the values of these secrets:\n");
     for secret in secrets {
         let outcome = match secret.secret_value {
@@ -199,11 +199,13 @@ pub(crate) fn show_secrets(
 }
 
 /// The wrapper keeps what the terminal shows, and the next prompt quotes it. It skips everything
-/// while this file exists; the shell removes the file when the query ends.
-fn pause_terminal_capture() -> std::io::Result<()> {
+/// while this file exists; the shell removes the file when the query ends. A slow terminal can
+/// take the output later than that, so there is a mark in the output as well.
+fn pause_terminal_capture(terminal: &mut dyn std::io::Write) -> std::io::Result<()> {
     if let Ok(session) = std::env::var("NSH_SESSION_ID") {
         let flag = format!("redact_active_{session}");
         std::fs::write(crate::config::Config::nsh_dir().join(flag), "")?;
+        terminal.write_all(b"\x1b]133;C;nsh=hidden\x07")?;
     }
     Ok(())
 }

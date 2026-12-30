@@ -1161,8 +1161,10 @@ mod tests {
         handle.join().expect("join daemon thread");
 
         let terminal = String::from_utf8(terminal).unwrap();
-        assert!(terminal.contains("production api key"), "{terminal}");
-        assert!(terminal.contains("S3CR3T-value-42"), "{terminal}");
+        // Otherwise the wrapper keeps the value, and the next prompt quotes it.
+        let hidden = terminal.strip_prefix("\x1b]133;C;nsh=hidden\x07").unwrap();
+        assert!(hidden.contains("production api key"), "{terminal}");
+        assert!(hidden.contains("S3CR3T-value-42"), "{terminal}");
         assert!(for_model.contains("production api key"), "{for_model}");
         assert!(!for_model.contains("S3CR3T"), "{for_model}");
 
@@ -1170,7 +1172,6 @@ mod tests {
         let log = std::fs::read_to_string(nsh_dir.join("debug/daemon.log")).unwrap();
         assert!(log.contains("client.send_to_global.response"), "{log}");
         assert!(!log.contains("S3CR3T"), "{log}");
-        // Otherwise the wrapper keeps the value, and the next prompt quotes it.
         assert!(nsh_dir.join("redact_active_caller-sess").exists());
     }
 

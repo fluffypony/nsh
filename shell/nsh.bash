@@ -277,6 +277,8 @@ __nsh_prompt_ready() {
     if [[ -f "$redact_next" ]]; then
         command touch "$HOME/.nsh/redact_active_${NSH_SESSION_ID}"
         command rm -f "$redact_next"
+        # The output also needs a mark, because a slow terminal can take it after the command has ended
+        printf '\033]133;A;nsh=hidden\007'
     fi
     __nsh_at_prompt=1
     return "$1"
@@ -318,8 +320,10 @@ __nsh_prompt_command() {
     fi
 
     # Remove redact_active flag, once a command has run
-    if [[ -z "$__nsh_at_prompt" || -n "$cmd" ]]; then
-        command rm -f "$HOME/.nsh/redact_active_${NSH_SESSION_ID}" 2>/dev/null
+    local redact_active="$HOME/.nsh/redact_active_${NSH_SESSION_ID}"
+    if [[ -e "$redact_active" && ( -z "$__nsh_at_prompt" || -n "$cmd" ) ]]; then
+        command rm -f "$redact_active"
+        printf '\033]133;A;nsh=shown\007'
     fi
     __nsh_at_prompt="-"
     # A late answer to the prefill request must not change this prompt's line

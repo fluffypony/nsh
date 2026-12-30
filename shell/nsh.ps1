@@ -71,7 +71,11 @@ function global:prompt {
             $global:NshLastHistoryId = $h.Id
             nsh daemon-send record --session "$env:NSH_SESSION_ID" --command "$($h.CommandLine)" --cwd "$pwd" --exit-code $ec --started-at "$([DateTime]::UtcNow.ToString('o'))" --tty "$env:NSH_TTY" --pid $PID --shell "pwsh" 2>$null
             # Remove redact_active flag, once a command has run
-            Remove-Item (Join-Path $global:NshDir "redact_active_$env:NSH_SESSION_ID") -Force -ErrorAction Ignore
+            $redactActive = Join-Path $global:NshDir "redact_active_$env:NSH_SESSION_ID"
+            if (Test-Path $redactActive) {
+                Remove-Item $redactActive -Force -ErrorAction Ignore
+                [Console]::Write("`e]133;A;nsh=shown`a")
+            }
         }
     } catch {}
 
@@ -109,6 +113,8 @@ function global:prompt {
     $redactNext = Join-Path $global:NshDir "redact_next_$env:NSH_SESSION_ID"
     if (Test-Path $redactNext) {
         Move-Item $redactNext (Join-Path $global:NshDir "redact_active_$env:NSH_SESSION_ID") -Force -ErrorAction Ignore
+        # The output also needs a mark, because a slow terminal can take it after the command has ended
+        [Console]::Write("`e]133;A;nsh=hidden`a")
     }
 
     # --- Update notifications ---

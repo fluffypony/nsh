@@ -1004,7 +1004,7 @@ pub fn pump_loop(
     }
 
     let scrollback_path = nsh_dir.join(format!("scrollback_{session_id}"));
-    let redact_active_path = nsh_dir.join(format!("redact_active_{session_id}"));
+    let mut redaction = Redaction::new(nsh_dir.join(format!("redact_active_{session_id}")));
 
     // Set PTY master to non-blocking to prevent deadlock:
     // Without this, write_all to pty_master can block when the PTY buffer is full,
@@ -1046,6 +1046,9 @@ pub fn pump_loop(
             }
         }
 
+        // Ctrl-C in the hooks can prevent the second mark. Then the hidden output ends when the
+        // flag is gone and no output waits any more
+        let unmarked = redaction.marked && !redaction.flag.exists();
         let idle = last_activity.elapsed() > Duration::from_secs(5);
         let timeout_ns = match reads_left {
             Some(_) => 0,
@@ -1091,7 +1094,10 @@ pub fn pump_loop(
 
         match poll(&mut poll_fds, Some(&timeout)) {
             Ok(0) if reads_left.is_some() => break,
-            Ok(0) => shell_check = Instant::now(),
+            Ok(0) => {
+                shell_check = Instant::now();
+                redaction.marked &= !unmarked;
+            }
             Ok(_) => {
                 if handle_io(
                     &poll_fds[0],
@@ -1105,7 +1111,7 @@ pub fn pump_loop(
                     &mut last_activity,
                     &mut last_flush,
                     &scrollback_path,
-                    &redact_active_path,
+                    &mut redaction,
                     &mut pending_pty_write,
                 ) {
                     break;
@@ -1167,6 +1173,42 @@ pub fn pump_loop(
     code
 }
 
+/// Keeps the output of a command that the user hides (`nsh redact-next`) out of the capture.
+#[cfg(unix)]
+struct Redaction {
+    /// Exists while a hidden command runs.
+    flag: std::path::PathBuf,
+    /// Whether the output is between the marks that the hooks print before and after a hidden
+    /// command. With a slow terminal it comes here when the flag is already gone.
+    marked: bool,
+    /// The last output, because a mark can come in two parts.
+    tail: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl Redaction {
+    fn new(flag: std::path::PathBuf) -> Self {
+        Self { flag, marked: false, tail: Vec::new() }
+    }
+
+    fn pass_visible(&mut self, output: &[u8], mut pass: impl FnMut(&[u8])) {
+        let flagged = self.flag.exists();
+        for piece in output.split_inclusive(|&byte| byte == 0x07) {
+            if !flagged && !self.marked {
+                pass(piece);
+            }
+            self.tail.extend_from_slice(piece);
+            if self.tail.ends_with(b";nsh=hidden\x07") {
+                self.marked = true;
+            } else if self.tail.ends_with(b";nsh=shown\x07") {
+                self.marked = false;
+            }
+            let old = self.tail.len().saturating_sub(16);
+            self.tail.drain(..old);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(unix)]
 fn handle_io(
@@ -1181,7 +1223,7 @@ fn handle_io(
     last_activity: &mut Instant,
     last_flush: &mut Instant,
     scrollback_path: &std::path::Path,
-    redact_active_path: &std::path::Path,
+    redaction: &mut Redaction,
     pending_pty_write: &mut Vec<u8>,
 ) -> bool {
     use rustix::event::PollFlags;
@@ -1240,9 +1282,8 @@ fn handle_io(
                 remote_state.broadcast(&buf[..n]);
 
                 *last_activity = Instant::now();
-                let redacting = redact_active_path.exists();
-                if !redacting && let Ok(mut eng) = capture.lock() {
-                    eng.process(&buf[..n]);
+                if let Ok(mut eng) = capture.lock() {
+                    redaction.pass_visible(&buf[..n], |output| eng.process(output));
                     if last_flush.elapsed() >= Duration::from_secs(2) {
                         let text = eng.get_lines(1000);
                         let tmp = scrollback_path.with_extension("tmp");
@@ -1960,6 +2001,27 @@ mod tests {
         assert_eq!(stored(&mut eng), expected(&numbered(1..=5)));
     }
 
+    #[test]
+    fn hidden_output_stays_hidden_when_the_terminal_is_slow() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("redact_active_test");
+        let output: &[u8] = b"$ env\r\n\x1b]133;C;nsh=hidden\x07TOKEN=1\r\n\x07\x1b]133;D;0\x07PATH=2\r\n\
+            \x1b]133;A;nsh=shown\x07$ ls\r\n";
+        for size in 1..=output.len() {
+            let mut redaction = Redaction::new(flag.clone());
+            let mut kept = Vec::new();
+            for read in output.chunks(size) {
+                redaction.pass_visible(read, |output| kept.extend_from_slice(output));
+            }
+            let kept = String::from_utf8(kept).unwrap();
+            assert_eq!(kept, "$ env\r\n\x1b]133;C;nsh=hidden\x07$ ls\r\n", "{size}");
+        }
+
+        std::fs::write(&flag, "").unwrap();
+        let mut redaction = Redaction::new(flag);
+        redaction.pass_visible(b"without marks", |_| panic!("the flag exists"));
+    }
+
     // Such a display starts over at the top of the screen, with or without clearing it.
     #[test]
     fn a_progress_display_at_the_top_of_the_screen_is_captured_once() {
@@ -2126,7 +2188,7 @@ mod tests {
             &mut Instant::now(),
             &mut Instant::now(),
             no_file,
-            no_file,
+            &mut Redaction::new(no_file.into()),
             &mut Vec::new(),
         );
         let mut shown = String::new();
