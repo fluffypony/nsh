@@ -81,7 +81,7 @@ if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
 }
 
 if (Test-Path $PROFILE) {
-    $initLine = 'if (Get-Command nsh -ErrorAction SilentlyContinue) { Invoke-Expression (nsh init powershell) }'
+    $initLine = 'if (Get-Command nsh -ErrorAction SilentlyContinue) { Invoke-Expression ((nsh init powershell) | Out-String) }'
     if (-not (Select-String -Path $PROFILE -Pattern "nsh init powershell" -Quiet)) {
         Add-Content -Path $PROFILE -Value "`n$initLine"
     }
