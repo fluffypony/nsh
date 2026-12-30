@@ -61,7 +61,10 @@ pub fn resolve_openai_compat_config(
                 .ok_or_else(|| anyhow::anyhow!("Gemini not configured"))?;
             OpenAICompatProviderConfig {
                 api_key: auth.resolve_api_key("gemini")?,
-                base_url: GEMINI_BASE_URL.into(),
+                base_url: auth
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| GEMINI_BASE_URL.into()),
                 strip_provider_prefix: false,
                 fallback_model: None,
                 extra_headers: vec![],
@@ -178,6 +181,22 @@ mod tests {
         let resolved =
             resolve_openai_compat_config("unknown-provider", &cfg).expect("resolve should succeed");
         assert!(resolved.is_none());
+    }
+
+    #[test]
+    fn gemini_uses_the_configured_base_url() {
+        let resolve = |base_url: Option<&str>| {
+            let mut config = crate::config::Config::default();
+            config.provider.gemini = Some(crate::config::ProviderAuth {
+                api_key: Some("key".into()),
+                api_key_cmd: None,
+                base_url: base_url.map(Into::into),
+            });
+            let resolved = resolve_openai_compat_config("gemini", &cfg_from(config));
+            resolved.unwrap().unwrap().base_url
+        };
+        assert_eq!(resolve(Some("http://proxy/v1")), "http://proxy/v1");
+        assert_eq!(resolve(None), GEMINI_BASE_URL);
     }
 
     #[test]
