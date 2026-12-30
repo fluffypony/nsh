@@ -8619,3 +8619,124 @@ use rusqlite::params;
         let inserted = db.backfill_command_entities_if_needed().unwrap();
         assert!(inserted >= 1);
     }
+
+    /// Changes whenever another connection writes to the database, and whenever a table is
+    /// dropped or created.
+    fn change_counters(watcher: &Connection) -> (i64, i64) {
+        let pragma = |sql: &str| watcher.query_row(sql, [], |row| row.get(0)).unwrap();
+        (pragma("PRAGMA data_version"), pragma("PRAGMA schema_version"))
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn test_second_open_does_not_rebuild_search_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nsh.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            init_db(&conn, 10000).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sessions (id, tty, shell, pid, started_at)
+                 VALUES ('s1', '', 'zsh', 1, '2025-01-01T00:00:00Z');
+                 INSERT INTO commands (session_id, command, output, started_at)
+                 VALUES ('s1', 'cargo build', 'Finished', '2025-01-01T00:00:00Z');
+                 INSERT INTO episodic_memory (id, event_type, summary)
+                 VALUES ('ep_1', 'command_execution', 'ran cargo build');",
+            )
+            .unwrap();
+        }
+        let watcher = Connection::open(&path).unwrap();
+        let stored_as: String = watcher
+            .query_row(
+                "SELECT typeof(value) || value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_as, format!("text{SCHEMA_VERSION}"));
+        let before = change_counters(&watcher);
+
+        let conn = Connection::open(&path).unwrap();
+        init_db(&conn, 10000).unwrap();
+        crate::memory::schema::create_memory_tables(&conn).unwrap();
+
+        assert_eq!(change_counters(&watcher), before);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM commands_fts WHERE commands_fts MATCH 'finished'"),
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM episodic_memory_fts WHERE episodic_memory_fts MATCH 'cargo'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn test_version_2_database_migrates_once_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nsh.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY, tty TEXT NOT NULL, shell TEXT NOT NULL,
+                     pid INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, hostname TEXT,
+                     username TEXT, last_heartbeat TEXT);
+                 CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     session_id TEXT NOT NULL REFERENCES sessions(id), command TEXT NOT NULL,
+                     cwd TEXT, exit_code INTEGER, started_at TEXT NOT NULL, duration_ms INTEGER,
+                     output TEXT);
+                 CREATE VIRTUAL TABLE commands_fts USING fts5(command, output, cwd,
+                     content='commands', content_rowid='id', tokenize='porter unicode61');
+                 CREATE TRIGGER commands_ai AFTER INSERT ON commands BEGIN
+                     INSERT INTO commands_fts(rowid, command, output, cwd)
+                     VALUES (new.id, new.command, new.output, new.cwd);
+                 END;
+                 CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     session_id TEXT NOT NULL REFERENCES sessions(id), query TEXT NOT NULL,
+                     response_type TEXT NOT NULL, response TEXT NOT NULL, explanation TEXT,
+                     executed INTEGER DEFAULT 0, pending INTEGER DEFAULT 0,
+                     created_at TEXT NOT NULL);
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO meta VALUES ('schema_version', 2);
+                 INSERT INTO sessions (id, tty, shell, pid, started_at)
+                 VALUES ('s1', '', 'zsh', 1, '2025-01-01T00:00:00Z');
+                 INSERT INTO commands (session_id, command, output, started_at)
+                 VALUES ('s1', 'cargo build', 'Finished', '2025-01-01T00:00:00Z');
+                 INSERT INTO conversations (session_id, query, response_type, response, created_at)
+                 VALUES ('s1', 'how?', 'chat', 'so', '2025-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let conn = Connection::open(&path).unwrap();
+        init_db(&conn, 10000).unwrap();
+        assert_eq!(
+            count(&conn, "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version'"),
+            i64::from(SCHEMA_VERSION)
+        );
+        // Both statements need a column that version 2 did not have.
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM commands_fts f JOIN commands c ON c.id = f.rowid
+                 WHERE commands_fts MATCH 'finished' AND c.summary IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM conversations WHERE result_exit_code IS NULL"),
+            1
+        );
+
+        let before = change_counters(&conn);
+        let second = Connection::open(&path).unwrap();
+        init_db(&second, 10000).unwrap();
+        assert_eq!(change_counters(&conn), before);
+    }

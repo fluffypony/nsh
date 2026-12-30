@@ -140,6 +140,14 @@ pub fn create_memory_tables(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn create_fts_tables(conn: &Connection) -> rusqlite::Result<()> {
+    let existing: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE name IN ('episodic_memory_fts', 'semantic_memory_fts', 'procedural_memory_fts',
+                        'resource_memory_fts', 'knowledge_vault_fts')",
+        [],
+        |row| row.get(0),
+    )?;
+
     conn.execute_batch(
         "
         -- Episodic FTS5
@@ -279,6 +287,12 @@ fn create_fts_tables(conn: &Connection) -> rusqlite::Result<()> {
         END;
         ",
     )?;
+
+    // The triggers keep existing indexes current, and a rebuild on every open
+    // would only block other writers.
+    if existing == 5 {
+        return Ok(());
+    }
 
     // Rebuild FTS5 indexes to capture any pre-existing rows that
     // were inserted before triggers existed (e.g., migration path).

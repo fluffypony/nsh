@@ -1,6 +1,9 @@
 use rusqlite::{Connection, params};
 
 pub(crate) const SCHEMA_VERSION: i32 = 6;
+// meta.value is TEXT, which rusqlite does not read as an integer, hence the CAST.
+const READ_SCHEMA_VERSION_SQL: &str = "SELECT CAST(COALESCE(\
+     (SELECT value FROM meta WHERE key = 'schema_version'), '0') AS INTEGER)";
 pub(crate) const COMMAND_ENTITY_BACKFILL_MAX_ID_KEY: &str = "command_entities_backfilled_max_id_v1";
 pub const IMPORT_SESSION_PREFIX: &str = "imported_";
 // Must stay in sync with IMPORT_SESSION_PREFIX above
@@ -174,7 +177,7 @@ pub fn init_db(conn: &Connection, busy_timeout_ms: u64) -> rusqlite::Result<()> 
     // Read version WITHOUT a transaction (plain read, no lock needed in WAL mode)
     let current_version: i32 = conn
         .query_row(
-            "SELECT COALESCE((SELECT value FROM meta WHERE key='schema_version'), '0')",
+            READ_SCHEMA_VERSION_SQL,
             [],
             |row| row.get(0),
         )
@@ -205,7 +208,7 @@ pub fn init_db(conn: &Connection, busy_timeout_ms: u64) -> rusqlite::Result<()> 
         // Re-check inside the transaction (another process may have migrated)
         let recheck: i32 = conn
             .query_row(
-                "SELECT COALESCE((SELECT value FROM meta WHERE key='schema_version'), '0')",
+                READ_SCHEMA_VERSION_SQL,
                 [],
                 |row| row.get(0),
             )
@@ -320,9 +323,10 @@ pub fn init_db(conn: &Connection, busy_timeout_ms: u64) -> rusqlite::Result<()> 
         // _lock_file drops here, releasing the flock
     } else {
         // Schema current — just validate FTS5 index integrity
-        if let Err(e) = conn.execute(
+        if let Err(e) = conn.query_row(
             "SELECT count(*) FROM commands_fts WHERE commands_fts MATCH 'test'",
             [],
+            |_| Ok(()),
         ) {
             tracing::warn!("FTS5 index may be corrupt, rebuilding: {e}");
             conn.execute_batch("INSERT INTO commands_fts(commands_fts) VALUES('rebuild')")?;
