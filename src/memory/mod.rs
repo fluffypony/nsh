@@ -253,7 +253,9 @@ impl MemorySystem {
         self.maintenance().bootstrap_scan(llm).await
     }
 
+    /// Also forgets the commands that still wait for the model.
     pub fn clear_all(&self) -> anyhow::Result<()> {
+        self.ingestion_buffer.lock().unwrap().flush();
         let conn = self.db.lock().unwrap();
         store::access::MemoryStoreAccess::new(&conn).clear_all()
     }
@@ -398,7 +400,9 @@ mod tests {
         let mem = MemorySystem::open(test_config(), ":memory:".into()).unwrap();
         mem.update_core_block(CoreLabel::Human, CoreOp::Append, "test")
             .unwrap();
+        mem.record_event(ingestion::make_test_event("vim diary.txt", 0));
         mem.clear_all().unwrap();
+        assert!(mem.ingestion_buffer.lock().unwrap().is_empty());
         let blocks = mem.core_memory().unwrap();
         let human = blocks.iter().find(|b| b.label == CoreLabel::Human).unwrap();
         assert!(human.value.is_empty());
