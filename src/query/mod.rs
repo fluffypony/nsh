@@ -543,9 +543,17 @@ async fn initialize_query_session<'a>(
     let mut messages = Vec::new();
 
     // Conversation history from this session
-    for exchange in &ctx.history.conversation_history {
+    let exchanges = &ctx.history.conversation_history;
+    for (index, exchange) in exchanges.iter().enumerate() {
         let tool_id = uuid::Uuid::new_v4().to_string();
-        messages.push(exchange.to_user_message());
+        let mut question = exchange.to_user_message();
+        // The next question is mostly about the newest file, so only that one stays whole
+        if index + 1 < exchanges.len()
+            && let [ContentBlock::Text { text }] = question.content.as_mut_slice()
+        {
+            *text = crate::util::shorten_piped_input(text, 2000);
+        }
+        messages.push(question);
         messages.push(exchange.to_assistant_message(&tool_id));
         let mut tool_msg = exchange.to_tool_result_message(&tool_id);
         for block in &mut tool_msg.content {

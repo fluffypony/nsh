@@ -1721,7 +1721,7 @@ fn test_build_xml_context_conversation_history_multiple_exchanges() {
             created_at: None,
         },
         ConversationExchange {
-            query: "what is my IP?".into(),
+            query: crate::util::with_piped_input(&"log line ".repeat(400), "what is my IP?"),
             response_type: "answer".into(),
             response: "Use curl ifconfig.me".into(),
             explanation: None,
@@ -1734,6 +1734,8 @@ fn test_build_xml_context_conversation_history_multiple_exchanges() {
     assert!(xml.contains("<context>"));
     assert!(xml.contains("</context>"));
     assert!(xml.contains("os=\"macOS 15.0\""));
+    assert!(xml.contains("how do I list files?") && xml.contains("what is my IP?"));
+    assert!(xml.matches("log line").count() < 60);
 }
 
 #[test]

@@ -467,10 +467,11 @@ pub fn build_xml_context(ctx: &QueryContext, config: &Config) -> String {
                 &crate::redact::redact_secrets(&exchange.response, &config.redaction),
                 500,
             );
+            let query = crate::redact::redact_secrets(&exchange.query, &config.redaction);
             xml.push_str(&format!(
                 "    <exchange type=\"{}\"{ts_attr}{result_attr}>\n      <user_query>{}</user_query>\n      <assistant_response>{}</assistant_response>\n    </exchange>\n",
                 xml_escape(exchange.response_type.as_str()),
-                xml_escape(&crate::redact::redact_secrets(&exchange.query, &config.redaction)),
+                xml_escape(&crate::util::shorten_piped_input(&query, 500)),
                 xml_escape(&response_preview),
             ));
         }
