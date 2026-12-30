@@ -61,11 +61,13 @@ pub fn copy_winsize(from: BorrowedFd, to: BorrowedFd) -> anyhow::Result<()> {
 /// buffer. This is the `nsh wrap` entrypoint.
 pub fn run_wrapped_shell(
     shell: &str,
+    login: bool,
     wrap_config: &crate::shim::ShimWrapConfig,
     parent_bootstrap: Option<fn()>,
 ) -> anyhow::Result<()> {
     if std::env::var("NSH_PTY_ACTIVE").is_ok() {
-        let err = exec::execvp(shell, &[shell, "-l"]);
+        let args = [shell, "-l"];
+        let err = exec::execvp(shell, if login { &args } else { &args[..1] });
         anyhow::bail!("exec failed (already wrapped): {err}");
     }
 
@@ -152,7 +154,8 @@ pub fn run_wrapped_shell(
             "nsh: warning: could not determine original TTY; CWD tracking may use PTY slave path"
         );
     }
-    let argv0_cstr = std::ffi::CString::new(format!("-{basename}")).expect("valid shell name");
+    let argv0 = format!("{}{basename}", if login { "-" } else { "" });
+    let argv0_cstr = std::ffi::CString::new(argv0).expect("valid shell name");
     let shell_cstr =
         std::ffi::CString::new(shell_path.as_os_str().as_bytes()).expect("valid shell path");
     let exec_error = format!("nsh wrap error: cannot start the shell {shell}\n");
@@ -341,12 +344,13 @@ mod tests {
     #[ignore]
     fn the_wrapper_itself() {
         if let Ok(shell) = std::env::var("NSH_TEST_SHELL") {
-            run_wrapped_shell(&shell, &crate::shim::ShimWrapConfig::default(), None).unwrap();
+            let args = ["nsh", "wrap", "--shell"].into_iter().chain(shell.split(' '));
+            crate::shim::run_wrap(args.map(String::from).collect());
         }
     }
 
-    /// Runs the wrapper in a terminal of its own and types `input`. Returns the exit code of
-    /// the wrapper and what the terminal showed.
+    /// Runs the wrapper in a terminal of its own and types `input`. Options can follow the
+    /// shell. Returns the exit code of the wrapper and what the terminal showed.
     fn wrapped(shell: &str, input: &str) -> (Option<i32>, String) {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         use std::time::{Duration, Instant};
@@ -397,6 +401,13 @@ mod tests {
         // The shell can be a bare name. What it left in the background does not matter
         let input = "(while echo tick; do :; done) & exit 3\n";
         assert_eq!(wrapped("sh", input).0, Some(3));
+    }
+
+    #[test]
+    fn the_shell_is_a_login_shell_unless_the_hooks_say_otherwise() {
+        let input = "case $0 in -sh) exit 5;; sh) exit 6;; *) exit 7;; esac\n";
+        assert_eq!(wrapped("/bin/sh", input).0, Some(5));
+        assert_eq!(wrapped("/bin/sh --no-login", input).0, Some(6));
     }
 
     #[test]

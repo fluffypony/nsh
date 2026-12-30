@@ -28,6 +28,7 @@ use windows_sys::Win32::{
 
 pub fn run_wrapped_shell(
     _shell: &str,
+    _login: bool,
     _wrap_config: &crate::shim::ShimWrapConfig,
     _parent_bootstrap: Option<fn()>,
 ) -> anyhow::Result<()> {
@@ -279,7 +280,7 @@ mod tests {
     #[test]
     #[cfg(not(windows))]
     fn run_wrapped_shell_returns_error_on_non_windows() {
-        let err = run_wrapped_shell("pwsh", &crate::shim::ShimWrapConfig::default(), None)
+        let err = run_wrapped_shell("pwsh", true, &crate::shim::ShimWrapConfig::default(), None)
             .expect_err("run_wrapped_shell should fail on non-windows");
         let text = err.to_string();
         assert!(text.contains("not supported"));

@@ -12,7 +12,7 @@ fn parse_wrap_shell(args: &[String]) -> Option<String> {
     args.iter()
         .position(|arg| arg == "wrap")
         .and_then(|index| args.get(index + 1))
-        .filter(|value| value.as_str() != "--shell" && !value.is_empty())
+        .filter(|value| !value.starts_with("--") && !value.is_empty())
         .cloned()
 }
 
@@ -42,10 +42,13 @@ pub fn run_wrap(args: Vec<String>) {
         .or_else(|| std::env::var("SHELL").ok())
         .unwrap_or_else(|| "/bin/sh".to_string());
 
+    // The hooks ask for the kind of shell that the user started, because a login bash does not
+    // read .bashrc
+    let login = !args.iter().any(|arg| arg == "--no-login");
     let wrap_config = ShimWrapConfig::from_env();
 
     if let Err(error) =
-        crate::pty::run_wrapped_shell(&shell, &wrap_config, parent_bootstrap(&wrap_config))
+        crate::pty::run_wrapped_shell(&shell, login, &wrap_config, parent_bootstrap(&wrap_config))
     {
         eprintln!("nsh wrap error: {error}");
         std::process::exit(1);
@@ -72,6 +75,12 @@ mod tests {
     fn parse_wrap_shell_falls_back_to_positional_value() {
         let args = vec!["nsh".to_string(), "wrap".to_string(), "fish".to_string()];
         assert_eq!(parse_wrap_shell(&args).as_deref(), Some("fish"));
+    }
+
+    #[test]
+    fn parse_wrap_shell_does_not_take_an_option_for_a_shell() {
+        let args = vec!["nsh".to_string(), "wrap".to_string(), "--no-login".to_string()];
+        assert_eq!(parse_wrap_shell(&args), None);
     }
 
     #[test]
