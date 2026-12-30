@@ -11,6 +11,8 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_MCP_BUFFER_SIZE: usize = 10 * 1024 * 1024;
 /// Ends the tool list of a server that always names a next page.
 const MAX_MCP_TOOL_PAGES: usize = 50;
+/// How long a server gets to stop after the end of its input, and again after SIGTERM.
+const MCP_STOP_TIME: Duration = Duration::from_millis(300);
 
 #[derive(Serialize)]
 struct JsonRpcRequest {
@@ -58,7 +60,7 @@ struct McpToolInfo {
 
 enum McpTransport {
     Stdio {
-        child: Child,
+        process: ServerProcess,
         stdin: tokio::process::ChildStdin,
         stdout: BufReader<tokio::process::ChildStdout>,
     },
@@ -68,6 +70,111 @@ enum McpTransport {
         session_id: Option<String>,
         headers: Vec<(String, String)>,
     },
+}
+
+/// A stdio server and everything it started. The command is often a wrapper such as npx, and
+/// killing only the wrapper leaves the server running, so each server has its own process group.
+struct ServerProcess(Child);
+
+/// The process groups of the running servers.
+#[cfg(unix)]
+static SERVER_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+impl ServerProcess {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let mut groups = {
+            static WATCH: std::sync::Once = std::sync::Once::new();
+            WATCH.call_once(watch_signals);
+            cmd.process_group(0);
+            // A signal that comes now waits for this lock, so it finds the new server too.
+            SERVER_GROUPS.lock().unwrap()
+        };
+        let child = cmd.kill_on_drop(true).spawn()?;
+        #[cfg(unix)]
+        groups.extend(child.id().map(|id| id as i32));
+        Ok(Self(child))
+    }
+
+    /// Stops the server in the order that the protocol gives: end of input, SIGTERM, SIGKILL.
+    async fn stop(
+        self,
+        stdin: tokio::process::ChildStdin,
+        mut stdout: BufReader<tokio::process::ChildStdout>,
+    ) {
+        drop(stdin);
+        // The output ends when the last process that holds it is gone.
+        let mut sink = tokio::io::sink();
+        let mut end = std::pin::pin!(tokio::io::copy(&mut stdout, &mut sink));
+        if tokio::time::timeout(MCP_STOP_TIME, &mut end).await.is_ok() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.signal_group(libc::SIGTERM);
+            let _ = tokio::time::timeout(MCP_STOP_TIME, &mut end).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, signal: i32) {
+        if let Some(id) = self.0.id() {
+            // SAFETY: nothing waited for the process yet, so its id still names its group.
+            unsafe { libc::killpg(id as i32, signal) };
+        }
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            self.signal_group(libc::SIGKILL);
+            let id = self.0.id().map(|id| id as i32);
+            SERVER_GROUPS
+                .lock()
+                .unwrap()
+                .retain(|group| Some(*group) != id);
+        }
+    }
+}
+
+/// The servers are not in the process group of the terminal, so a signal reaches only nsh.
+/// Passes Ctrl-C on to them, and kills them before a signal ends nsh.
+#[cfg(unix)]
+fn watch_signals() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    // nohup starts a program with SIGHUP ignored, and that must stay so.
+    let caught = [SIGHUP, SIGINT, SIGQUIT, SIGTERM]
+        .into_iter()
+        .filter(|signal| {
+            // SAFETY: without a new action, sigaction only fills in the current one.
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(*signal, std::ptr::null(), &mut current);
+                current.sa_sigaction != libc::SIG_IGN
+            }
+        });
+    let Ok(mut signals) = signal_hook::iterator::Signals::new(caught) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            let groups = SERVER_GROUPS.lock().unwrap();
+            let passed = if signal == SIGINT {
+                SIGINT
+            } else {
+                libc::SIGKILL
+            };
+            for group in groups.iter() {
+                // SAFETY: a server leaves the list before anything waits for it.
+                unsafe { libc::killpg(*group, passed) };
+            }
+            if signal != SIGINT {
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+            }
+        }
+    });
 }
 
 struct McpServer {
@@ -404,7 +511,7 @@ impl McpClient {
                     self.servers.insert(name.clone(), server);
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to start MCP server '{name}': {e}");
+                    eprintln!("\x1b[33m{}\x1b[0m", start_failure(name, e));
                 }
             }
         }
@@ -489,15 +596,14 @@ impl McpClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
 
-        let mut child = cmd.spawn().map_err(|e| {
-            anyhow::anyhow!("Failed to spawn MCP server '{name}' ({cmd_str}): {e}")
-        })?;
+        let mut process = ServerProcess::spawn(&mut cmd)
+            .map_err(|e| anyhow::anyhow!("Failed to spawn MCP server '{name}' ({cmd_str}): {e}"))?;
 
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stdin = process.0.stdin.take().unwrap();
+        let stdout = BufReader::new(process.0.stdout.take().unwrap());
 
         Ok(McpTransport::Stdio {
-            child,
+            process,
             stdin,
             stdout,
         })
@@ -657,15 +763,18 @@ impl McpClient {
     }
 
     pub async fn shutdown(&mut self) {
-        for (name, server) in &mut self.servers {
-            if let Err(e) = server.send_request("shutdown", None).await {
+        for (name, mut server) in self.servers.drain() {
+            if let McpTransport::Stdio {
+                process,
+                stdin,
+                stdout,
+            } = server.transport
+            {
+                process.stop(stdin, stdout).await;
+            } else if let Err(e) = server.send_request("shutdown", None).await {
                 tracing::debug!("MCP server '{name}' shutdown error: {e}");
             }
-            if let McpTransport::Stdio { ref mut child, .. } = server.transport {
-                let _ = child.kill().await;
-            }
         }
-        self.servers.clear();
     }
 }
 
@@ -675,21 +784,26 @@ impl Default for McpClient {
     }
 }
 
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        for server in self.servers.values_mut() {
-            if let McpTransport::Stdio { ref mut child, .. } = server.transport {
-                let _ = child.start_kill();
-            }
-        }
-    }
+/// One line for the user, who otherwise only sees that the tools of the server are missing.
+fn start_failure(name: &str, error: anyhow::Error) -> String {
+    let reason = match error.downcast::<reqwest::Error>() {
+        // The URL can hold a key.
+        Ok(error) => format!("{:#}", anyhow::Error::from(error.without_url())),
+        Err(error) => format!("{error:#}"),
+    };
+    let reason: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    format!("nsh: MCP server '{name}' did not start: {reason}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        call_http_tool, find_event_boundary, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-        McpClient, McpServer, McpToolInfo, McpTransport, MCP_PROTOCOL_VERSION,
+        call_http_tool, find_event_boundary, start_failure, JsonRpcNotification, JsonRpcRequest,
+        JsonRpcResponse, McpClient, McpServer, McpToolInfo, McpTransport, MCP_PROTOCOL_VERSION,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -936,6 +1050,65 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("406"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_process_of_a_stdio_server_outlives_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pids");
+        let start = format!("trap '' TERM; sleep 30 & echo $$ $! > '{}'", file.display());
+        let hangs = format!("{start}; wait");
+        let works = format!(
+            r#"{start}
+            read request
+            echo '{{"jsonrpc": "2.0", "id": 1, "result": {{}}}}'
+            read notification
+            read request
+            echo '{{"jsonrpc": "2.0", "id": 2, "result": {{"tools": [{{"name": "zones"}}]}}}}'
+            wait
+            "#
+        );
+
+        for (script, starts) in [(hangs, false), (works, true)] {
+            let mut client = start_stdio_client(&script).await;
+            assert_eq!(tool_names(&client).len(), usize::from(starts));
+            client.shutdown().await;
+
+            let pids = std::fs::read_to_string(&file).unwrap();
+            for pid in pids.split_whitespace() {
+                let mut tries = 0;
+                // SAFETY: signal 0 only asks whether the process exists.
+                while unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0 {
+                    assert!(
+                        tries < 100,
+                        "process {pid} still runs, server started: {starts}"
+                    );
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_reported_in_one_line_without_the_url() {
+        let long = format!("MCP error 5: no\n\x1b[31mtoken {}", "x".repeat(1000));
+        let line = start_failure("notes", anyhow::anyhow!(long));
+        assert!(line.starts_with("nsh: MCP server 'notes' did not start: MCP error 5: no"));
+        assert!(
+            !line.contains(char::is_control) && line.len() < 400,
+            "{line}"
+        );
+
+        let refused = reqwest::get("http://127.0.0.1:1/?key=hunter2")
+            .await
+            .unwrap_err();
+        let line = start_failure("notes", refused.into());
+        assert!(
+            line.contains("'notes'") && !line.contains("hunter2"),
+            "{line}"
+        );
     }
 
     #[tokio::test]
