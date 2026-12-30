@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-/// Directories considered sensitive for both read and write access checks.
+/// Directories and password files considered sensitive for both read and write access checks.
 ///
 /// The first slice contains cross-platform entries (relative to `home`).
 /// The second slice contains Windows-specific absolute paths.
@@ -18,6 +18,10 @@ pub(crate) const SENSITIVE_DIR_SUFFIXES: &[&str] = &[
     ".kube",
     ".docker",
     ".nsh",
+    ".netrc",
+    ".pgpass",
+    ".vault-token",
+    ".password-store",
 ];
 
 const SENSITIVE_DIR_SUFFIXES_WINDOWS: &[&str] = &["AppData/Roaming/gnupg"];
@@ -2603,11 +2607,14 @@ mod tests {
             "cat ~/.config/gcloud/x",
             "grep x --file=~/.kube/config",
             "cd ~/.gnupg && ls",
+            "cat ~/.netrc",
+            "ls ~/.password-store",
         ] {
             assert!(mentions_sensitive_dir(cmd), "{cmd}");
         }
         for cmd in [
             "cat .dockerignore",
+            "cat netrc.txt",
             "ls *",
             "ls ~/.config",
             "cat a.ssh/b",
