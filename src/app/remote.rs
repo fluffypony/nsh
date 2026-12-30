@@ -98,7 +98,7 @@ fn start_remote_access() -> anyhow::Result<()> {
 }
 
 fn handle_status() -> anyhow::Result<()> {
-    let config = crate::config::Config::load().unwrap_or_default();
+    let config = crate::config::Config::load_strict()?;
 
     eprintln!(
         "Remote access: {}",
@@ -137,7 +137,7 @@ fn handle_status() -> anyhow::Result<()> {
         }
     }
     if !relay_displayed {
-        eprintln!("Relay: https://relay.iroh.network (default, daemon not running)");
+        eprintln!("Relay: not connected");
     }
 
     eprintln!("Allowed keys ({}):", config.remote.allowed_keys.len());
@@ -149,7 +149,7 @@ fn handle_status() -> anyhow::Result<()> {
 }
 
 fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
-    let config = crate::config::Config::load()?;
+    let config = crate::config::Config::load_strict()?;
 
     // Support prefix matching
     let matching: Vec<&String> = config
@@ -612,6 +612,21 @@ mod tests {
         for (key, reason) in [("xyz", "no device"), ("abc", "abc123")] {
             let error = super::handle_revoke(key).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn status_and_revoke_do_not_answer_from_defaults_when_the_config_is_broken() {
+        let _home = crate::test_support::temp_home();
+        crate::config::add_remote_allowed_key("abcdef").unwrap();
+        let path = crate::config::Config::path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text + "\n[hints\n").unwrap();
+
+        for result in [super::handle_status(), super::handle_revoke("abc")] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("config.toml"), "{error}");
         }
     }
 
