@@ -39,7 +39,7 @@ fn handle_pair() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async {
+    let paired = rt.block_on(async {
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
             .secret_key(key)
             .alpns(vec![nsh_proto::ALPN.to_vec()])
@@ -51,14 +51,14 @@ fn handle_pair() -> anyhow::Result<()> {
             Some(inc) => inc,
             None => {
                 eprintln!("Endpoint closed before receiving a connection.");
-                return Ok(());
+                return Ok(false);
             }
         };
         let connecting = match incoming.accept() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("Failed to accept incoming connection: {e}");
-                return Ok(());
+                return Ok(false);
             }
         };
         let connection = connecting.await?;
@@ -68,20 +68,32 @@ fn handle_pair() -> anyhow::Result<()> {
         eprintln!();
         eprintln!("Incoming connection from: {remote_id_str}");
 
-        if crate::tools::prompt_tty_confirmation(&format!(
+        let allowed = crate::tools::prompt_tty_confirmation(&format!(
             "Allow this device ({remote_id_str})? [y/N] "
-        ))? {
+        ))?;
+        if allowed {
             crate::config::add_remote_allowed_key(&remote_id_str)?;
             eprintln!("Device paired successfully.");
-            eprintln!("Remote access is now enabled.");
         } else {
             connection.close(1u32.into(), b"rejected");
             eprintln!("Pairing rejected.");
         }
+        // The daemon opens an endpoint with the same key.
+        endpoint.close().await;
 
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(allowed)
     })?;
 
+    if paired {
+        start_remote_access()?;
+    }
+    Ok(())
+}
+
+/// Restarts the daemon, because it reads the remote settings only when it starts.
+fn start_remote_access() -> anyhow::Result<()> {
+    super::runtime::handle_restart_command()?;
+    eprintln!("Remote access is now enabled.");
     Ok(())
 }
 
@@ -242,7 +254,7 @@ fn handle_discover() -> anyhow::Result<()> {
 
         let incoming = match endpoint.accept().await {
             Some(inc) => inc,
-            None => return Ok(()),
+            None => return Ok(false),
         };
         let connecting = incoming.accept()?;
         let connection = connecting.await?;
@@ -265,23 +277,29 @@ fn handle_discover() -> anyhow::Result<()> {
         eprintln!("Incoming connection from: {remote_id_str}");
         eprintln!("Verification code (SAS): {:06}", pair_code);
 
-        if crate::tools::prompt_tty_confirmation(
+        let allowed = crate::tools::prompt_tty_confirmation(
             "Does the mobile app show the exact same code? Allow this device? [y/N] ",
-        )? {
+        )?;
+        if allowed {
             crate::config::add_remote_allowed_key(&remote_id_str)?;
             eprintln!("Device paired via LAN discovery.");
         } else {
             connection.close(1u32.into(), b"rejected");
             eprintln!("Pairing rejected.");
         }
+        // The daemon opens an endpoint with the same key.
+        endpoint.close().await;
 
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(allowed)
     });
 
     // Unregister mDNS on exit
     let _ = mdns.shutdown();
 
-    result
+    if result? {
+        start_remote_access()?;
+    }
+    Ok(())
 }
 
 fn handle_connect(
@@ -572,6 +590,19 @@ fn render_qr_terminal(code: &qrcode::QrCode) {
 #[cfg(all(test, unix))]
 mod tests {
     use crate::daemon::{DaemonRequest, DaemonResponse};
+
+    #[test]
+    #[serial_test::serial]
+    fn pairing_restarts_the_running_daemon() {
+        let _home = crate::test_support::temp_home();
+        let _requests = crate::test_support::fake_global_daemon(DaemonResponse::ok());
+
+        super::start_remote_access().unwrap();
+
+        // The fake daemon has no pid file, so the marker asks it to restart.
+        let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
+        assert!(marker.exists());
+    }
 
     #[test]
     #[serial_test::serial]
