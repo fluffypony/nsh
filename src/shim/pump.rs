@@ -1039,6 +1039,8 @@ fn handle_daemon_connection_inner(
         session_id
     );
 
+    // macOS hands the listener's non-blocking mode on to accepted sockets
+    stream.set_nonblocking(false).ok();
     // Allow larger responses without premature timeouts
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
@@ -1422,6 +1424,47 @@ mod tests {
         let eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         let lines = eng.get_lines(10);
         assert!(lines.trim().is_empty());
+    }
+
+    // A client that writes late and reads slowly gets the whole reply, although the
+    // socket starts non-blocking as it does on macOS.
+    #[test]
+    fn session_connection_waits_for_a_slow_client() {
+        use crate::daemon::{DaemonRequest, DaemonResponse};
+
+        let mut engine = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
+        for i in 0..5_000 {
+            engine.process(format!("line {i} {}\r\n", "x".repeat(60)).as_bytes());
+        }
+        let capture = Arc::new(Mutex::new(engine));
+        let state = Arc::new(PtyRemoteState {
+            output_subscribers: Mutex::new(Vec::new()),
+            subscriber_count: std::sync::atomic::AtomicUsize::new(0),
+            remote_input_write: -1,
+            pty_master_fd: -1,
+            stdin_fd: -1,
+            capture: Arc::clone(&capture),
+            replay_buffer: Mutex::new(ReplayBuffer::new(1024)),
+            control_lease: Mutex::new(None),
+            remote_resized: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let request = DaemonRequest::Scrollback { max_lines: 5_000 };
+            nsh_proto::sync_framing::write_message(&mut &client, &request).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let reply = nsh_proto::sync_framing::read_frame(&mut &client).unwrap();
+            rmp_serde::from_slice::<DaemonResponse>(&reply).unwrap()
+        });
+        handle_daemon_connection_inner(server, &capture, 65_536, "test", &state);
+
+        let DaemonResponse::Ok { data: Some(data) } = client.join().unwrap() else {
+            panic!("expected scrollback");
+        };
+        assert!(data.to_string().len() > 100_000);
     }
 
     #[test]
