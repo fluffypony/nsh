@@ -182,6 +182,10 @@ impl<'a> MemoryIngestionPipeline<'a> {
                 llm,
             )
             .await?;
+            // For many events, the answer of the model can end at the token limit.
+            let Some(ops) = ops else {
+                return Ok(all_ops);
+            };
 
             let conn = self.db.lock().unwrap();
             let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)? else {
@@ -441,6 +445,20 @@ mod tests {
         let saved = episodes(&db);
         assert_eq!(saved.len(), 1, "{saved:?}");
         assert_eq!(saved[0].summary, "Publishing failed: not logged in");
+    }
+
+    #[tokio::test]
+    async fn plain_episodes_stay_when_the_answer_of_the_model_is_cut() {
+        let (db, config) = setup_memory();
+        let buffer = Mutex::new(IngestionBuffer::new(15, 60));
+        let pipeline = MemoryIngestionPipeline::new(&db, &config, &buffer, &[]);
+        let cut = r#"[{"op": "NoOp", "reason": "routine"}, {"op": "EpisodicInsert", "event": {"#;
+        let llm = MockLlm { response: crate::json_extract::extract_json(cut).unwrap() };
+        pipeline.record_event(make_event("cargo publish", 101));
+
+        pipeline.flush_ingestion(&llm).await.unwrap();
+
+        assert_eq!(episodes(&db).len(), 1, "the failed command was lost");
     }
 
     /// The clear comes when the events have left the buffer and nobody has asked the model yet.

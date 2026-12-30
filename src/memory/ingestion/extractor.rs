@@ -3,6 +3,7 @@ use crate::memory::types::{
     CoreBlock, EpisodicEvent, MemoryOp, ProceduralItem, SemanticItem, ShellEvent,
 };
 
+/// None if the model did not answer with a list of operations.
 pub async fn extract_memory_ops(
     events: &[ShellEvent],
     core: &[CoreBlock],
@@ -10,16 +11,18 @@ pub async fn extract_memory_ops(
     semantic: &[SemanticItem],
     procedural: &[ProceduralItem],
     llm: &dyn MemoryLlmClient,
-) -> anyhow::Result<Vec<MemoryOp>> {
+) -> anyhow::Result<Option<Vec<MemoryOp>>> {
     let prompt = build_extraction_prompt(events, core, recent_episodic, semantic, procedural);
     let response = llm.complete_json(&prompt).await?;
-    let mut ops = parse_extraction_response(&response)?;
+    let Some(mut ops) = parse_extraction_response(&response) else {
+        return Ok(None);
+    };
     // The prompt is redacted: of a secret, the model can copy only the marker
     ops.retain(|op| {
         !matches!(op, MemoryOp::KnowledgeInsert { secret_value, .. }
             if secret_value.contains("[REDACTED"))
     });
-    Ok(validate_keyword_presence(ops))
+    Ok(Some(validate_keyword_presence(ops)))
 }
 
 fn build_extraction_prompt(
@@ -126,14 +129,12 @@ Respond ONLY with the JSON array, no other text.
     prompt
 }
 
-fn parse_extraction_response(response: &serde_json::Value) -> anyhow::Result<Vec<MemoryOp>> {
-    match serde_json::from_value::<Vec<MemoryOp>>(response.clone()) {
-        Ok(ops) => Ok(ops),
+fn parse_extraction_response(response: &serde_json::Value) -> Option<Vec<MemoryOp>> {
+    match serde_json::from_value(response.clone()) {
+        Ok(ops) => Some(ops),
         Err(e) => {
             tracing::warn!("Failed to parse extraction response: {e}");
-            Ok(vec![MemoryOp::NoOp {
-                reason: format!("Parse error: {e}"),
-            }])
+            None
         }
     }
 }
@@ -296,11 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_extraction_response_invalid_falls_back() {
+    fn parse_extraction_response_invalid() {
         let response = serde_json::json!("not valid json at all");
-        let ops = parse_extraction_response(&response).unwrap();
-        assert_eq!(ops.len(), 1);
-        assert!(matches!(ops[0], MemoryOp::NoOp { .. }));
+        assert!(parse_extraction_response(&response).is_none());
     }
 
     #[test]
