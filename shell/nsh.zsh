@@ -438,6 +438,8 @@ __nsh_check_pending() {
 
 # ── Cleanup (with session-owner guard) ──────────────────
 __nsh_cleanup() {
+    # zsh also runs this when a subshell calls exit
+    (( ZSH_SUBSHELL )) && return
     if [[ "$$" == "${__NSH_SESSION_OWNER_PID:-}" ]]; then
         nsh session end --session "$NSH_SESSION_ID" 2>/dev/null
         if [[ -n "$NSH_TTY" ]]; then

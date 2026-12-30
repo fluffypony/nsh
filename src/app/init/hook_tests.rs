@@ -639,6 +639,17 @@ fn zsh_stays_in_its_session_after_a_reload() {
 }
 
 #[test]
+fn zsh_stays_in_its_session_after_a_subshell() {
+    for program in installed("zsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.line("(exit 7); echo $(exit 3)");
+        assert_eq!(shell.called("session end"), [] as [&str; 0]);
+        shell.exit("exit");
+        assert_eq!(shell.called("session end").len(), 1);
+    }
+}
+
+#[test]
 fn zsh_looks_for_new_hooks() {
     for program in installed("zsh") {
         let mut shell = Shell::open(&program, "", "");
