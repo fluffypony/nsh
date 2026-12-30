@@ -32,7 +32,6 @@ impl Db {
         )?;
         tx.commit()?;
         self.optimize_fts()?;
-        self.free_unused_pages()?;
         Ok(deleted)
     }
 

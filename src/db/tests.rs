@@ -1852,7 +1852,9 @@ use rusqlite::params;
     }
 
     #[test]
-    fn test_prune_shrinks_a_new_database_file() {
+    #[serial_test::serial]
+    fn test_doctor_shrinks_a_new_database_file_unless_told_not_to() {
+        let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("nsh.db");
         let conn = Connection::open(&file).unwrap();
@@ -1860,9 +1862,13 @@ use rusqlite::params;
         let db = Db { conn, max_output_bytes: 65_536 };
         insert_old_outputs(&db);
         let before = std::fs::metadata(&file).unwrap().len();
+        let config = crate::config::Config::default();
 
-        assert_eq!(db.prune(30).unwrap(), 50);
+        db.run_doctor(30, false, true, &config).unwrap();
+        assert_eq!(count(&db.conn, "SELECT COUNT(*) FROM commands"), 0);
+        assert!(count(&db.conn, "PRAGMA freelist_count") > 0, "--no-vacuum had no effect");
 
+        db.run_doctor(30, false, false, &config).unwrap();
         let after = std::fs::metadata(&file).unwrap().len();
         assert!(after < before / 3, "{before} bytes before, {after} bytes after");
         assert_eq!(count(&db.conn, "PRAGMA freelist_count"), 0);
