@@ -97,6 +97,10 @@ pub fn run_wrapped_shell(
     let real_stdin = rustix::stdio::stdin();
     let real_stdout = rustix::stdio::stdout();
     let original_termios = make_raw(real_stdin)?;
+    // An error below must not leave the user with a terminal that shows no input
+    let restore = scopeguard::guard((), |_| {
+        termios::tcsetattr(real_stdin, termios::OptionalActions::Now, &original_termios).ok();
+    });
     RESTORE_TERMIOS
         .set((real_stdin.as_raw_fd(), original_termios.clone()))
         .ok();
@@ -276,8 +280,7 @@ pub fn run_wrapped_shell(
                 pid,
             );
 
-            // Restore terminal
-            termios::tcsetattr(real_stdin, termios::OptionalActions::Now, &original_termios).ok();
+            drop(restore);
 
             // The shell closes the terminal a moment before it ends. A shell that is still
             // there because the real terminal was closed gets a hang-up now
@@ -371,19 +374,34 @@ mod tests {
             let deleted = tempfile::tempdir().unwrap();
             std::env::set_current_dir(&deleted).unwrap();
             deleted.close().unwrap();
+            if shell.ends_with(" --out-of-files") {
+                // The two ends of the terminal still get a number, but nothing after them
+                use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+                let last = create_pty().unwrap().slave.as_raw_fd() as u64;
+                let maximum = getrlimit(Resource::Nofile).maximum;
+                setrlimit(Resource::Nofile, Rlimit { current: Some(last + 1), maximum }).unwrap();
+            }
             let args = ["nsh", "wrap", "--shell"].into_iter().chain(shell.split(' '));
             crate::shim::run_wrap(args.map(String::from).collect());
         }
     }
 
     /// Runs the wrapper in a terminal of its own and types `input`. Options can follow the
-    /// shell. Returns the exit code of the wrapper and what the terminal showed.
+    /// shell. Returns the exit code of the wrapper and what the terminal showed. The wrapper
+    /// has to leave the terminal as it was.
     fn wrapped(shell: &str, input: &str) -> (Option<i32>, String) {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         use std::time::{Duration, Instant};
 
         let home = tempfile::tempdir().unwrap();
         let terminal = create_pty().unwrap();
+        let modes = || {
+            let modes = termios::tcgetattr(&terminal.slave).unwrap();
+            // macOS sets PENDIN itself
+            let local = modes.local_modes - termios::LocalModes::PENDIN;
+            (modes.input_modes, modes.output_modes, local)
+        };
+        let modes_before = modes();
         let mut wrapper = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--nocapture", "the_wrapper_itself"])
             .env("NSH_TEST_SHELL", shell)
@@ -419,6 +437,7 @@ mod tests {
             if n == 0
                 && let Some(status) = ended
             {
+                assert_eq!(modes(), modes_before);
                 return (status.code(), String::from_utf8_lossy(&shown).into_owned());
             }
             if start.elapsed() > Duration::from_secs(30) {
@@ -480,6 +499,13 @@ mod tests {
             let error = format!("cannot start the shell {shell}");
             assert!(shown.contains(&error), "{shown}");
         }
+    }
+
+    #[test]
+    fn an_error_before_the_shell_starts_does_not_leave_the_terminal_raw() {
+        let (code, shown) = wrapped("/bin/sh --out-of-files", "");
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("nsh wrap error: "), "{shown}");
     }
 
     #[test]
