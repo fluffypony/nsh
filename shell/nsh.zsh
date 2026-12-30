@@ -120,7 +120,6 @@ __nsh_install_accept_line_widget() {
 __nsh_clear_pending_command() {
     [[ -z "${NSH_SESSION_ID:-}" ]] && return 0
     command rm -f "$HOME/.nsh/pending_${NSH_SESSION_ID}.json" 2>/dev/null
-    __NSH_PENDING_CMD=""
 }
 
 __nsh_emit_iterm2_cwd() {
@@ -281,11 +280,6 @@ __nsh_precmd() {
     # Skip if no command was recorded
     [[ -z "${cmd:-}" ]] && return
 
-    # If user ran a command that wasn't the pending nsh command, clear pending state
-    if [[ -n "$cmd" && -n "${__NSH_PENDING_CMD:-}" && "$cmd" != "$__NSH_PENDING_CMD" ]]; then
-        __nsh_clear_pending_command
-    fi
-
     # Deduplication guard
     if [[ "$cmd" == "${__NSH_LAST_RECORDED_CMD:-}" && "$start" == "${__NSH_LAST_RECORDED_START:-}" ]]; then
         return
@@ -424,7 +418,6 @@ __nsh_check_pending() {
             pending="$(printf '%s' "$raw" | command nsh parse-pending-json pending 2>/dev/null)" || \
                 pending="false"
             if [[ -z "$cmd" ]]; then return; fi
-            __NSH_PENDING_CMD="$cmd"
             if [[ "$autorun" == "True" || "$autorun" == "true" ]]; then
                 print -rs -- "$cmd"
                 builtin eval -- "$cmd"

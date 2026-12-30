@@ -776,6 +776,29 @@ fn bash_offers_a_suggestion_at_the_prompt() {
     }
 }
 
+/// `nsh query` and `nsh chat` write the next suggestion while the shell still knows the last one.
+#[test]
+fn a_suggestion_is_not_lost_after_another_one() {
+    for name in ["bash", "zsh", "fish"] {
+        for program in installed(name) {
+            let mut shell = Shell::open(&program, "", "");
+            for key in ["\x03", "\r"] {
+                shell.suggest("echo one", false);
+                shell.wait("suggestion", |shell| shell.screen().ends_with("ready> echo one"));
+                shell.send(key);
+                // Fish clears a cancelled line in its place
+                shell.wait("empty prompt", |shell| shell.screen().ends_with("ready> "));
+                while shell.read() {}
+
+                std::fs::write(shell.path("command"), "echo two").unwrap();
+                shell.line("echo {} > ~/.nsh/pending_test.json");
+                shell.wait("suggestion", |shell| shell.screen().ends_with("ready> echo two"));
+                shell.line("");
+            }
+        }
+    }
+}
+
 #[test]
 fn zsh_stays_in_its_session_after_a_reload() {
     for program in installed("zsh") {

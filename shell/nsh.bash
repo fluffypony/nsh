@@ -27,7 +27,6 @@ fi
 __nsh_clear_pending_command() {
     [[ -z "${NSH_SESSION_ID:-}" ]] && return 0
     command rm -f "$HOME/.nsh/pending_${NSH_SESSION_ID}.json" 2>/dev/null
-    __nsh_pending_cmd=""
 }
 
 __nsh_load_suppressed_exit_codes() {
@@ -335,11 +334,6 @@ __nsh_prompt_command() {
     fi
 
     if [[ -n "$cmd" ]]; then
-        # If user ran a command that wasn't the pending nsh command, clear pending state
-        if [[ -n "${__nsh_pending_cmd:-}" && "$cmd" != "$__nsh_pending_cmd" ]]; then
-            __nsh_clear_pending_command
-        fi
-
         # Deduplication guard
         if [[ "$cmd" == "$__nsh_last_recorded_cmd" && "$start" == "$__nsh_last_recorded_start" ]]; then
             return $exit_code
@@ -506,7 +500,6 @@ __nsh_check_pending() {
             pending="$(printf '%s' "$raw" | command nsh parse-pending-json pending 2>/dev/null)" || \
                 pending="false"
             if [[ -z "$cmd" ]]; then return $exit_code; fi
-            __nsh_pending_cmd="$cmd"
             if [[ "$autorun" == "True" || "$autorun" == "true" ]]; then
                 history -s -- "$cmd"
                 __nsh_read_history

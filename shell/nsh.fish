@@ -171,11 +171,6 @@ function __nsh_postexec --on-event fish_postexec
         return
     end
 
-    # If user ran a command that wasn't the pending nsh command, clear pending state
-    if test -n "$cmd" -a -n "$__nsh_pending_cmd" -a "$cmd" != "$__nsh_pending_cmd"
-        __nsh_clear_pending_command
-    end
-
     # Deduplication guard
     if test "$cmd" = "$__nsh_last_recorded_cmd" -a "$start" = "$__nsh_last_recorded_start"
         return
