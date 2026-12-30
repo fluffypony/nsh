@@ -261,7 +261,8 @@ pub fn ensure_global_daemon_running() -> anyhow::Result<()> {
     // Not a pipe: the daemon still writes to it when this process has ended. Not in $TMPDIR,
     // which can be missing or belong to another user, for example after `su`.
     let nsh_dir = crate::config::Config::nsh_dir();
-    std::fs::create_dir_all(&nsh_dir)?;
+    std::fs::create_dir_all(&nsh_dir)
+        .map_err(|error| anyhow::anyhow!("cannot create {}: {error}", nsh_dir.display()))?;
     let mut errors = tempfile::tempfile_in(nsh_dir)?;
     let mut daemon = std::process::Command::new(std::env::current_exe()?)
         .arg("nshd")
