@@ -86,7 +86,7 @@ pub enum Commands {
     /// Show cost/usage statistics
     Cost {
         /// Time period: today, week, month, or all
-        #[arg(default_value = "month")]
+        #[arg(default_value = "month", value_parser = ["today", "week", "month", "all"])]
         period: String,
     },
 
@@ -102,7 +102,7 @@ pub enum Commands {
     /// Export conversation history
     Export {
         /// Output format: markdown or json
-        #[arg(long)]
+        #[arg(long, value_parser = ["markdown", "json"])]
         format: Option<String>,
         /// Session ID (defaults to current)
         #[arg(long)]
@@ -317,7 +317,7 @@ pub enum MemoryAction {
     Reflect,
     /// Export all memories as JSON
     Export {
-        #[arg(long)]
+        #[arg(long, value_parser = ["json"])]
         format: Option<String>,
     },
     /// Show memory maintenance telemetry only
@@ -421,6 +421,17 @@ pub enum RemoteAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_a_period_or_format_that_does_not_exist() {
+        for args in [
+            ["nsh", "cost", "year"].as_slice(),
+            &["nsh", "export", "--format", "xml"],
+            &["nsh", "memory", "export", "--format", "markdown"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn parses_export_with_format_and_session() {

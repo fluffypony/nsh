@@ -33,7 +33,7 @@ pub(super) fn handle_cost_command(period: String) -> anyhow::Result<()> {
         "week" => crate::db::UsagePeriod::Week,
         "month" => crate::db::UsagePeriod::Month,
         "all" => crate::db::UsagePeriod::All,
-        _ => crate::db::UsagePeriod::Month,
+        _ => anyhow::bail!("unknown period '{period}'"),
     };
     let request = crate::daemon::DaemonRequest::GetUsageStats { period: usage_period };
     let stats = global_daemon_payload::<crate::daemon::UsageStatsPayload>(&request)?.stats;
