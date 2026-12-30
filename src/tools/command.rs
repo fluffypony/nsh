@@ -744,14 +744,19 @@ fn normalize_command_for_prefill(
         trimmed
     };
 
-    if let Some(cd_command) = normalize_cd_command(source, db, session_id) {
+    if let Some(cd_command) = normalize_cd_command(source, Path::new("."), db, session_id) {
         return cd_command;
     }
 
     trimmed.to_string()
 }
 
-fn normalize_cd_command(command: &str, db: &dyn DbAccess, session_id: &str) -> Option<String> {
+fn normalize_cd_command(
+    command: &str,
+    folder: &Path,
+    db: &dyn DbAccess,
+    session_id: &str,
+) -> Option<String> {
     let trimmed = command.trim();
     let rest = trimmed.strip_prefix("cd ")?;
     let rest = rest.trim();
@@ -768,7 +773,7 @@ fn normalize_cd_command(command: &str, db: &dyn DbAccess, session_id: &str) -> O
 
     let unquoted = strip_matching_quotes(rest);
     let cleaned = cleanup_cd_target_phrase(unquoted);
-    let resolved = resolve_cd_target(cleaned.as_str(), db, session_id);
+    let resolved = resolve_cd_target(cleaned.as_str(), folder, db, session_id);
     Some(format!("cd {}", shell_quote_if_needed(&resolved)))
 }
 
@@ -848,12 +853,17 @@ fn cleanup_cd_target_phrase(raw: &str) -> String {
     }
 }
 
-fn resolve_cd_target(target: &str, db: &dyn DbAccess, session_id: &str) -> String {
+fn resolve_cd_target(
+    target: &str,
+    folder: &Path,
+    db: &dyn DbAccess,
+    session_id: &str,
+) -> String {
     if target.is_empty() || looks_explicit_cd_target(target) {
         return target.to_string();
     }
 
-    let candidates = cwd_directory_candidates(target);
+    let candidates = directory_candidates(target, folder);
     if candidates.is_empty() {
         return target.to_string();
     }
@@ -866,13 +876,13 @@ fn resolve_cd_target(target: &str, db: &dyn DbAccess, session_id: &str) -> Strin
     candidates[0].clone()
 }
 
-fn cwd_directory_candidates(target: &str) -> Vec<String> {
+fn directory_candidates(target: &str, folder: &Path) -> Vec<String> {
     let target_lower = target.to_ascii_lowercase();
     let mut exact = Vec::new();
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
 
-    let entries = match std::fs::read_dir(".") {
+    let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
@@ -1028,25 +1038,6 @@ mod tests {
     use super::*;
     use crate::security::RiskLevel;
     use crate::test_support::EnvVarGuard;
-    use std::path::PathBuf;
-
-    struct CwdGuard {
-        old: PathBuf,
-    }
-
-    impl CwdGuard {
-        fn push_to(path: &std::path::Path) -> Self {
-            let old = std::env::current_dir().unwrap();
-            std::env::set_current_dir(path).unwrap();
-            Self { old }
-        }
-    }
-
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.old);
-        }
-    }
 
     fn setup_temp_home() -> (tempfile::TempDir, EnvVarGuard, EnvVarGuard, EnvVarGuard) {
         let home = tempfile::tempdir().unwrap();
@@ -1203,7 +1194,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_execute_autorun_safe_command() {
+        let _home = setup_temp_home();
         let session = "test_autorun_safe";
         let db = test_db_with_session(session);
         let config = crate::config::Config::default();
@@ -1227,7 +1220,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_execute_autorun_safe_private_skips_db() {
+        let _home = setup_temp_home();
         let session = "test_autorun_priv";
         let db = crate::db::Db::open_in_memory().expect("in-memory db");
         let config = crate::config::Config::default();
@@ -1251,7 +1246,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_execute_autorun_pending_returns_continue() {
+        let _home = setup_temp_home();
         let session = "test_autorun_pending";
         let db = test_db_with_session(session);
         let config = crate::config::Config::default();
@@ -1393,7 +1390,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_execute_autorun_records_to_db() {
+        let _home = setup_temp_home();
         let session = "test_autorun_db";
         let db = test_db_with_session(session);
         let config = crate::config::Config::default();
@@ -1429,19 +1428,17 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_normalize_cd_command_resolves_single_directory_match() {
         let db = crate::db::Db::open_in_memory().expect("in-memory db");
         let tmp = tempfile::tempdir().unwrap();
-        let _cwd_guard = CwdGuard::push_to(tmp.path());
         std::fs::create_dir(tmp.path().join("blink-browse")).unwrap();
 
-        let normalized = normalize_cd_command("cd into the blink folder", &db, "s1").unwrap();
+        let normalized =
+            normalize_cd_command("cd into the blink folder", tmp.path(), &db, "s1").unwrap();
         assert_eq!(normalized, "cd blink-browse");
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_normalize_cd_command_prefers_recent_history_on_ambiguous_match() {
         let session = "test_cd_history";
         let db = crate::db::Db::open_in_memory().expect("in-memory db");
@@ -1461,11 +1458,11 @@ mod tests {
         .unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
-        let _cwd_guard = CwdGuard::push_to(tmp.path());
         std::fs::create_dir(tmp.path().join("blink-browse")).unwrap();
         std::fs::create_dir(tmp.path().join("blink-simulated")).unwrap();
 
-        let normalized = normalize_cd_command("cd into the blink folder", &db, session).unwrap();
+        let normalized =
+            normalize_cd_command("cd into the blink folder", tmp.path(), &db, session).unwrap();
         assert_eq!(normalized, "cd blink-simulated");
     }
 
