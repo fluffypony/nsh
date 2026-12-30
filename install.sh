@@ -159,9 +159,10 @@ install_from_release() {
         mkdir -p "$NSH_BIN_DIR" || error "Could not create $NSH_BIN_DIR"
 
         # Unix archive: nsh (core), nsh-shim (shim). A program for another C library cannot start
-        # here. It must not replace one that can.
+        # here. It must not replace one that can. With the real HOME, this start would tell a
+        # running daemon to restart before the new core is in its place.
         install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core.new" || error "Could not write $NSH_BIN_DIR/nsh-core"
-        if ! "$NSH_BIN_DIR/nsh-core.new" --version &>/dev/null; then
+        if ! HOME="$TMP" "$NSH_BIN_DIR/nsh-core.new" --version &>/dev/null; then
             rm -f "$NSH_BIN_DIR/nsh-core.new"
             warn "The pre-built program does not start on this system."
             return 1
