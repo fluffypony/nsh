@@ -260,7 +260,8 @@ pub fn ensure_global_daemon_running() -> anyhow::Result<()> {
     if is_global_daemon_running() {
         return Ok(());
     }
-    if cfg!(test) {
+    #[cfg(test)]
+    if std::env::var_os(crate::global_daemon::tests_lifecycle::RUN_DAEMON).is_none() {
         // Here the program to start is the one with all the tests.
         anyhow::bail!("no daemon runs in this test");
     }
