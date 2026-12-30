@@ -2,7 +2,7 @@ use super::*;
 use super::system_info::*;
 use super::project::*;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[test]
 fn test_xml_escape() {
@@ -981,6 +981,49 @@ fn test_run_git_with_timeout_valid_command() {
 fn test_run_git_with_timeout_invalid_command() {
     let result = run_git_with_timeout(&["nonexistent-subcommand-xyz"], "/tmp");
     assert!(result.is_none());
+}
+
+#[test]
+fn test_detect_git_info_leaves_the_index_alone() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let file = tmp.path().join("file.txt");
+    std::fs::write(&file, "hello").unwrap();
+    for args in [
+        &["init"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@test.com",
+            "commit",
+            "-m",
+            "Initial commit",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+    // An unchanged file with a new time makes `git status` rewrite the index, under a lock
+    let new_time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(new_time)
+        .unwrap();
+    let index = tmp.path().join(".git/index");
+    let before = std::fs::read(&index).unwrap();
+
+    let (_, status, _) = detect_git_info(dir, 5);
+
+    assert_eq!(status.as_deref(), Some("clean"));
+    assert!(std::fs::read(&index).unwrap() == before, "the index was rewritten");
 }
 
 // --- gather_custom_instructions with project instructions ---

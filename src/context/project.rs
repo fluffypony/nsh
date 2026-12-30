@@ -109,6 +109,8 @@ pub(crate) fn run_git_with_timeout(args: &[&str], cwd: &str) -> Option<String> {
     let mut child = std::process::Command::new("git")
         .args(args)
         .current_dir(cwd)
+        // Killed at the time limit, `git status` would leave its index lock behind
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
