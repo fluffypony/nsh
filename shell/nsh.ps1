@@ -118,17 +118,11 @@ if (Get-Command Set-PSReadLineKeyHandler -ErrorAction SilentlyContinue) {
         $line = $null
         $cursor = 0
         [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
-        if ($line -match '^\?\?\s+') {
-            $q = $line.Substring(3)
-            [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-            nsh query --think -- $q
-            return
-        }
-        if ($line -match '^\?\s+') {
-            $q = $line.Substring(2)
-            [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-            nsh query -- $q
-            return
+        # The output of a program that runs in this handler is lost, so make it the command line
+        if ($line -match '(?s)^(\?\??)\s+(.*)') {
+            $think = if ($Matches[1] -eq '??') { ' --think' }
+            $question = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Matches[2])
+            [Microsoft.PowerShell.PSConsoleReadLine]::Replace(0, $line.Length, "nsh query$think -- '$question'")
         }
         [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
     }

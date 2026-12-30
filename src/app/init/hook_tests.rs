@@ -342,3 +342,19 @@ fn powershell_offers_a_suggestion_at_the_prompt() {
         assert!(screen.trim_end().ends_with("one\ntwo\nPS />"), "{screen}");
     }
 }
+
+#[test]
+fn powershell_shows_the_answer_to_a_question() {
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, "", "");
+        for question in ["? it's 'a' question", "?? $HOME; ls"] {
+            assert!(
+                shell.line(question).contains("\nan answer"),
+                "{}",
+                shell.screen()
+            );
+        }
+        let questions = ["query -- it's 'a' question", "query --think -- $HOME; ls"];
+        assert_eq!(shell.called("query"), questions);
+    }
+}
