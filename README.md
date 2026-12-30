@@ -315,8 +315,10 @@ Model chains with automatic fallback on rate limits or errors:
 ```toml
 [models]
 main = ["google/gemini-3-flash-preview", "anthropic/claude-sonnet-4.6"]
-fast = ["google/gemini-3.1-flash-lite-preview", "anthropic/claude-haiku-4.5"]
+fast = ["google/gemini-3.5-flash-lite", "anthropic/claude-haiku-4.5"]
 ```
+
+`[provider].model` leads the `main` chain unless you set `[models].main` yourself.
 
 ### CLIProxyAPI sidecar
 
@@ -590,7 +592,7 @@ Invoke-Expression (nsh init powershell)
 
 ## Configuration
 
-Main config: `~/.nsh/config.toml`
+Main config: `~/.nsh/config.toml` (on native Windows, `%LOCALAPPDATA%\nsh\config.toml`)
 
 Project-local overrides: `.nsh.toml` or `.nsh/config.toml` (restricted to `context` and `display` sections).
 
@@ -660,11 +662,11 @@ suppressed_exit_codes = [130, 137, 141, 143]
 [models]
 main = [
   "google/gemini-3-flash-preview",
-  "google/gemini-3.1-flash-lite-preview",
+  "google/gemini-3.5-flash-lite",
   "anthropic/claude-sonnet-4.6",
 ]
 fast = [
-  "google/gemini-3.1-flash-lite-preview",
+  "google/gemini-3.5-flash-lite",
   "anthropic/claude-haiku-4.5",
 ]
 coding = [
@@ -860,13 +862,13 @@ cargo make sync-site-install
 # or: cargo make sync-site-install-watch
 ```
 
-2. Build release artifacts:
+2. Set the new `version` in `Cargo.toml`, then build release artifacts:
 
 ```bash
 # Builds per-target archives containing both binaries:
 #   - nsh         (core binary used by auto-update)
 #   - nsh-shim    (shim; installed once if missing)
-scripts/release-builds.sh --version 1.0.0
+scripts/release-builds.sh
 ```
 
 3. Create a GitHub release and upload `dist/*` artifacts:
