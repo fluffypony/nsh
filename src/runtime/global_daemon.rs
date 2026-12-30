@@ -66,13 +66,14 @@ fn sensitive_daemon_audit_fields(
     details: &str,
 ) -> (String, String, String) {
     let query = caller.explicit_user_request.as_deref().unwrap_or(action);
+    let redact = crate::memory::privacy::redact_secrets_for_memory;
     (
         caller
             .session
             .clone()
             .unwrap_or_else(|| "global".to_string()),
-        query.to_string(),
-        details.to_string(),
+        redact(query),
+        redact(details),
     )
 }
 
@@ -3903,14 +3904,15 @@ mod tests {
     fn sensitive_daemon_audit_fields_use_caller_context() {
         let caller = crate::daemon::CallerContext {
             session: Some("caller".into()),
-            explicit_user_request: Some("show me the production api key".into()),
+            explicit_user_request: Some("is AKIAIOSFODNN7EXAMPLE my production key".into()),
         };
 
         let (session, query, response) =
             sensitive_daemon_audit_fields(&caller, "retrieve_secret", "Production API");
 
         assert_eq!(session, "caller");
-        assert_eq!(query, "show me the production api key");
+        assert!(query.ends_with(" my production key"), "{query}");
+        assert!(!query.contains("AKIA"), "{query}");
         assert_eq!(response, "Production API");
     }
 
