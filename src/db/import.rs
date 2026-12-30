@@ -29,10 +29,12 @@ impl Db {
             rusqlite::functions::FunctionFlags::SQLITE_UTF8
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
             |ctx| {
-                let pattern = ctx.get::<String>(0)?;
                 let text = ctx.get::<String>(1).unwrap_or_default();
-                let re = regex::Regex::new(&pattern)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                // Compiled once for all rows of a query.
+                let re = ctx.get_or_create_aux(0, |pattern| {
+                    let pattern = pattern.as_str().map_err(|e| e.to_string())?;
+                    regex::Regex::new(pattern).map_err(|e| e.to_string())
+                })?;
                 Ok(re.is_match(&text))
             },
         )?;

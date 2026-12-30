@@ -2973,6 +2973,75 @@ use rusqlite::params;
         assert_eq!(commands, ["active"]);
     }
 
+    fn search_text_and_regex(
+        db: &Db,
+        text: Option<&str>,
+        regex: Option<&str>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<String>> {
+        let matches =
+            db.search_history_advanced(text, regex, None, None, None, false, None, None, limit)?;
+        Ok(matches.into_iter().map(|m| m.command).collect())
+    }
+
+    #[test]
+    fn test_text_and_regex_search_reads_the_whole_output() {
+        let db = test_db();
+        let build_log = format!(
+            "{}error[E0308]: mismatched types",
+            "   Compiling some-crate v1.0.0\n".repeat(200)
+        );
+        for (command, output) in [("cargo build", build_log.as_str()), ("make all", "error: x")] {
+            db.insert_command("s1", command, "/", Some(1), "2025-06-01T00:00:00Z", None, Some(output), "", "", 0)
+                .unwrap();
+        }
+        let search = |text, regex| search_text_and_regex(&db, text, regex, 10);
+
+        assert_eq!(search(Some("mismatched"), None).unwrap(), ["cargo build"]);
+        assert_eq!(search(None, Some("E0308")).unwrap(), ["cargo build"]);
+        assert_eq!(search(Some("mismatched"), Some("E0308")).unwrap(), ["cargo build"]);
+        assert!(search(Some("mismatched"), Some("E9999")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_text_and_regex_search_reads_the_summary() {
+        let db = test_db();
+        let id = db
+            .insert_command("s1", "make deploy", "/", Some(0), "2025-06-01T00:00:00Z", None, None, "", "", 0)
+            .unwrap();
+        db.update_summary(id, "released version 4.2").unwrap();
+
+        assert_eq!(
+            search_text_and_regex(&db, Some("deploy"), Some(r"4\.\d"), 10).unwrap(),
+            ["make deploy"]
+        );
+    }
+
+    #[test]
+    fn test_text_and_regex_search_applies_the_limit_last() {
+        let db = test_db();
+        for i in 0..30 {
+            db.insert_command("s1", &format!("cargo build {i}"), "/", Some(0), "2025-06-01T00:00:00Z", None, None, "", "", 0)
+                .unwrap();
+        }
+
+        assert_eq!(
+            search_text_and_regex(&db, Some("cargo"), Some("build 29$"), 1).unwrap(),
+            ["cargo build 29"]
+        );
+    }
+
+    #[test]
+    fn test_invalid_regex_is_an_error_with_and_without_text() {
+        let db = test_db();
+        db.insert_command("s1", "make all", "/", Some(1), "2025-06-01T00:00:00Z", None, Some("error: x"), "", "", 0)
+            .unwrap();
+
+        for text in [None, Some("error"), Some("no_such_word")] {
+            assert!(search_text_and_regex(&db, text, Some("x["), 10).is_err(), "{text:?}");
+        }
+    }
+
     #[test]
     fn test_search_reply_with_long_outputs_fits_in_one_frame() {
         let db = Db {
@@ -6861,39 +6930,6 @@ use rusqlite::params;
     }
 
     #[test]
-    fn test_search_history_advanced_fts_with_regex_invalid_regex_ignored() {
-        let db = test_db();
-        db.insert_command(
-            "s1",
-            "cargo build something",
-            "/tmp",
-            Some(0),
-            "2025-06-01T00:00:00Z",
-            None,
-            None,
-            "",
-            "",
-            0,
-        )
-        .unwrap();
-
-        let results = db
-            .search_history_advanced(
-                Some("cargo"),
-                Some("[invalid(regex"),
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                100,
-            )
-            .unwrap();
-        assert_eq!(results.len(), 1);
-    }
-
-    #[test]
     fn test_search_history_advanced_fts_current_session_alias() {
         let db = test_db();
         db.insert_command(
@@ -7235,43 +7271,6 @@ use rusqlite::params;
             )
             .unwrap();
         assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_search_history_advanced_fts_invalid_regex_ignored() {
-        let db = test_db();
-        db.insert_command(
-            "s1",
-            "cargo fts_badregex_test",
-            "/project",
-            Some(0),
-            "2025-06-01T00:00:00Z",
-            None,
-            None,
-            "",
-            "",
-            0,
-        )
-        .unwrap();
-
-        let results = db
-            .search_history_advanced(
-                Some("fts_badregex_test"),
-                Some("[invalid regex"),
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                100,
-            )
-            .unwrap();
-        assert_eq!(
-            results.len(),
-            1,
-            "invalid regex should be ignored, returning unfiltered results"
-        );
     }
 
     #[test]

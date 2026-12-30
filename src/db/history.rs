@@ -182,6 +182,11 @@ impl Db {
         current_session: Option<&str>,
         limit: usize,
     ) -> rusqlite::Result<Vec<HistoryMatch>> {
+        if let Some(pattern) = regex_pattern {
+            // SQLite reports a bad pattern only when it has a row to compare with it.
+            regex::Regex::new(pattern)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        }
         if let Some(fts) = fts_query {
             let fts = Self::to_fts_literal_query(fts);
             let mut sql = String::from(
@@ -196,6 +201,14 @@ impl Db {
             let mut param_idx = 2;
             let mut conditions = Vec::new();
 
+            if regex_pattern.is_some() {
+                conditions.push(format!(
+                    " AND (c.command REGEXP ?{param_idx} \
+                     OR COALESCE(c.output, '') REGEXP ?{param_idx} \
+                     OR COALESCE(c.summary, '') REGEXP ?{param_idx})"
+                ));
+                param_idx += 1;
+            }
             if since.is_some() {
                 conditions.push(format!(" AND c.started_at >= ?{param_idx}"));
                 param_idx += 1;
@@ -235,6 +248,9 @@ impl Db {
             // Build params dynamically - collect into Vec<Box<dyn rusqlite::types::ToSql>>
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
             params_vec.push(Box::new(fts));
+            if let Some(pattern) = regex_pattern {
+                params_vec.push(Box::new(pattern.to_string()));
+            }
             if let Some(s) = since {
                 params_vec.push(Box::new(s.to_string()));
             }
@@ -251,14 +267,7 @@ impl Db {
                     params_vec.push(Box::new(sf.to_string()));
                 }
             }
-            // Over-fetch when regex filtering will be applied post-query,
-            // since the SQL LIMIT runs before regex and may drop valid results.
-            let fetch_limit = if regex_pattern.is_some() {
-                (limit as i64) * 10
-            } else {
-                limit as i64
-            };
-            params_vec.push(Box::new(fetch_limit));
+            params_vec.push(Box::new(limit as i64));
 
             let params_refs: Vec<&dyn rusqlite::types::ToSql> =
                 params_vec.iter().map(|p| p.as_ref()).collect();
@@ -278,18 +287,7 @@ impl Db {
                     output_highlight: row.get::<_, Option<String>>(9)?.map(around_first_match),
                 })
             })?;
-            let mut results: Vec<HistoryMatch> = rows.collect::<Result<_, _>>()?;
-
-            if let Some(pattern) = regex_pattern
-                && let Ok(re) = regex::Regex::new(pattern) {
-                    results.retain(|r| {
-                        re.is_match(&r.command)
-                            || r.output.as_deref().is_some_and(|o| re.is_match(o))
-                    });
-                }
-
-            results.truncate(limit);
-            return Ok(results);
+            return rows.collect();
         }
 
         // No FTS query - use regex or plain scan
