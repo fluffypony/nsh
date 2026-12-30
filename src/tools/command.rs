@@ -619,10 +619,7 @@ pub(crate) fn reject_reason_for_generated_command(
         "how do i ",
         "what is ",
     ];
-    if nl_indicators
-        .iter()
-        .any(|p| lower.starts_with(p) || lower.contains(p))
-    {
+    if nl_indicators.iter().any(|p| lower.starts_with(p)) {
         return Some("generated command looks like natural language, not a shell command");
     }
 
