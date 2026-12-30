@@ -425,8 +425,6 @@ fn start_memory_runtime() -> anyhow::Result<MemoryRuntimeParts> {
         }),
     );
 
-    crate::connectivity::start(&config);
-
     let (memory_tx, memory_rx) = mpsc::channel::<MemoryTask>();
     let memory_for_thread = Arc::clone(&memory);
     let config_for_memory = config.clone();
@@ -926,7 +924,6 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     log_daemon("server.lifecycle", "stopped global daemon");
     drop(lock_file);
 
-    crate::connectivity::start(&config);
     maybe_reexec_global_daemon(&restart_pending, &restart_cooldown_marker);
     Ok(())
 }

@@ -678,7 +678,6 @@ async fn stream_iteration_response(
         }
     };
 
-    crate::connectivity::trigger_immediate_check();
     let stream_timeout =
         std::time::Duration::from_secs(session.config.provider.timeout_seconds * 5);
     let response = match tokio::time::timeout(

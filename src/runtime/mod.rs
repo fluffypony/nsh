@@ -1,5 +1,4 @@
 pub mod cliproxyapi;
-pub mod connectivity;
 pub mod daemon;
 pub mod daemon_client;
 pub mod daemon_db;

@@ -35,7 +35,6 @@ pub(crate) mod util;
 
 pub use app::main_inner;
 pub use runtime::cliproxyapi;
-pub(crate) use runtime::connectivity;
 pub(crate) use runtime::daemon;
 pub(crate) use runtime::daemon_client;
 pub(crate) use runtime::daemon_db;
