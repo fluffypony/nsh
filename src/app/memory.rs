@@ -1,5 +1,14 @@
 use crate::cli::MemoryAction;
 
+fn clear_memories(request: &crate::daemon::DaemonRequest) -> anyhow::Result<()> {
+    match super::daemon_runtime::send_to_global_or_fallback(request)? {
+        crate::daemon::DaemonResponse::Error { message } => {
+            anyhow::bail!("failed to clear memories: {message}")
+        }
+        crate::daemon::DaemonResponse::Ok { .. } => Ok(()),
+    }
+}
+
 pub(super) fn handle_memory_command(action: MemoryAction) -> anyhow::Result<()> {
     if !super::daemon_runtime::ensure_daemon_ready(false)? {
         return Ok(());
@@ -99,26 +108,18 @@ pub(super) fn handle_memory_command(action: MemoryAction) -> anyhow::Result<()> 
                         return Ok(());
                     }
                 };
-                if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                    &crate::daemon::DaemonRequest::MemoryClearByType {
-                        memory_type: parsed_type,
-                        confirmed: true,
-                        caller: crate::daemon::current_caller_context(),
-                    },
-                ) {
-                    eprintln!("nsh: failed to clear {memory_type} memories: {e}");
-                } else {
-                    eprintln!("{memory_type} memories cleared.");
-                }
-            } else if let Err(e) = super::daemon_runtime::send_to_global_or_fallback(
-                    &crate::daemon::DaemonRequest::MemoryClearAll {
-                        confirmed: true,
-                        caller: crate::daemon::current_caller_context(),
-                    },
-                ) {
-                    eprintln!("nsh: failed to clear all memories: {e}");
-                } else {
-                    eprintln!("All memories cleared.");
+                clear_memories(&crate::daemon::DaemonRequest::MemoryClearByType {
+                    memory_type: parsed_type,
+                    confirmed: true,
+                    caller: crate::daemon::current_caller_context(),
+                })?;
+                eprintln!("{memory_type} memories cleared.");
+            } else {
+                clear_memories(&crate::daemon::DaemonRequest::MemoryClearAll {
+                    confirmed: true,
+                    caller: crate::daemon::current_caller_context(),
+                })?;
+                eprintln!("All memories cleared.");
             }
         }
         MemoryAction::Decay => {
