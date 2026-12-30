@@ -1215,6 +1215,24 @@ fn test_build_xml_context_project_no_files() {
 // --- build_xml_context: multiple git commits ---
 
 #[test]
+fn secrets_in_branch_names_and_commit_messages_are_redacted() {
+    let token = format!("ghp_{}", "aB3dE5fG7h".repeat(4));
+    let mut ctx = make_minimal_ctx();
+    ctx.project_info.root = Some("/repo".into());
+    ctx.project_info.git_branch = Some(format!("fix/{token}"));
+    ctx.project_info.git_commits = vec![GitCommit {
+        hash: "aaa111".into(),
+        message: format!("Use the token {token} for now"),
+        relative_time: "3 hours ago".into(),
+    }];
+
+    let xml = build_xml_context(&ctx, &Config::default());
+
+    assert!(!xml.contains(&token), "{xml}");
+    assert!(xml.contains("Use the token [REDACTED"), "{xml}");
+}
+
+#[test]
 fn test_build_xml_context_multiple_git_commits() {
     let mut ctx = make_minimal_ctx();
     ctx.project_info = ProjectInfo {

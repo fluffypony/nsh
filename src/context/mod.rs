@@ -330,7 +330,7 @@ pub fn build_xml_context(ctx: &QueryContext, config: &Config) -> String {
                 .unwrap_or_default();
             xml.push_str(&format!(
                 "\n    <git branch=\"{}\"{}>\n",
-                xml_escape(branch),
+                xml_escape(&crate::redact::redact_secrets(branch, &config.redaction)),
                 status_attr
             ));
             for commit in &ctx.project_info.git_commits {
@@ -338,7 +338,7 @@ pub fn build_xml_context(ctx: &QueryContext, config: &Config) -> String {
                     "      <commit hash=\"{}\" ts=\"{}\">{}</commit>\n",
                     xml_escape(&commit.hash),
                     xml_escape(&commit.relative_time),
-                    xml_escape(&commit.message),
+                    xml_escape(&crate::redact::redact_secrets(&commit.message, &config.redaction)),
                 ));
             }
             xml.push_str("    </git>\n");
