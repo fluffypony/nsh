@@ -1234,6 +1234,11 @@ fn try_execute_write(
             })?;
             Ok(DaemonResponse::ok())
         }
+        // The shell hooks send this next to the real command. It is no command, and the
+        // directory of the real one shows a project switch just as well.
+        DaemonRequest::Record { command, .. } if command == "__nsh_project_switch" => {
+            Ok(DaemonResponse::ok())
+        }
         DaemonRequest::Record {
             session,
             command,
@@ -1316,11 +1321,7 @@ fn try_execute_write(
             }
 
             // Detect project switches via CWD change.
-            // Skip if the command itself is the shell hook's explicit project switch marker
-            // to avoid emitting duplicate ProjectSwitch events.
-            if command != "__nsh_project_switch"
-                && let Some(project_root) = detect_project_root_fast(&cwd)
-            {
+            if let Some(project_root) = detect_project_root_fast(&cwd) {
                 let switched = match session_project_roots.get(&session) {
                     Some(prev) => prev != &project_root,
                     None => true, // first command in session, record but don't emit event
@@ -1353,45 +1354,42 @@ fn try_execute_write(
             }
 
             // ── Memory: record generic command execution ─────────────
-            // Skip internal project switch marker; we already emit a dedicated ProjectSwitch event above.
-            if command != "__nsh_project_switch" {
-                // Ask the per-session capture engine only when no output came with the command:
-                // a wrapper that sends the output has nothing left to answer.
-                let mut captured_output = output;
-                #[cfg(unix)]
-                {
-                    if captured_output.is_none() && !tty.is_empty() {
-                        let req = crate::daemon::DaemonRequest::CaptureRead {
-                            session: session.clone(),
-                            max_lines: 500,
-                        };
-                        if let Some(crate::daemon::DaemonResponse::Ok { data: Some(d) }) =
-                            crate::daemon_client::try_send_request(&session, &req)
-                        {
-                            captured_output = d
-                                .get("output")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                        }
+            // Ask the per-session capture engine only when no output came with the command:
+            // a wrapper that sends the output has nothing left to answer.
+            let mut captured_output = output;
+            #[cfg(unix)]
+            {
+                if captured_output.is_none() && !tty.is_empty() {
+                    let req = crate::daemon::DaemonRequest::CaptureRead {
+                        session: session.clone(),
+                        max_lines: 500,
+                    };
+                    if let Some(crate::daemon::DaemonResponse::Ok { data: Some(d) }) =
+                        crate::daemon_client::try_send_request(&session, &req)
+                    {
+                        captured_output = d
+                            .get("output")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
                     }
                 }
+            }
 
-                let event = crate::memory::types::ShellEvent {
-                    event_type: crate::memory::types::ShellEventType::CommandExecution,
-                    command: Some(command.clone()),
-                    output: captured_output,
-                    exit_code: Some(exit_code),
-                    working_dir: Some(cwd.clone()),
-                    session_id: Some(session.clone()),
-                    timestamp: started_at.clone(),
-                    git_context: None,
-                    instruction: None,
-                    file_path: None,
-                };
-                memory.record_event(event);
-                if memory.should_flush_ingestion() {
-                    let _ = memory_tx.send(MemoryTask::FlushIngestion);
-                }
+            let event = crate::memory::types::ShellEvent {
+                event_type: crate::memory::types::ShellEventType::CommandExecution,
+                command: Some(command.clone()),
+                output: captured_output,
+                exit_code: Some(exit_code),
+                working_dir: Some(cwd.clone()),
+                session_id: Some(session.clone()),
+                timestamp: started_at.clone(),
+                git_context: None,
+                instruction: None,
+                file_path: None,
+            };
+            memory.record_event(event);
+            if memory.should_flush_ingestion() {
+                let _ = memory_tx.send(MemoryTask::FlushIngestion);
             }
 
             Ok(DaemonResponse::ok_with_payload(serde_json::json!({"id": id})))
@@ -2461,14 +2459,14 @@ mod tests_memory_stats {
 }
 
 #[cfg(test)]
-mod tests_lifecycle {
+pub(crate) mod tests_lifecycle {
     use super::*;
     use crate::test_support::EnvVarGuard;
     use serial_test::serial;
     use std::os::unix::net::UnixStream;
 
     /// A HOME of its own, short enough for a socket path.
-    fn temp_home() -> (tempfile::TempDir, [EnvVarGuard; 3]) {
+    pub(crate) fn temp_home() -> (tempfile::TempDir, [EnvVarGuard; 3]) {
         let home = tempfile::Builder::new()
             .prefix("nsh-")
             .tempdir_in("/tmp")
@@ -2733,6 +2731,24 @@ mod tests_lifecycle {
             self.0.lock().unwrap().push(prompt.to_string());
             Ok(serde_json::json!([]))
         }
+    }
+
+    #[test]
+    fn project_switch_marker_of_the_hooks_is_not_a_command() {
+        let writer = Writer::new();
+        writer.db.create_session("s1", "/dev/ttys999", "zsh", 0).unwrap();
+        let suggested = writer
+            .db
+            .insert_conversation("s1", "build it", "command", "cargo build", None, false, true)
+            .unwrap();
+
+        writer.execute(failed_command("__nsh_project_switch"));
+
+        assert_eq!(writer.db.command_count().unwrap(), 0);
+        assert_eq!(
+            writer.db.find_pending_conversation("s1").unwrap(),
+            Some((suggested, "cargo build".to_string()))
+        );
     }
 
     #[test]

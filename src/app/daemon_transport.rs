@@ -35,6 +35,13 @@ pub(super) fn handle_daemon_send_command(action: DaemonSendAction) -> anyhow::Re
         return Ok(());
     }
 
+    // The shell hooks send this next to the real command. The daemon has no use for it,
+    // and if it arrives first, the wrapper gives the output of the real command away with it.
+    if matches!(&action, DaemonSendAction::Record { command, .. } if command == "__nsh_project_switch")
+    {
+        return Ok(());
+    }
+
     let session_id = match &action {
         DaemonSendAction::Record { session, .. } => session.clone(),
         DaemonSendAction::Heartbeat { session } => session.clone(),
@@ -181,4 +188,58 @@ pub(super) fn handle_daemon_read_command(action: DaemonReadAction) -> anyhow::Re
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::daemon::{DaemonRequest, DaemonResponse, daemon_socket_path};
+    use crate::global_daemon::tests_lifecycle::temp_home;
+    use serial_test::serial;
+    use std::sync::mpsc;
+
+    fn record(command: &str) -> DaemonSendAction {
+        DaemonSendAction::Record {
+            session: "s1".into(),
+            command: command.into(),
+            cwd: "/tmp".into(),
+            exit_code: 0,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            duration_ms: Some(5),
+            tty: "/dev/ttys999".into(),
+            pid: 0,
+            shell: "zsh".into(),
+        }
+    }
+
+    /// Gives the same answer to every request on `socket`, and reports the requests.
+    fn serve(socket: std::path::PathBuf, answer: DaemonResponse) -> mpsc::Receiver<DaemonRequest> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind socket");
+        let (requests, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                // Nothing to read: somebody only looked whether the socket is in use.
+                let Ok(request) = nsh_proto::sync_framing::read_message(&mut stream) else {
+                    continue;
+                };
+                let _ = requests.send(request);
+                let _ = nsh_proto::sync_framing::write_message(&mut stream, &answer);
+            }
+        });
+        received
+    }
+
+    #[test]
+    #[serial]
+    fn project_switch_marker_is_not_sent() {
+        let _home = temp_home();
+        let wrapper = serve(daemon_socket_path("s1"), DaemonResponse::ok());
+
+        handle_daemon_send_command(record("__nsh_project_switch")).unwrap();
+
+        assert!(
+            wrapper.try_recv().is_err(),
+            "the wrapper gives the output of the real command away with it"
+        );
+    }
 }
