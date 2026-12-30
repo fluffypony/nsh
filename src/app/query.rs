@@ -1,5 +1,6 @@
 use crate::json_display::emit;
 use std::io::Read;
+use std::time::Duration;
 
 /// How much of a piped text the model gets.
 const MAX_PIPED_CHARS: usize = 32_000;
@@ -60,7 +61,12 @@ async fn run_query(
     let mut query_text = words.join(" ");
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
-        let (piped, total) = read_piped(std::io::stdin())?;
+        let (piped, total) = read_piped_patiently(std::io::stdin(), Duration::from_secs(3), || {
+            eprintln!(
+                "nsh: waiting for the end of the text on stdin (if there is none, start nsh with < /dev/null)"
+            );
+        })
+        .await?;
         if total > MAX_PIPED_CHARS {
             let (first, last) = crate::util::shares(MAX_PIPED_CHARS);
             eprintln!(
@@ -113,6 +119,24 @@ async fn run_query(
     .await
 }
 
+/// Calls `notice` if the end of `input` does not come in time, and waits on: its writer can be slow,
+/// but it can also run for ever, or be a program that started nsh and left its stdin open.
+async fn read_piped_patiently(
+    input: impl Read + Send + 'static,
+    patience: Duration,
+    notice: impl FnOnce(),
+) -> anyhow::Result<(String, usize)> {
+    let mut reading = tokio::task::spawn_blocking(|| read_piped(input));
+    let read = match tokio::time::timeout(patience, &mut reading).await {
+        Ok(read) => read,
+        Err(_) => {
+            notice();
+            reading.await
+        }
+    };
+    Ok(read??)
+}
+
 /// Reads `input` to its end, so that the program that writes it is not stopped. Returns the text
 /// and its number of characters. A long text comes without its middle, because it can be endless.
 fn read_piped(mut input: impl Read) -> std::io::Result<(String, usize)> {
@@ -155,6 +179,24 @@ mod tests {
         assert!(sent.starts_with("x日日") && sent.ends_with("日\nFATAL out of memory"));
         assert!(sent.contains("\n[... 168021 characters left out ...]\n"));
         assert!(!sent.contains(char::REPLACEMENT_CHARACTER));
+    }
+
+    #[tokio::test]
+    async fn a_slow_piped_text_is_awaited_with_a_notice() {
+        use std::io::Write;
+        for (patience, expected_notices) in [(20, 1), (60_000, 0)] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            std::thread::spawn(move || {
+                writer.write_all(b"first, ").unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                writer.write_all(b"last").unwrap();
+            });
+            let mut notices = 0;
+            let patience = Duration::from_millis(patience);
+            let read = read_piped_patiently(reader, patience, || notices += 1).await;
+            assert_eq!(read.unwrap().0, "first, last");
+            assert_eq!(notices, expected_notices);
+        }
     }
 
     #[test]
