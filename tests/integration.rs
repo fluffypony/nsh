@@ -774,6 +774,28 @@ fn a_damaged_database_is_named_as_the_reason() {
 
 #[cfg(unix)]
 #[test]
+fn a_failed_reset_does_not_end_the_chat() {
+    let home = test_home();
+    let start = run_nsh_until(home.path(), &["cost"], |output| output.status.success());
+    assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+    let db = rusqlite::Connection::open(home.path().join(".nsh/nsh.db")).unwrap();
+    db.execute_batch("ALTER TABLE conversations RENAME TO gone").unwrap();
+    let messages = home.path().join("messages");
+    std::fs::write(&messages, "reset\nreset\n").unwrap();
+
+    let output = nsh_command(home.path())
+        .arg("chat")
+        .stdin(std::fs::File::open(&messages).unwrap())
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("cannot clear the context").count(), 2, "{stderr}");
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_reader_that_stops_early_is_no_crash() {
     let home = test_home();
     let mut nsh = nsh_command(home.path())

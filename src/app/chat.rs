@@ -55,8 +55,12 @@ pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
         match line {
             "exit" | "quit" => break,
             "reset" => {
-                db.clear_conversations(&session_id)?;
-                eprintln!("Context cleared.");
+                match db.clear_conversations(&session_id) {
+                    Ok(()) => eprintln!("Context cleared."),
+                    Err(error) => {
+                        eprintln!("\x1b[33mnsh: cannot clear the context: {error}\x1b[0m")
+                    }
+                }
                 continue;
             }
             _ => {}
