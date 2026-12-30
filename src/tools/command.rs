@@ -697,6 +697,10 @@ fn normalize_cd_command(command: &str, db: &dyn DbAccess, session_id: &str) -> O
     let trimmed = command.trim();
     let rest = trimmed.strip_prefix("cd ")?;
     let rest = rest.trim();
+    // More than a `cd`: leave the line as it is
+    if rest.contains([';', '&', '|', '<', '>', '`', '\n']) || rest.contains("$(") {
+        return None;
+    }
     if rest.is_empty() {
         return Some("cd".to_string());
     }
@@ -1405,6 +1409,23 @@ mod tests {
 
         let normalized = normalize_cd_command("cd into the blink folder", &db, session).unwrap();
         assert_eq!(normalized, "cd blink-simulated");
+    }
+
+    #[test]
+    fn test_normalize_cd_command_leaves_compound_lines_alone() {
+        let db = crate::db::Db::open_in_memory().expect("in-memory db");
+        for line in [
+            "cd myproject && npm install",
+            "cd build && make -j8",
+            "cd myproject; ls",
+            "cd myproject || mkdir myproject",
+            "cd $(git rev-parse --show-toplevel)",
+        ] {
+            assert_eq!(
+                normalize_command_for_prefill(line, "build it", &db, "s"),
+                line
+            );
+        }
     }
 
     #[test]
