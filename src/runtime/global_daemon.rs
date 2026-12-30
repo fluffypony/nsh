@@ -3179,6 +3179,26 @@ pub(crate) mod tests_lifecycle {
 
     #[test]
     #[serial]
+    fn summary_prompts_follow_a_changed_redaction_pattern() {
+        let _home = temp_home();
+        let model = Model::start();
+        let _daemon = DaemonProcess::start(model.server.address().port());
+        let path = crate::config::Config::path();
+        let config = std::fs::read_to_string(&path).unwrap();
+        let pattern = "[redaction]\npatterns = [\"went wrong\"]";
+        std::fs::write(&path, format!("{config}\n{pattern}\n")).unwrap();
+
+        ask_daemon(&failed_command("make")).expect("record");
+        flush_memory();
+
+        let requests = model.summary_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("something"), "{requests:?}");
+        assert!(!requests[0].contains("went wrong"), "{requests:?}");
+    }
+
+    #[test]
+    #[serial]
     fn memory_buffer_is_flushed_when_no_more_commands_come() {
         let _home = temp_home();
         let mut config = crate::config::Config::default();
