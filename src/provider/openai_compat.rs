@@ -106,12 +106,6 @@ impl OpenAICompatProvider {
             body["max_tokens"] = json!(request.max_tokens);
         }
 
-        // Some models (e.g., codex-only) may not support tool/function calling — strip tools
-        let model_is_codex_like = model.contains("codex");
-        if model_is_codex_like || !caps.supports_tool_calling {
-            tools.clear();
-        }
-
         if !tools.is_empty() {
             // When the model supports strict tool schemas, attempt per-tool normalization.
             // Tools with compatible schemas get strict: true; incompatible tools are left
@@ -2814,6 +2808,26 @@ mod tests {
             }
         }
         assert_eq!(pieces, 8);
+    }
+
+    #[test]
+    fn codex_models_get_the_tools() {
+        let tools = vec![ToolDefinition {
+            name: "read_file".into(),
+            description: "d".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+        let request = make_chat_request(
+            "gpt-5.2-codex",
+            "",
+            vec![],
+            tools,
+            ToolChoice::Required,
+            None,
+        );
+        let body = make_openai_provider().build_request_body(&request);
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(body["tool_choice"], "required");
     }
 }
 

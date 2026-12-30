@@ -268,11 +268,7 @@ impl<'a> QuerySession<'a> {
             system: self.prompt.system.clone(),
             messages: self.prompt.messages.clone(),
             tools: tool_defs.to_vec(),
-            tool_choice: if self.model_capabilities().supports_tool_calling {
-                ToolChoice::Required
-            } else {
-                ToolChoice::Auto
-            },
+            tool_choice: ToolChoice::Required,
             max_tokens: 4096,
             stream: true,
             extra_body,

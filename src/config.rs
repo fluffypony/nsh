@@ -1104,7 +1104,6 @@ fn default_mcp_timeout() -> u64 {
 // ── Model capabilities (heuristics) ───────────────────────────
 #[derive(Debug, Clone, Copy)]
 pub struct ModelCapabilities {
-    pub supports_tool_calling: bool,
     pub supports_web_search: bool,
     pub supports_json_mode: bool,
     /// Provider-native JSON Schema enforcement (`response_format.type = "json_schema"`).
@@ -1135,9 +1134,8 @@ pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
     let m = model.to_lowercase();
     let p = provider.to_lowercase();
 
-    // Defaults assume tools+json work; web search disabled unless explicitly known
+    // Defaults assume json works; web search disabled unless explicitly known
     let mut caps = ModelCapabilities {
-        supports_tool_calling: true,
         supports_web_search: false,
         supports_json_mode: true,
         supports_structured_output: false,
@@ -1145,9 +1143,7 @@ pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
         uses_max_completion_tokens: false,
     };
 
-    // Codex-like models often omit standard tool-calling
     if m.contains("codex") {
-        caps.supports_tool_calling = false;
         caps.supports_json_mode = false; // conservative
     }
 
@@ -1203,9 +1199,8 @@ mod tests_model_capabilities {
     use super::model_capabilities;
 
     #[test]
-    fn codex_models_disable_tools_and_json() {
+    fn codex_models_disable_json() {
         let caps = model_capabilities("openai", "gpt-5.2-codex");
-        assert!(!caps.supports_tool_calling);
         assert!(!caps.supports_json_mode);
         assert!(!caps.supports_web_search);
     }
@@ -1213,7 +1208,6 @@ mod tests_model_capabilities {
     #[test]
     fn openai_gpt_52_supports_json_and_maybe_websearch() {
         let caps = model_capabilities("openai", "gpt-5.2");
-        assert!(caps.supports_tool_calling);
         assert!(caps.supports_json_mode);
         assert!(caps.supports_web_search); // heuristic: true for gpt-5.2/openai
     }
@@ -1221,7 +1215,6 @@ mod tests_model_capabilities {
     #[test]
     fn anthropic_supports_tools_but_not_openai_json_mode() {
         let caps = model_capabilities("anthropic", "claude-3.5-sonnet");
-        assert!(caps.supports_tool_calling);
         assert!(!caps.supports_json_mode);
     }
 }
