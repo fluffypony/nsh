@@ -9,7 +9,7 @@ pub(super) fn handle_doctor_command(
     if let Some(DoctorAction::Capture) = action {
         let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".to_string());
         let daemon_socket = crate::daemon::daemon_socket_path(&session_id);
-        let daemon_running = crate::daemon_client::is_daemon_running(&session_id);
+        let daemon_running = crate::daemon_client::wrapper_answers(&session_id);
         let wrapped = std::env::var("NSH_PTY_ACTIVE").is_ok();
         let output_capture_active = daemon_running && wrapped;
 
@@ -39,7 +39,10 @@ pub(super) fn handle_doctor_command(
             eprintln!("  hint: start your shell with `nsh wrap` (or keep it in your rc file)");
         }
         if wrapped && !daemon_running {
-            eprintln!("  hint: restart the wrapped shell to recreate daemon socket");
+            eprintln!(
+                "  hint: open a new terminal. If that does not help, the `nsh` program that wraps \
+                 your shell is an old one: run the installer again, then open a new terminal"
+            );
         }
         return Ok(());
     }

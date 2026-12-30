@@ -95,25 +95,17 @@ pub fn try_send_request(session_id: &str, request: &DaemonRequest) -> Option<Dae
     send_request(session_id, request).ok()
 }
 
-pub fn is_daemon_running(session_id: &str) -> bool {
-    #[cfg(not(unix))]
-    {
-        let _ = session_id;
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let socket_path = crate::daemon::daemon_socket_path(session_id);
-        if !socket_path.exists() {
-            return false;
-        }
-        UnixStream::connect(&socket_path)
-            .and_then(|s| {
-                s.set_write_timeout(Some(Duration::from_millis(100)))?;
-                Ok(s)
-            })
-            .is_ok()
-    }
+/// Whether the wrapper of a session does its work. The ones from before version 0.2 accept each
+/// connection, but on macOS they drop most requests.
+#[cfg(unix)]
+pub fn wrapper_answers(session_id: &str) -> bool {
+    let request = DaemonRequest::Scrollback { max_lines: 1 };
+    (0..3).all(|_| send_request_once(session_id, &request).is_ok())
+}
+
+#[cfg(not(unix))]
+pub fn wrapper_answers(_session_id: &str) -> bool {
+    false
 }
 
 /// Check whether the global daemon is running and reachable.
@@ -446,12 +438,12 @@ mod tests {
         let req = crate::daemon::DaemonRequest::Status;
         assert!(super::send_request("s", &req).is_err());
         assert!(super::try_send_request("s", &req).is_none());
-        assert!(!super::is_daemon_running("s"));
+        assert!(!super::wrapper_answers("s"));
     }
 
     #[cfg(unix)]
     mod unix_tests {
-        use super::super::{is_daemon_running, send_request, try_send_request};
+        use super::super::{send_request, try_send_request, wrapper_answers};
         use crate::daemon::{DaemonRequest, DaemonResponse};
         use crate::test_support::EnvVarGuard;
         use serial_test::serial;
@@ -530,11 +522,6 @@ mod tests {
         fn try_send_request_returns_none_when_no_socket() {
             let result = try_send_request("nonexistent_session_xyz", &DaemonRequest::Status);
             assert!(result.is_none());
-        }
-
-        #[test]
-        fn is_daemon_running_returns_false_for_nonexistent_session() {
-            assert!(!is_daemon_running("nonexistent_session_xyz"));
         }
 
         #[test]
@@ -653,25 +640,31 @@ mod tests {
         }
 
         #[test]
-        fn is_daemon_running_false_for_socket_path_that_does_not_exist() {
-            let id = format!("test_no_daemon_{}", std::process::id());
-            assert!(!is_daemon_running(&id));
-        }
-
-        #[test]
         #[serial]
-        fn is_daemon_running_true_when_socket_accepts() {
+        fn a_wrapper_that_drops_requests_does_not_answer() {
             let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
-            let session_id = format!("test_running_{}", std::process::id());
-            let sock_path = crate::daemon::daemon_socket_path(&session_id);
-            if let Some(parent) = sock_path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
+            assert!(!wrapper_answers("s"));
+
+            let socket = crate::daemon::daemon_socket_path("s");
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            for requests_to_answer in [1, 3] {
+                let _ = std::fs::remove_file(&socket);
+                let listener = UnixListener::bind(&socket).unwrap();
+                let wrapper = std::thread::spawn(move || {
+                    for _ in 0..requests_to_answer {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let _: DaemonRequest =
+                            nsh_proto::sync_framing::read_message(&mut stream).unwrap();
+                        let answer = DaemonResponse::ok();
+                        nsh_proto::sync_framing::write_message(&mut stream, &answer).unwrap();
+                    }
+                    if requests_to_answer < 3 {
+                        drop(listener.accept().unwrap());
+                    }
+                });
+                assert_eq!(wrapper_answers("s"), requests_to_answer == 3);
+                wrapper.join().unwrap();
             }
-            let _ = std::fs::remove_file(&sock_path);
-            let _listener = UnixListener::bind(&sock_path).unwrap();
-            let result = is_daemon_running(&session_id);
-            let _ = std::fs::remove_file(&sock_path);
-            assert!(result);
         }
 
         #[test]
