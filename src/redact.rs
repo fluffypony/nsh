@@ -799,10 +799,11 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     // Upper-case names only, as in .env files. In lower case these words are
     // mostly ordinary variables, and `PASS: name` is the output of a test. A
     // `..._KEY` can also name a cache entry or a column, so its value must look
-    // random.
+    // random. A Unicode \b makes this search 100 times slower in text that is not
+    // plain ASCII.
     SecretPattern {
         id: "secret-variable",
-        pattern: r#"\b(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS|(?P<key>[A-Z0-9]+_KEY))(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*(?:base64:)?)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"`\s;,\\\x00]|$)"#,
+        pattern: r#"(?-u:\b)(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS|(?P<key>[A-Z0-9]+_KEY))(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*(?:base64:)?)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"`\s;,\\\x00]|$)"#,
         keywords: &["SECRET", "TOKEN", "PASS", "_KEY"],
         case_insensitive: false,
     },
