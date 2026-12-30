@@ -108,6 +108,8 @@ end
 
 # ── Hook functions (ALWAYS defined unconditionally) ─────
 function __nsh_preexec --on-event fish_preexec
+    # Without this check fish prints an error for each call when nsh has left the PATH
+    command -q nsh; or return
     set -g __nsh_cmd $argv[1]
     set -g __nsh_cmd_start (date -u +%Y-%m-%dT%H:%M:%SZ)
     set -g __nsh_cmd_start_epoch (date +%s)
@@ -129,6 +131,7 @@ end
 
 function __nsh_postexec --on-event fish_postexec
     set -l exit_code $status
+    command -q nsh; or return
 
     # OSC 133;D — command finished with exit code
     printf '\033]133;D;%d\007' $exit_code
@@ -261,6 +264,7 @@ end
 
 # ── Check for pending commands ──────────────────────────
 function __nsh_check_pending --on-event fish_prompt
+    command -q nsh; or return
     # Atomic JSON payload file (new format)
     set -l payload_file "$HOME/.nsh/pending_$NSH_SESSION_ID.json"
     if test -f $payload_file
@@ -306,7 +310,7 @@ end
 # ── Cleanup (with session-owner guard) ──────────────────
 function __nsh_cleanup --on-event fish_exit
     if test "$fish_pid" = "$__NSH_SESSION_OWNER_PID"
-        nsh session end --session $NSH_SESSION_ID 2>/dev/null
+        command -q nsh; and nsh session end --session $NSH_SESSION_ID 2>/dev/null
         if set -q NSH_TTY
             set -l _tty_safe (string replace -a '/' '_' "$NSH_TTY")
             command rm -f "$HOME/.nsh/cwd_$_tty_safe" 2>/dev/null

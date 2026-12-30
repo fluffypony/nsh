@@ -678,6 +678,19 @@ fn fish_gives_no_hint_for_ignored_exit_codes() {
 }
 
 #[test]
+fn fish_prints_no_errors_when_nsh_is_gone() {
+    for program in installed("fish") {
+        let mut shell = Shell::open(&program, "", "");
+        std::fs::remove_file(shell.path("bin/nsh")).unwrap();
+        let start = shell.output.len();
+        shell.line("true");
+        shell.exit("exit");
+        let output = String::from_utf8_lossy(&shell.output[start..]);
+        assert!(!output.contains("nsh"), "{output}");
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
