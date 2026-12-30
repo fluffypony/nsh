@@ -836,9 +836,7 @@ impl PtyRemoteState {
 
     pub fn inject_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.remote_input_write) };
-        rustix::io::write(fd, bytes)
-            .map(|_| ())
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+        write_all(&fd, bytes)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
@@ -1149,7 +1147,8 @@ pub fn pump_loop(
             tv_nsec: timeout_ns % 1_000_000_000,
         };
 
-        let stdin_flags = if pending_pty_write.len() < MAX_PENDING {
+        // The keyboard and remote devices have to wait when the shell does not read
+        let input_flags = if pending_pty_write.len() < MAX_PENDING {
             PollFlags::IN
         } else {
             PollFlags::empty()
@@ -1160,7 +1159,7 @@ pub fn pump_loop(
             PollFlags::IN | PollFlags::OUT
         };
         let mut poll_fds: Vec<PollFd> = vec![
-            PollFd::new(&real_stdin, stdin_flags),
+            PollFd::new(&real_stdin, input_flags),
             PollFd::new(&pty_master, pty_flags),
         ];
 
@@ -1168,7 +1167,7 @@ pub fn pump_loop(
         let remote_input_idx = poll_fds.len();
         poll_fds.push(PollFd::from_borrowed_fd(
             unsafe { BorrowedFd::borrow_raw(remote_input_read.as_raw_fd()) },
-            PollFlags::IN,
+            input_flags,
         ));
 
         let daemon_idx = daemon_listener.as_ref().map(|l| {
@@ -1386,18 +1385,6 @@ fn handle_io(
             Err(e) if e == rustix::io::Errno::INTR || e == rustix::io::Errno::AGAIN => {}
             Err(_) => return true,
         }
-    }
-
-    // Hard cap pending PTY write buffer growth to avoid runaway memory
-    const HARD_CAP: usize = 256 * 1024 * 4;
-    const TARGET: usize = 256 * 1024;
-    if pending_pty_write.len() > HARD_CAP {
-        let drain_amount = pending_pty_write.len() - TARGET;
-        tracing::warn!(
-            "nsh: pending PTY write buffer overflow, dropping {} bytes of input",
-            drain_amount
-        );
-        pending_pty_write.drain(0..drain_amount);
     }
 
     // Do NOT return early on HUP — there may still be unread data in the PTY
@@ -2327,17 +2314,17 @@ mod tests {
         })
     }
 
-    /// Runs the pump for `shell` until it ends. Returns the exit code, if the pump knows it,
-    /// and what the terminal showed.
-    fn pumped(
+    /// Runs the pump for `shell` until it ends, and `remote` while it runs. Returns the exit
+    /// code, if the pump knows it, and what the terminal showed.
+    fn pumped<T>(
         master: std::os::fd::OwnedFd,
         shell: std::process::Child,
+        remote: impl FnOnce() -> T,
     ) -> Option<(Option<i32>, String)> {
         use std::io::{Read, Seek};
         use std::os::fd::AsFd;
 
-        let home = tempfile::tempdir().unwrap();
-        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        let _home = crate::test_support::temp_home();
         let (stdin, _keyboard) = std::io::pipe().unwrap();
         let mut terminal = tempfile::tempfile().unwrap();
         let stdout = terminal.try_clone().unwrap();
@@ -2353,6 +2340,7 @@ mod tests {
             );
             ended.send(code).unwrap();
         });
+        let _remote = remote();
         let code = end.recv_timeout(Duration::from_secs(20)).ok()?;
 
         let mut shown = Vec::new();
@@ -2441,7 +2429,7 @@ mod tests {
     fn the_pump_ends_with_the_shell() {
         let pty = crate::pty::create_pty().unwrap();
         let script = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo line $i; done";
-        let (_, shown) = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
+        let (_, shown) = pumped(pty.master, shell(script, pty.slave), || ()).expect("the pump goes on");
         // macOS throws away what was not read when the last program closes the terminal
         assert!(cfg!(target_os = "macos") || shown.ends_with("line 3000\r\n"));
     }
@@ -2456,9 +2444,45 @@ mod tests {
             std::thread::spawn(move || while rustix::io::write(&terminal, b"tick\n").is_ok() {});
         }
         let script = "sleep 0.3; echo last words; exit 7";
-        let (code, shown) = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
+        let (code, shown) = pumped(pty.master, shell(script, pty.slave), || ()).expect("the pump goes on");
         assert!(shown.contains("last words"));
         assert_eq!(code, Some(7));
+    }
+
+    // A paste from a remote device waits until the shell reads it, however long it is.
+    #[test]
+    #[serial_test::serial]
+    fn a_long_remote_paste_arrives_complete() {
+        use crate::daemon::DaemonRequest;
+
+        let paste: String = (0..100_000).map(|i| format!("line {i} of the paste\n")).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, received) = (dir.path().join("ready"), dir.path().join("received"));
+        let script = format!(
+            "stty raw -echo <&1; touch {ready:?}; sleep 0.5; sed '/99999 of/q' <&1 >{received:?}"
+        );
+        let remote = || {
+            let socket = crate::daemon::daemon_socket_path("default");
+            while !ready.exists() || !socket.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let client = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            let send = |request| {
+                nsh_proto::sync_framing::write_message(&mut &client, &request).unwrap();
+            };
+            send(DaemonRequest::StreamAttach { session: "default".into(), peer_id: None });
+            nsh_proto::sync_framing::read_frame(&mut &client).unwrap();
+            for bytes in paste.as_bytes().chunks(50_000) {
+                send(DaemonRequest::StreamInput { bytes: bytes.to_vec() });
+            }
+            assert!(received.exists(), "the pump takes everything before the shell reads");
+            client
+        };
+        let pty = crate::pty::create_pty().unwrap();
+        pumped(pty.master, shell(&script, pty.slave), remote).expect("the pump goes on");
+        let received = std::fs::read_to_string(received).unwrap();
+        let lines = received.lines().count();
+        assert!(received == paste, "{lines} lines, from {:?}", received.lines().next());
     }
 
     /// Attaches a remote client and returns its connection after the first reply.
