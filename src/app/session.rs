@@ -49,11 +49,10 @@ pub(super) fn handle_session_command(action: SessionAction) -> anyhow::Result<()
             };
             let response =
                 global_daemon_payload::<crate::daemon::SessionLabelUpdatePayload>(&request)?;
-            if response.updated {
-                eprintln!("nsh: session labeled \"{label}\"");
-            } else {
-                eprintln!("nsh: session not found");
+            if !response.updated {
+                anyhow::bail!("session not found");
             }
+            eprintln!("nsh: session labeled \"{label}\"");
         }
         SessionAction::LastCwd { tty } => {
             let config = crate::config::Config::load().unwrap_or_default();

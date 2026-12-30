@@ -588,27 +588,21 @@ fn test_cost_today() {
 #[test]
 fn test_session_label_missing_session() {
     let home = test_home();
-    let output = run_nsh(
-        home.path(),
-        &[
-            "session",
-            "label",
-            "test-label",
-            "--session",
-            "nonexistent-session-id",
-        ],
-    );
+    let label = |own: &str, session: &str| {
+        let output = nsh_command(home.path())
+            .args(["session", "label", "test-label", "--session", session])
+            .env("NSH_SESSION_ID", own)
+            .output()
+            .expect("failed to run nsh command");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{stderr}");
+        stderr
+    };
 
-    assert!(
-        output.status.success(),
-        "nsh session label should succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("not found"),
-        "Expected 'not found' for missing session, got: {stderr}"
-    );
+    let error = label("unknown", "unknown");
+    assert!(error.contains("not found"), "{error}");
+    let error = label("own", "of-another-shell");
+    assert!(error.contains("cannot access session 'of-another-shell'"), "{error}");
 }
 #[test]
 fn update_checker_builder_preserves_configuration() {
