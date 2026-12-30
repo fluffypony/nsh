@@ -78,11 +78,14 @@ impl OpenAICompatProvider {
         );
         let anthropic = is_anthropic_model(&model);
 
-        let mut messages = if anthropic {
-            build_openai_messages(&request.messages, "")
-        } else {
-            build_openai_messages(&request.messages, &request.system)
-        };
+        let mut messages = build_openai_messages(&request.messages, &request.system);
+        if anthropic && !request.system.is_empty() {
+            messages[0]["content"] = json!([{
+                "type": "text",
+                "text": &request.system,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        }
         if self.base_url == crate::provider::routing::GEMINI_BASE_URL {
             self.attach_thought_signatures(&mut messages);
         }
@@ -140,14 +143,6 @@ impl OpenAICompatProvider {
                 ToolChoice::None => "none",
                 ToolChoice::Auto => "auto",
             });
-        }
-
-        if anthropic {
-            body["system"] = json!([{
-                "type": "text",
-                "text": &request.system,
-                "cache_control": {"type": "ephemeral"}
-            }]);
         }
 
         // Optional native web search tool hint for OpenAI endpoints (non-critical)
@@ -1510,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn build_request_body_anthropic_system_as_array() {
+    fn build_request_body_anthropic_system_message_has_cache_control() {
         let provider = make_provider();
         let req = make_chat_request(
             "claude-3.5-sonnet",
@@ -1526,16 +1521,17 @@ mod tests {
             None,
         );
         let body = provider.build_request_body(&req);
-        let sys = body["system"].as_array().unwrap();
-        assert_eq!(sys.len(), 1);
-        assert_eq!(sys[0]["type"], "text");
-        assert_eq!(sys[0]["text"], "You are an assistant");
-        assert_eq!(sys[0]["cache_control"]["type"], "ephemeral");
-        let msgs = body["messages"].as_array().unwrap();
-        assert!(
-            !msgs.iter().any(|m| m["role"] == "system"),
-            "anthropic model should not have system in messages"
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "system", "content": [{
+                "type": "text",
+                "text": "You are an assistant",
+                "cache_control": {"type": "ephemeral"}
+            }]})
         );
+        assert_eq!(body["messages"][1]["role"], "user");
+        // Gateways drop this field, because the chat completions format does not have it.
+        assert!(body.get("system").is_none());
     }
 
     #[test]
@@ -1770,28 +1766,6 @@ mod tests {
     }
 
     #[test]
-    fn build_request_body_anthropic_no_system_in_messages() {
-        let provider = make_provider();
-        let req = make_chat_request(
-            "anthropic/claude-3-haiku",
-            "system prompt here",
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: "hi".into() }],
-            }],
-            vec![],
-            ToolChoice::Auto,
-            None,
-        );
-        let body = provider.build_request_body(&req);
-        let msgs = body["messages"].as_array().unwrap();
-        for m in msgs {
-            assert_ne!(m["role"], "system");
-        }
-        assert!(body["system"].is_array());
-    }
-
-    #[test]
     fn build_request_body_non_anthropic_system_in_messages() {
         let provider = make_provider();
         let req = make_chat_request(
@@ -1843,26 +1817,6 @@ mod tests {
     #[test]
     fn is_anthropic_model_claude_substring() {
         assert!(is_anthropic_model("openrouter/claude-3.5-sonnet"));
-    }
-
-    #[test]
-    fn build_request_body_anthropic_cache_control_on_system() {
-        let provider = make_provider();
-        let req = make_chat_request(
-            "claude-3-haiku",
-            "be brief",
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: "hi".into() }],
-            }],
-            vec![],
-            ToolChoice::Auto,
-            None,
-        );
-        let body = provider.build_request_body(&req);
-        let sys = body["system"].as_array().unwrap();
-        assert_eq!(sys[0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(sys[0]["text"], "be brief");
     }
 
     #[test]
@@ -2035,25 +1989,6 @@ mod tests {
             debug_provider_name: "test".into(),
         });
         assert!(provider.is_ok());
-    }
-
-    #[test]
-    fn build_request_body_anthropic_no_system_message_in_messages_array() {
-        let provider = make_provider();
-        let req = make_chat_request(
-            "claude-3.5-sonnet",
-            "sys prompt",
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: "q".into() }],
-            }],
-            vec![],
-            ToolChoice::Auto,
-            None,
-        );
-        let body = provider.build_request_body(&req);
-        let msgs = body["messages"].as_array().unwrap();
-        assert!(msgs.iter().all(|m| m["role"] != "system"));
     }
 
     #[test]
@@ -2375,9 +2310,8 @@ mod tests {
             None,
         );
         let body = provider.build_request_body(&req);
-        assert!(body["system"].is_array());
-        let sys = body["system"].as_array().unwrap();
-        assert_eq!(sys[0]["text"], "");
+        let msgs = body["messages"].as_array().unwrap();
+        assert!(msgs.iter().all(|m| m["role"] != "system"));
     }
 
     #[test]
@@ -2405,10 +2339,7 @@ mod tests {
         assert_eq!(body["temperature"], 0.3);
         let tools = body["tools"].as_array().unwrap();
         assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-        let sys = body["system"].as_array().unwrap();
-        assert_eq!(sys[0]["text"], "system text");
-        let msgs = body["messages"].as_array().unwrap();
-        assert!(msgs.iter().all(|m| m["role"] != "system"));
+        assert_eq!(body["messages"][0]["content"][0]["text"], "system text");
     }
 
     #[test]
