@@ -20,6 +20,9 @@ use crate::tools::write_file::{
 use crate::util::{visible, visible_line};
 use serde_json::json;
 
+const MAX_REPLY_TOKENS: u32 = 32768;
+const MAX_FAILURES_IN_A_ROW: u32 = 5;
+
 pub fn coding_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -217,6 +220,8 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
     let max_iterations = config.execution.effective_max_tool_iterations();
     let mut modified_files = HashSet::<String>::new();
     let display = crate::streaming::StreamDisplay::new(&config.display, false);
+    let mut failures_in_a_row = 0;
+    let mut cut_replies = 0;
 
     for step in 1..=max_iterations {
         if cancelled.load(Ordering::SeqCst) {
@@ -232,7 +237,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             messages: messages.clone(),
             tools: coding_tool_definitions(),
             tool_choice: ToolChoice::Auto,
-            max_tokens: 32768,
+            max_tokens: MAX_REPLY_TOKENS,
             stream: true,
             extra_body: None,
             response_format: None,
@@ -270,7 +275,11 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         let (mut rx, used_model) = match started {
             Ok(r) => r,
             Err(e) => {
-                if step == max_iterations || is_permanent_failure(&e) {
+                failures_in_a_row += 1;
+                if failures_in_a_row == MAX_FAILURES_IN_A_ROW
+                    || step == max_iterations
+                    || is_permanent_failure(&e)
+                {
                     return Err(e);
                 }
                 eprintln!("\x1b[33m⚠ LLM call failed: {e}, retrying...\x1b[0m");
@@ -278,15 +287,20 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                 continue;
             }
         };
-        let response = match display.consume_stream(&mut rx, cancelled).await {
+        let (response, truncated) = match display.consume_stream(&mut rx, cancelled).await {
             Ok(reply) => {
                 super::record_usage(db, session_id, config, &used_model, &reply);
-                reply.message
+                (reply.message, reply.truncated)
             }
             Err(e) => {
                 // Otherwise the user stopped the agent, or the model refused to answer.
                 let from_provider = e.is::<ProviderError>();
-                if step == max_iterations || !from_provider || is_permanent_failure(&e) {
+                failures_in_a_row += 1;
+                if failures_in_a_row == MAX_FAILURES_IN_A_ROW
+                    || step == max_iterations
+                    || !from_provider
+                    || is_permanent_failure(&e)
+                {
                     return Err(e);
                 }
                 eprintln!("\x1b[33m⚠ Stream error: {e}\x1b[0m");
@@ -302,6 +316,21 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                     .unwrap_or_else(|_| format!("{response:?}")),
             );
         }
+        failures_in_a_row = 0;
+        if truncated {
+            cut_replies += 1;
+            anyhow::ensure!(
+                cut_replies < 3,
+                "the token limit ({MAX_REPLY_TOKENS} for one reply) cut three replies in a row"
+            );
+            let answer = answer_to_cut_reply(&response, &boundary);
+            if !response.content.is_empty() {
+                messages.push(response);
+            }
+            messages.push(answer);
+            continue;
+        }
+        cut_replies = 0;
         let mut tool_results = Vec::new();
         let mut finished: Option<String> = None;
 
@@ -462,16 +491,15 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         }
 
         if let Some(summary) = finished {
-            eprintln!("\x1b[1;36m✓ Coding agent finished.\x1b[0m");
-            if modified_files.is_empty() {
-                return Ok(summary);
+            let mut report = summary;
+            if !modified_files.is_empty() {
+                let mut changed: Vec<String> = modified_files.into_iter().collect();
+                changed.sort();
+                report += &format!("\n\nFiles changed:\n- {}", changed.join("\n- "));
             }
-            let mut changed: Vec<String> = modified_files.into_iter().collect();
-            changed.sort();
-            return Ok(format!(
-                "{summary}\n\nFiles changed:\n- {}",
-                changed.join("\n- ")
-            ));
+            eprintln!("\x1b[1;36m✓ Coding agent finished.\x1b[0m");
+            eprintln!("{}", visible(&report));
+            return Ok(report);
         }
 
         if tool_results.is_empty() {
@@ -676,6 +704,34 @@ async fn wait_for_file_tool(
             "{name} timed out after {}s",
             limit.as_secs()
         ))),
+    }
+}
+
+/// None of the calls in a reply that the token limit cut have run.
+fn answer_to_cut_reply(reply: &Message, boundary: &str) -> Message {
+    let note = "Your reply was cut at the token limit, and no tool call in it ran. Send less in one reply: write the first part of a long file with write_file and add the other parts with patch_file.";
+    let results: Vec<ContentBlock> = reply
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } => Some(ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: crate::security::wrap_tool_result(name, note, boundary),
+                is_error: true,
+            }),
+            _ => None,
+        })
+        .collect();
+    if results.is_empty() {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: note.into() }],
+        }
+    } else {
+        Message {
+            role: Role::Tool,
+            content: results,
+        }
     }
 }
 
