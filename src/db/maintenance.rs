@@ -53,9 +53,15 @@ impl Db {
             .execute_batch("INSERT INTO commands_fts(commands_fts) VALUES('optimize')")
     }
 
+    /// Checks a search index and compares it with its table, which SQLite skips without rank 1.
+    fn check_index(&self, index: &str) -> rusqlite::Result<()> {
+        self.conn.execute_batch(&format!(
+            "INSERT INTO {index}({index}, rank) VALUES('integrity-check', 1)"
+        ))
+    }
+
     pub fn check_fts_integrity(&self) -> rusqlite::Result<()> {
-        self.conn
-            .execute_batch("INSERT INTO commands_fts(commands_fts) VALUES('integrity-check')")
+        self.check_index("commands_fts")
     }
 
     #[cfg(test)]
@@ -255,10 +261,7 @@ impl Db {
             "resource_memory_fts",
             "knowledge_vault_fts",
         ] {
-            if let Err(e) = self.conn.execute(
-                &format!("INSERT INTO {table}({table}) VALUES('integrity-check')"),
-                [],
-            ) {
+            if let Err(e) = self.check_index(table) {
                 write!(out, "FAILED ({table}): {e}. Rebuilding... ")?;
                 let rebuilt = self
                     .conn

@@ -8348,6 +8348,31 @@ use rusqlite::params;
     }
 
     #[test]
+    #[serial_test::serial]
+    fn test_doctor_repairs_search_indexes_that_miss_rows() {
+        let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
+        let db = test_db();
+        db.insert_command("s1", "cargo build", "/tmp", Some(0), "2025-06-01T00:00:00Z", None, None, "", "", 0)
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO episodic_memory (id, event_type, summary)
+                 VALUES ('ep_1', 'command_execution', 'ran cargo build');
+                 INSERT INTO commands_fts(commands_fts) VALUES ('delete-all');
+                 INSERT INTO episodic_memory_fts(episodic_memory_fts) VALUES ('delete-all');",
+            )
+            .unwrap();
+
+        let report = db.run_doctor(30, true, true, &crate::config::Config::default()).unwrap();
+
+        assert!(!report.failed, "{}", report.text);
+        for table in ["commands_fts", "episodic_memory_fts"] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH 'cargo'");
+            assert_eq!(count(&db.conn, &sql), 1, "{table}\n{}", report.text);
+        }
+    }
+
+    #[test]
     fn test_search_history_advanced_regex_only_no_fts_v2() {
         let db = test_db();
         db.insert_command(
