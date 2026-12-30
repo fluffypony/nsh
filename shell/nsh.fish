@@ -6,11 +6,13 @@
 # only nsh-core installed (or a broken/partial install) is left unwrapped
 # and still gets functions + hooks rather than a hung shell.
 if not set -q NSH_PTY_ACTIVE; and not set -q NSH_NO_WRAP; and status is-interactive
-    if test -t 0; and test -t 1; and command -q nsh
+    # `nsh init fish | source` gives this script the pipe as stdin, so test the
+    # other two streams, and hand the wrapper the terminal through stdout.
+    if test -t 1; and test -t 2; and command -q nsh
         if not set -q NSH_WRAP_SESSION_ID
             set -gx NSH_WRAP_SESSION_ID "__SESSION_ID__"
         end
-        exec nsh wrap
+        exec nsh wrap <&1
     end
 end
 

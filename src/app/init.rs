@@ -108,6 +108,14 @@ mod tests {
         );
     }
 
+    // The documented setup is `nsh init fish | source`, where stdin is the pipe.
+    #[test]
+    fn test_fish_wrap_does_not_depend_on_stdin() {
+        let script = generate_init_script("fish");
+        assert!(!script.contains("test -t 0"));
+        assert!(script.contains("exec nsh wrap <&1"));
+    }
+
     #[test]
     fn test_zsh_wrap_sets_wrap_session_id() {
         let script = generate_init_script("zsh");
