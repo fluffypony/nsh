@@ -29,8 +29,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 struct Row {
     /// What the screen shows.
     shown: String,
-    /// What the history does not have yet: the text, and whether the line goes on in the
-    /// next row.
+    /// What the history does not have yet: the text, which is longer than `shown` when the
+    /// window became narrower, and whether the line goes on in the next row.
     unsaved: Option<(String, bool)>,
 }
 
@@ -55,7 +55,7 @@ pub struct CaptureEngine {
     max_history_lines: usize,
     /// The last line of the history goes on in the next row of the screen.
     line_open: bool,
-    /// The rows of the screen as they were at the last mark, from the top.
+    /// The rows of the screen as they were at the last mark or resize, from the top.
     known_rows: VecDeque<Row>,
     mark_state: Option<(usize, Vec<String>)>,
     /// True when we're inside an OSC 133;C..D boundary (command output region).
@@ -486,15 +486,28 @@ impl CaptureEngine {
     pub fn set_size(&mut self, rows: u16, cols: u16) {
         let (rows, cols) = usable_size(rows, cols);
         let alternate = self.parser.screen().alternate_screen();
-        self.save_scrolled();
-        if self.region_rows >= rows {
-            self.region_rows = 0;
-        }
         self.parser.process(b"\x1b[?47h");
         self.erase_cut_characters(cols);
         self.parser.process(b"\x1b[?47l");
+        // Move the top rows away when the cursor would be below the last row, as a terminal
+        // does. The parser would cut off the rows at the bottom
+        let (row, col) = self.parser.screen().cursor_position();
+        if self.region_rows >= rows {
+            self.region_rows = 0;
+        }
+        if row >= rows {
+            self.region_rows = 0;
+            let lines = row + 1 - rows;
+            self.feed(format!("\x1b[r\x1b[{lines}S\x1b[{rows}d\x1b[{}G", col + 1).as_bytes());
+        }
+        let mut screen_rows = self.screen_rows();
         self.erase_cut_characters(cols);
         self.parser.screen_mut().set_size(rows, cols);
+        screen_rows.truncate(rows.into());
+        for (row, (shown, _)) in screen_rows.iter_mut().zip(self.visible_rows(usize::MAX)) {
+            row.shown = shown;
+        }
+        self.known_rows = screen_rows.into();
         if alternate {
             self.parser.process(b"\x1b[?47h");
         }
@@ -1769,6 +1782,30 @@ mod tests {
         let mut eng = engine_with_earlier_output(100);
         eng.process("\n".repeat(3000).as_bytes());
         assert_eq!(stored(&mut eng), "");
+    }
+
+    #[test]
+    fn output_is_complete_after_a_resize() {
+        let long: String = (1..=30)
+            .map(|i| format!("{i} {}\r\n", "0123456789".repeat(15)))
+            .collect();
+        for (rows, cols) in [(10, 80), (50, 80), (24, 40), (24, 120), (5, 20), (2, 2)] {
+            for alternate in [false, true] {
+                let mut eng = engine_with_earlier_output(10);
+                eng.process(numbered(1..=5).as_bytes());
+                eng.process(long.as_bytes());
+                if alternate {
+                    eng.process(b"\x1b[?1049h\x1b[2J\x1b[Han editor");
+                }
+                eng.set_size(rows, cols);
+                if alternate {
+                    eng.process(b"\x1b[2J\x1b[Han editor\x1b[?1049l");
+                }
+                eng.process(numbered(6..=40).as_bytes());
+                let wanted = expected(&(numbered(1..=5) + &long + &numbered(6..=40)));
+                assert_eq!(stored(&mut eng), wanted, "{rows}x{cols} {alternate}");
+            }
+        }
     }
 
     #[test]
