@@ -813,6 +813,66 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         keywords: &["SECRET", "TOKEN", "PASS", "_KEY"],
         case_insensitive: false,
     },
+    // The value must look random here too: `token` is also a word of a parser. Names such as
+    // `next_page_token` do not fit, because a command may need their value.
+    SecretPattern {
+        id: "access-token",
+        pattern: r#"(?i)(?P<key>(?:(?:access|refresh|id|auth|oauth|session|bot)[-_]?|(?-u:\b))token|(?-u:\b)secret)(?P<suffix>)\\?['"]?(?P<assign>\s*(?:=>|[:?]?=|:)\s*\\?['"]?)(?P<secret>[a-z0-9+/=_.~-]{20,})(?:['"`\s;,\]})\\\x00]|$)"#,
+        keywords: &["token", "secret"],
+        case_insensitive: true,
+    },
+    SecretPattern {
+        id: "client-secret",
+        pattern: r#"(?i)client[-_]?secret(?P<suffix>[a-z0-9_ .,-]{0,25})\\?['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*\\?['"]?)(?P<secret>[a-z0-9+/=_~-]{6,128})(?:['"`\s;,\]})\\\x00]|$)"#,
+        keywords: &["client-secret", "client_secret", "clientsecret"],
+        case_insensitive: true,
+    },
+    // `define('DB_PASSWORD', '...')`, as in wp-config.php
+    SecretPattern {
+        id: "defined-secret",
+        pattern: r#"(?i)define\(\s*['"][a-z0-9_]*(?:password|passwd|secret|token|salt|_key)[a-z0-9_]*['"]\s*,\s*(?P<secret>'[^'\n]+'|"[^"$\n]+")"#,
+        keywords: &["define("],
+        case_insensitive: true,
+    },
+    // `<password>...</password>`, as in the settings.xml of Maven
+    SecretPattern {
+        id: "xml-password",
+        pattern: r"(?i)<[a-z0-9_.:-]*(?:password|passwd|passphrase)>\s*(?P<secret>[^<\s${][^<\s]{3,})\s*</",
+        keywords: &["password>", "passwd>", "passphrase>"],
+        case_insensitive: true,
+    },
+    SecretPattern {
+        id: "sql-password",
+        pattern: r#"(?i)(?:user|role|@)[^;\n]{0,200}?\s(?:identified\s+(?:with\s+\S+\s+)?by(?:\s+password)?|password)\s+(?P<secret>'[^'\n]{4,}'|"[^"\n]{4,}")"#,
+        keywords: &["identified", "password"],
+        case_insensitive: true,
+    },
+    // `machine host login name password ...`. The lines can have numbers
+    SecretPattern {
+        id: "netrc-password",
+        pattern: r"(?i)machine\s+\S+[\s\d:]+login\s+\S+[\s\d:]+password\s+(?P<secret>\S+)",
+        keywords: &["machine"],
+        case_insensitive: true,
+    },
+    // `-----BEGIN ... PRIVATE KEY` in base64, as in the files of Kubernetes
+    SecretPattern {
+        id: "private-key",
+        pattern: r"(LS0tLS1CRUdJTiB(?:QUklWQVRF|SU0EgUFJJ|FQyBQUklW|EU0EgUFJJ|FTkNSWVBURUQgUFJJ|PUEVOU1NIIFBSSVZB)[A-Za-z0-9+/=]+)",
+        keywords: &["LS0tLS1CRUdJTiB"],
+        case_insensitive: false,
+    },
+    SecretPattern {
+        id: "telegram-bot-token",
+        pattern: r"(?-u:\b)([0-9]{8,10}:AA[A-Za-z0-9_-]{33})(?-u:\b)",
+        keywords: &[":AA"],
+        case_insensitive: false,
+    },
+    SecretPattern {
+        id: "crates-io-token",
+        pattern: r"(?-u:\b)(cio[A-Za-z0-9]{32})(?-u:\b)",
+        keywords: &["cio"],
+        case_insensitive: false,
+    },
     SecretPattern {
         id: "sk-secret",
         pattern: r#"(?i)(?:^|['"\s])(sk(?:[-_][a-z0-9]{1,10})?[-_][a-z0-9]{10,99})(?:$|['"\s])"#,
@@ -1413,6 +1473,44 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_named_secrets(text.into()), expected);
+        }
+    }
+
+    #[test]
+    fn secrets_in_config_files_and_replies_are_redacted() {
+        for (text, expected) in [
+            (r#"{"access_token":"ya29.a0AfB_byC7dKq92mXz4T1w","expires_in":3599}"#, r#"{"access_token":"[REDACTED:access-token]","expires_in":3599}"#),
+            ("    token: 7Hq2LmX9vTbR4cZkW8sNpD3f", "    token: [REDACTED:access-token]"),
+            ("token = \"7Hq2LmX9vTbR4cZkW8sNpD3f\"", "token = \"[REDACTED:access-token]\""),
+            ("client_secret: GOCSPX-4bT9xQ", "client_secret: [REDACTED:client-secret]"),
+            ("clientSecret: 'a8f5f167f44f',", "clientSecret: '[REDACTED:client-secret]',"),
+            ("define( 'DB_PASSWORD', 'my pass, word' );", "define( 'DB_PASSWORD', [REDACTED:defined-secret] );"),
+            ("<password>hunter22</password>", "<password>[REDACTED:xml-password]</password>"),
+            ("CREATE USER 'app'@'%' IDENTIFIED BY 'hunter22';", "CREATE USER 'app'@'%' IDENTIFIED BY [REDACTED:sql-password];"),
+            ("ALTER ROLE app WITH LOGIN PASSWORD 'hunter22';", "ALTER ROLE app WITH LOGIN PASSWORD [REDACTED:sql-password];"),
+            ("   1: machine example.com\n   2:   login me\n   3:   password hunter22\n", "   1: machine example.com\n   2:   login me\n   3:   password [REDACTED:netrc-password]\n"),
+            ("client-key-data: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0tCk1IY0NB", "client-key-data: [REDACTED:private-key]"),
+            ("BOT=1234567890:AAHq2LmX9vTbR4cZkW8sNpD3fG6hJ1kL5mQ", "BOT=[REDACTED:telegram-bot-token]"),
+            (concat!("ci", "o7Hq2LmX9vTbR4cZkW8sNpD3fG6hJ1kL5"), "[REDACTED:crates-io-token]"),
+        ] {
+            assert_eq!(redact_named_secrets(text.into()), expected);
+        }
+    }
+
+    #[test]
+    fn ordinary_tokens_and_secrets_stay() {
+        for text in [
+            "\"next_page_token\": \"CAUQAA7Hq2LmX9vTbR4cZk\"",
+            "let token = parse_next_token_of_the_stream;",
+            "token: ${{ secrets.GITHUB_TOKEN }}",
+            "clientSecret: process.env.CLIENT_SECRET,",
+            "client_secret: String,",
+            "define('WP_DEBUG_LOG', 'yes');",
+            "<password>${env.REPO_PASSWORD}</password>",
+            "certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUM=",
+            "the machine asks for a login name and a password",
+        ] {
+            assert_eq!(redact_named_secrets(text.into()), text);
         }
     }
 
