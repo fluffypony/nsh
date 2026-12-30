@@ -674,6 +674,33 @@ impl Default for ToolsConfig {
                 "env".into(),
                 "printenv".into(),
                 "id".into(),
+                "pwd".into(),
+                "cd".into(),
+                "true".into(),
+                "cat".into(),
+                "head".into(),
+                "tail".into(),
+                "grep".into(),
+                "sort".into(),
+                "uniq".into(),
+                "cut".into(),
+                "tr".into(),
+                "diff".into(),
+                "find".into(),
+                "du".into(),
+                "ps".into(),
+                "lsof".into(),
+                "jq".into(),
+                "basename".into(),
+                "dirname".into(),
+                "realpath".into(),
+                "readlink".into(),
+                "command -v".into(),
+                "launchctl list".into(),
+                "systemctl status".into(),
+                "brew services list".into(),
+                "docker ps".into(),
+                "docker images".into(),
                 "df".into(),
                 "free".into(),
                 "python3 --version".into(),
@@ -833,28 +860,38 @@ impl ToolsConfig {
         if trimmed.chars().any(|c| dangerous_chars.contains(&c)) {
             return false;
         }
-        if self.run_command_allowlist.iter().any(|s| s == "*") {
-            return true;
-        }
-        let argv: Vec<&str> = trimmed.split_whitespace().collect();
-        for entry in &self.run_command_allowlist {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                continue;
-            }
-            if let Some((allowed_cmd, allowed_sub)) = entry.split_once(':') {
-                if argv.first().is_some_and(|a| *a == allowed_cmd)
-                    && argv.get(1).is_some_and(|a| *a == allowed_sub)
-                {
-                    return true;
-                }
-            } else if trimmed == entry
-                || trimmed.starts_with(entry) && trimmed.as_bytes().get(entry.len()) == Some(&b' ')
-            {
+        self.is_argv_allowed(&trimmed.split_whitespace().collect::<Vec<_>>())
+    }
+
+    /// True when a shell line does nothing but run allowlisted commands, or ask a
+    /// program for its version or help.
+    pub fn is_shell_line_allowed(&self, line: &str) -> bool {
+        crate::security::plain_commands(line).is_some_and(|commands| {
+            !commands.is_empty()
+                && commands.iter().all(|command| {
+                let argv: Vec<&str> = command.iter().map(|word| word.as_str()).collect();
+                self.is_argv_allowed(&argv)
+                    || matches!(argv[..], [program, "--version" | "--help"] if !program.contains(['/', '$', '=']))
+            })
+        })
+    }
+
+    fn is_argv_allowed(&self, argv: &[&str]) -> bool {
+        self.run_command_allowlist.iter().any(|entry| {
+            if entry == "*" {
                 return true;
             }
-        }
-        false
+            let entry: Vec<&str> = match entry.split_once(':') {
+                Some((program, subcommand)) => vec![program, subcommand],
+                None => entry.split_whitespace().collect(),
+            };
+            // An entry such as `git diff` covers reading only. One that names a
+            // risky argument itself (`git branch -D`) is the user's own choice.
+            !entry.is_empty()
+                && argv.starts_with(&entry)
+                && (!crate::security::has_side_effects(argv)
+                    || crate::security::has_side_effects(&entry))
+        })
     }
 }
 
@@ -1840,7 +1877,7 @@ fn append_execution_section(x: &mut String, config: &Config) {
         x,
         "confirm_intermediate_steps",
         &config.execution.confirm_intermediate_steps.to_string(),
-        "Ask y/n before immediately running pending intermediate commands outside autorun",
+        "Ask before every intermediate step, also those that only read",
         Some("true,false"),
     );
     opt(
@@ -3029,6 +3066,109 @@ command = "gamma-cmd"
         assert_eq!(config.mcp.servers["alpha"].effective_transport(), "stdio");
         assert_eq!(config.mcp.servers["beta"].effective_transport(), "http");
         assert_eq!(config.mcp.servers["gamma"].effective_transport(), "stdio");
+    }
+
+    #[test]
+    fn test_default_allowlist_only_reads() {
+        let tools = ToolsConfig::default();
+        for cmd in [
+            "env rm -rf /tmp/x",
+            "env sh -c id",
+            "git diff --output=notes.txt HEAD~1",
+            "git diff --outp notes.txt",
+            "git log -1 --format=%h --output=notes.txt",
+            "git branch -D topic",
+            "git branch topic",
+            "git branch -a -m old new",
+            "git branch --delete topic",
+            "sort -o notes.txt a",
+            "sort -uo notes.txt a",
+            "sort --compress-program=./x a",
+            "uniq a b",
+            "find . -delete",
+            "find . -execdir id +",
+            "find . -fprintf notes.txt x",
+            "grep -rn KEY /home/me",
+            "grep --recursive KEY",
+            "hostname evil",
+            "pip3 list --log notes.txt",
+            "pip3 list --pyth ./x",
+        ] {
+            assert!(!tools.is_command_allowed(cmd), "{cmd}");
+            assert!(!tools.is_shell_line_allowed(cmd), "{cmd}");
+        }
+        for cmd in [
+            "env",
+            "git diff --stat HEAD~1",
+            "git branch -a",
+            "git branch -vv --sort=-committerdate",
+            "git branch --list topic",
+            "git branch --merged main",
+            "sort -rn -k2 a",
+            "uniq -c a",
+            "find . -name x -type f",
+            "grep -n KEY file",
+            "hostname -s",
+            "date +%s",
+            "pip3 show requests",
+        ] {
+            assert!(tools.is_command_allowed(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn test_allowlist_entry_with_risky_argument_is_honoured() {
+        let tools = ToolsConfig {
+            run_command_allowlist: vec!["git branch -D".into()],
+            ..Default::default()
+        };
+        assert!(tools.is_command_allowed("git branch -D topic"));
+        assert!(!tools.is_command_allowed("git branch topic"));
+    }
+
+    #[test]
+    fn test_shell_line_allowed() {
+        let tools = ToolsConfig::default();
+        for line in [
+            "ls",
+            "cd src && ls -la | grep '\\.rs$' | head -5",
+            "cat a.txt 2>/dev/null; echo \"done: $?\"",
+            "ls missing 2>&1 | head",
+            "ls a >/dev/null 2>&1 || echo no",
+            "git log --format='%h (%an) & more' | wc -l",
+            "launchctl list | grep com.example",
+            "command -v brew && brew --version",
+            "ffmpeg --version",
+        ] {
+            assert!(tools.is_shell_line_allowed(line), "{line}");
+        }
+        for line in [
+            "",
+            "rm a",
+            "npm install",
+            "ls & rm a",
+            "ls | xargs rm",
+            "ls; ./x",
+            "./x --version",
+            "$X --version",
+            "A=1 ls",
+            "(ls)",
+            "{ ls; }",
+            "echo $(rm a)",
+            "echo \"$(rm a)\"",
+            "echo \"`rm a`\"",
+            "echo ${A:=1}",
+            "cat <(rm a)",
+            "echo x > a",
+            "echo x >> a",
+            "echo x >/dev/nullx",
+            "ls 2>&1 > a",
+            "git diff \"--output=a\"",
+            "echo 'a",
+            "npx evil --version",
+        ] {
+            assert!(!tools.is_shell_line_allowed(line), "{line}");
+        }
     }
 
     #[test]

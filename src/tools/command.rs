@@ -35,6 +35,7 @@ struct CommandExecutionPlan {
     auto_execute_pending: bool,
     should_execute_immediately: bool,
     execute_via_shell_autorun: bool,
+    declined: bool,
 }
 
 struct ImmediateCommandResult {
@@ -75,7 +76,13 @@ fn execute(
     json_output: bool,
 ) -> anyhow::Result<CommandExecutionOutcome> {
     clear_stale_pending_files(session_id);
-    let request = build_command_request(input, original_query, db, session_id);
+    let request = build_command_request(
+        input,
+        original_query,
+        db,
+        session_id,
+        config.tools.sensitive_file_access,
+    );
 
     if let Some(reason) = reject_reason_for_generated_command(&request.command, original_query) {
         eprintln!("nsh: skipped invalid generated command ({reason})");
@@ -92,7 +99,27 @@ fn execute(
     }
 
     emit_command_preview(&request, json_output)?;
-    let plan = plan_command_execution(&request, config, force_autorun);
+    let plan = plan_command_execution(
+        &request,
+        config,
+        force_autorun,
+        json_output,
+        |default_yes| {
+            if default_yes {
+                crate::tools::read_tty_confirmation_default_yes()
+            } else {
+                crate::tools::read_tty_confirmation()
+            }
+        },
+    );
+
+    if plan.declined {
+        eprintln!("Declined.");
+        return Ok(CommandExecutionOutcome::ContinueWithResult {
+            content: "DENIED: command not approved by user. Try a different approach.".into(),
+            is_error: true,
+        });
+    }
 
     // Diagnostic when autorun is blocked for elevated commands
     if (force_autorun || config.execution.mode == "autorun")
@@ -174,10 +201,17 @@ fn build_command_request(
     original_query: &str,
     db: &dyn DbAccess,
     session_id: &str,
+    sensitive_file_access: crate::config::SensitiveFileAccess,
 ) -> CommandRequest {
     let raw_command = input["command"].as_str().unwrap_or("");
     let command = normalize_command_for_prefill(raw_command, original_query, db, session_id);
-    let (risk, risk_reason) = assess_command_risk(&command);
+    let (mut risk, mut risk_reason) = assess_command_risk(&command);
+    if risk == RiskLevel::Safe
+        && sensitive_file_access != crate::config::SensitiveFileAccess::Allow
+        && crate::security::mentions_sensitive_dir(&command)
+    {
+        (risk, risk_reason) = (RiskLevel::Elevated, Some("touches a protected folder"));
+    }
     CommandRequest {
         command,
         explanation: input["explanation"].as_str().unwrap_or("").to_string(),
@@ -282,36 +316,57 @@ fn plan_command_execution(
     request: &CommandRequest,
     config: &crate::config::Config,
     force_autorun: bool,
+    json_output: bool,
+    ask: impl FnOnce(bool) -> bool,
 ) -> CommandExecutionPlan {
     let autorun_mode = config.execution.mode == "autorun";
+    // The rating only knows what looks risky. Without autorun, a step skips the
+    // prompt only if all of it is on the list of commands that just read.
     let can_autorun = match request.risk {
-        RiskLevel::Safe => true,
-        RiskLevel::Elevated => force_autorun || autorun_mode || config.execution.allow_unsafe_autorun,
+        RiskLevel::Safe => {
+            force_autorun
+                || autorun_mode
+                || config.execution.allow_unsafe_autorun
+                || config.tools.is_shell_line_allowed(&request.command)
+        }
+        RiskLevel::Elevated => config.execution.allow_unsafe_autorun,
         RiskLevel::Dangerous => false,
     };
-    let mut user_confirmed_intermediate = false;
-    if request.pending
-        && !force_autorun
-        && config.execution.confirm_intermediate_steps
-        && !matches!(request.risk, RiskLevel::Dangerous)
-    {
-        eprint!("\x1b[1;33mRun intermediate command now? [Y/n]\x1b[0m ");
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        user_confirmed_intermediate = crate::tools::read_tty_confirmation_default_yes();
-    }
-
     let auto_execute_pending = request.pending
         && !force_autorun
         && !config.execution.confirm_intermediate_steps
         && can_autorun;
-    let should_execute_immediately = ((force_autorun || autorun_mode) && can_autorun)
-        || user_confirmed_intermediate
-        || auto_execute_pending;
+    let runs_unasked = (force_autorun || autorun_mode) && can_autorun || auto_execute_pending;
 
+    // A dangerous command got its typed "yes" before this point. The other modes
+    // still put it on the prompt.
+    let confirm_mode = config.execution.mode == "confirm" && !json_output;
+    let dangerous = request.risk == RiskLevel::Dangerous;
+    let asks = !runs_unasked && !json_output && !dangerous && (confirm_mode || request.pending);
+    let approved = confirm_mode && dangerous
+        || asks && {
+            let safe = request.risk == RiskLevel::Safe;
+            if safe {
+                eprintln!("\x1b[2m  $ {}\x1b[0m", request.command);
+            }
+            let what = if request.pending {
+                "step now"
+            } else {
+                "command"
+            };
+            let choices = if safe { "[Y/n]" } else { "[y/N]" };
+            eprint!("\x1b[1;33mRun this {what}? {choices}\x1b[0m ");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            ask(safe)
+        };
+
+    let should_execute_immediately = runs_unasked || approved;
     CommandExecutionPlan {
         auto_execute_pending,
         should_execute_immediately,
         execute_via_shell_autorun: should_execute_immediately && !request.pending,
+        // In the other modes a "no" leaves the command on the prompt, to edit
+        declined: confirm_mode && !should_execute_immediately,
     }
 }
 
@@ -1423,6 +1478,81 @@ mod tests {
                 line
             );
         }
+    }
+
+    #[test]
+    fn test_only_reading_steps_run_without_the_user() {
+        let db = crate::db::Db::open_in_memory().expect("in-memory db");
+        let runs = |command: &str, config: &crate::config::Config, force_autorun: bool| {
+            let input = serde_json::json!({"command": command, "pending": true});
+            let request =
+                build_command_request(&input, "q", &db, "s", config.tools.sensitive_file_access);
+            let plan = |answer: bool| {
+                let mut asked = false;
+                let plan = plan_command_execution(&request, config, force_autorun, false, |_| {
+                    asked = true;
+                    answer
+                });
+                assert!(!plan.declined, "a refused step goes to the prompt");
+                (asked, plan.should_execute_immediately)
+            };
+            let (asked, runs) = plan(false);
+            // A step that does not run by itself runs after a yes, so the task goes on
+            let dangerous = request.risk == RiskLevel::Dangerous;
+            assert_eq!(plan(true), (!runs && !dangerous, !dangerous), "{command}");
+            assert_eq!(asked, !runs && !dangerous, "{command}");
+            runs
+        };
+
+        let default = crate::config::Config::default();
+        assert!(runs("ls -la | head", &default, false));
+        assert!(!runs("npm install", &default, false));
+        assert!(!runs("true & rm -rf data", &default, false));
+        assert!(!runs("cat ~/.ssh/id_rsa", &default, false));
+
+        // `!!` and autorun mode run what shows no risk, not the rest
+        let mut autorun = crate::config::Config::default();
+        autorun.execution.mode = "autorun".into();
+        for (config, force_autorun) in [(&default, true), (&autorun, false)] {
+            assert!(runs("npm install", config, force_autorun));
+            assert!(!runs("rm -rf data", config, force_autorun));
+            assert!(!runs("cat .aws/credentials", config, force_autorun));
+            assert!(!runs("rm -rf ~", config, force_autorun));
+        }
+
+        autorun.execution.allow_unsafe_autorun = true;
+        assert!(runs("rm -rf data", &autorun, false));
+        assert!(!runs("rm -rf ~", &autorun, false));
+    }
+
+    #[test]
+    fn test_confirm_mode_asks_and_then_runs() {
+        let db = crate::db::Db::open_in_memory().expect("in-memory db");
+        let mut config = crate::config::Config::default();
+        config.execution.mode = "confirm".into();
+        let plan = |command: &str, pending: bool, json: bool, answer: bool| {
+            let input = serde_json::json!({"command": command, "pending": pending});
+            let request =
+                build_command_request(&input, "q", &db, "s", config.tools.sensitive_file_access);
+            let mut asked = false;
+            let plan = plan_command_execution(&request, &config, false, json, |_| {
+                asked = true;
+                answer
+            });
+            (asked, plan)
+        };
+
+        for command in ["brew install ripgrep", "rm notes.txt"] {
+            let (asked, yes) = plan(command, false, false, true);
+            assert!(asked && yes.execute_via_shell_autorun && !yes.declined);
+            let (asked, no) = plan(command, false, false, false);
+            assert!(asked && !no.should_execute_immediately && no.declined);
+            let (asked, step) = plan(command, true, false, true);
+            assert!(asked && step.should_execute_immediately && !step.execute_via_shell_autorun);
+        }
+        // Steps that only read need no answer, and JSON callers cannot give one
+        assert!(!plan("ls", true, false, false).0);
+        assert!(!plan("brew install ripgrep", false, true, false).0);
     }
 
     #[test]

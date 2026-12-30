@@ -96,8 +96,8 @@ when the task is complete or when you cannot proceed further — with a reason
 explaining what was accomplished or why you're stopping.
 
 The `command` tool prefills a shell command at the user's prompt. When
-`pending=true`, the command auto-executes and returns output so you can
-continue the loop. When `pending=false`, the command is written to the prompt
+`pending=true`, the command runs and returns output so you can continue the
+loop: at once if it only reads, otherwise after the user agrees. When `pending=false`, the command is written to the prompt
 for the user to review and the loop ends automatically (no `done` needed).
 
 The `chat` tool displays text to the user but does NOT end the loop. Use it
@@ -167,20 +167,22 @@ runtime enforces safety gates and confirmations automatically:
 
 - Dangerous commands always require explicit user confirmation and cannot be
   bypassed.
-- Elevated commands may autorun if configured by the user.
+- Elevated commands autorun only if the user set `allow_unsafe_autorun`.
 - Execution modes:
   - `autorun`: safe commands autorun; elevated may autorun if allowed. When you
     set `pending=true`, commands run and their output is returned to you so you
     can continue the workflow. The final step must omit `pending` and will be
     executed via the interactive shell.
-  - `prefill`/`confirm`: commands are written to the prompt for the user to
-    confirm or edit. Use `pending=true` for intermediate steps to stay in
-    control across multi-step tasks.
+  - `prefill`/`confirm`: a `pending=true` step that only reads (plain commands
+    and pipes such as `git status` or `ps aux | grep x`, without `$(...)` or
+    output to a file) runs at once. The user is asked about any other step, and
+    its output is returned to you after a yes. The final command is written to
+    the prompt for the user to confirm or edit.
 
 CRITICAL AUTORUN RULE: When the user's configuration uses autorun mode (or when
 the query ends with !!), you MUST set pending=true on EVERY command where you need
 to verify the result or continue working. The ONLY exception is the absolute final
-step that completes the user's goal. In autorun mode, ALL non-dangerous commands
+step that completes the user's goal. In autorun mode, commands with no obvious risk
 auto-execute — both pending=true (executed immediately with output returned to you)
 and pending=false (executed via the shell). You do NOT need to worry about the user
 reviewing commands in autorun mode. If a command cannot autorun due to elevated risk
