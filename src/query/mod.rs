@@ -281,6 +281,7 @@ struct QueryLoopState {
     repeat_guard: RepeatGuard,
     abort_tool_loop: bool,
     empty_replies: u32,
+    failures_in_a_row: u32,
 }
 
 impl QueryLoopState {
@@ -295,6 +296,7 @@ impl QueryLoopState {
             repeat_guard: RepeatGuard::default(),
             abort_tool_loop: false,
             empty_replies: 0,
+            failures_in_a_row: 0,
         }
     }
 
@@ -622,11 +624,48 @@ fn ensure_query_not_cancelled(session: &QuerySession<'_>) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Decides what follows a failed request or a broken reply. `Ok` means: send it again.
+async fn retry_or_fail(
+    session: &QuerySession<'_>,
+    loop_state: &mut QueryLoopState,
+    error: anyhow::Error,
+    retryable: bool,
+) -> anyhow::Result<()> {
+    let provider = &session.config.provider.default;
+    let text = crate::util::truncate(&error.to_string(), 1000);
+    if matches!(error_status(&error), Some(401 | 403)) {
+        anyhow::bail!(
+            "{provider} refused the request. Check your API key with `nsh config edit`: {text}"
+        );
+    }
+    let backoff = std::time::Duration::from_secs(1 << loop_state.failures_in_a_row.min(4));
+    loop_state.failures_in_a_row += 1;
+    if retryable && !session.opts.force_autorun {
+        eprintln!("\x1b[33mnsh: provider error: {text}\x1b[0m");
+        eprint!("\x1b[33mRetry? [Y/n] \x1b[0m");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if !crate::tools::read_tty_confirmation_default_yes() {
+            return Err(error.context(format!("no answer from {provider}")));
+        }
+    } else if retryable && loop_state.failures_in_a_row <= 5 {
+        eprintln!(
+            "\x1b[33mnsh: provider error, retrying in {}s: {}\x1b[0m",
+            backoff.as_secs(),
+            crate::util::truncate(&text, 100)
+        );
+    } else {
+        anyhow::bail!(
+            "the request to {provider} failed: {text}\n  If this persists, report at: https://github.com/fluffypony/nsh/issues/new"
+        );
+    }
+    tokio::time::sleep(backoff).await;
+    Ok(())
+}
+
 async fn stream_iteration_response(
     session: &mut QuerySession<'_>,
     tool_defs: &[tools::ToolDefinition],
-    iteration: usize,
-    max_iterations: usize,
+    loop_state: &mut QueryLoopState,
 ) -> anyhow::Result<IterationDecision> {
     let request = session
         .llm
@@ -646,42 +685,9 @@ async fn stream_iteration_response(
     let (mut rx, _used_model) = match chain_result {
         Ok(result) => result,
         Err(error) => {
-            let msg = error.to_string();
-            let is_retryable = crate::provider::chain::is_retryable_error(&error);
-            let provider = &session.config.provider.default;
-            let display_msg = crate::util::truncate(&msg, 1000);
-            if matches!(error_status(&error), Some(401 | 403)) {
-                anyhow::bail!(
-                    "{provider} refused the request. Check your API key with `nsh config edit`: {display_msg}"
-                );
-            }
-            if is_retryable && iteration < max_iterations - 1 {
-                let backoff = std::time::Duration::from_secs(2u64.pow(iteration.min(4) as u32));
-                if session.opts.force_autorun {
-                    eprintln!(
-                        "\x1b[33mnsh: provider error, retrying in {}s: {}\x1b[0m",
-                        backoff.as_secs(),
-                        crate::util::truncate(&msg, 100)
-                    );
-                    tokio::time::sleep(backoff).await;
-                    return Ok(IterationDecision::Continue);
-                }
-
-                eprintln!(
-                    "\x1b[33mnsh: provider error: {}\x1b[0m",
-                    crate::util::truncate(&msg, 100)
-                );
-                eprint!("\x1b[33mRetry? [Y/n] \x1b[0m");
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                if crate::tools::read_tty_confirmation_default_yes() {
-                    tokio::time::sleep(backoff).await;
-                    return Ok(IterationDecision::Continue);
-                }
-            }
-
-            anyhow::bail!(
-                "the request to {provider} failed: {display_msg}\n  If this persists, report at: https://github.com/fluffypony/nsh/issues/new"
-            );
+            let retryable = chain::is_retryable_error(&error);
+            retry_or_fail(session, loop_state, error, retryable).await?;
+            return Ok(IterationDecision::Continue);
         }
     };
 
@@ -691,20 +697,20 @@ async fn stream_iteration_response(
         .await
     {
         Ok(response) => response,
-        Err(error) if error.to_string() == "interrupted" => {
-            eprintln!("\nnsh: interrupted");
-            return Err(error);
+        Err(error) if error.is::<ProviderError>() => {
+            // Without a status the connection broke, or the provider gave no code.
+            let retryable = error_status(&error).is_none() || chain::is_retryable_error(&error);
+            retry_or_fail(session, loop_state, error, retryable).await?;
+            return Ok(IterationDecision::Continue);
         }
         Err(error) => {
-            eprintln!("\x1b[33mnsh: stream error: {}\x1b[0m", error);
-            if iteration < max_iterations - 1 {
-                eprintln!("  Retrying...");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                return Ok(IterationDecision::Continue);
+            if error.to_string() == "interrupted" {
+                eprintln!("\nnsh: interrupted");
             }
             return Err(error);
         }
     };
+    loop_state.failures_in_a_row = 0;
 
     Ok(IterationDecision::Response(response))
 }
@@ -769,17 +775,11 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
         let current_tool_defs = session.tools.tool_defs.clone();
 
-        let mut response = match stream_iteration_response(
-            session,
-            &current_tool_defs,
-            iteration,
-            max_iterations,
-        )
-        .await?
-        {
-            IterationDecision::Continue => continue,
-            IterationDecision::Response(response) => response,
-        };
+        let mut response =
+            match stream_iteration_response(session, &current_tool_defs, &mut loop_state).await? {
+                IterationDecision::Continue => continue,
+                IterationDecision::Response(response) => response,
+            };
         let messages = &mut session.prompt.messages;
 
         let has_tool_call = response
@@ -2323,6 +2323,37 @@ mod query_loop_tests {
         for request in &requests {
             check_history(request);
         }
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_stream_ends_the_query_like_a_failed_request() {
+        let error = sse(&[json!({
+            "id": "gen-1",
+            "error": {"code": 400, "message": "Upstream said no"},
+            "choices": [{"delta": {"content": ""}, "finish_reason": "error"}],
+        })]);
+        let (result, requests) = run_script(&test_db(), vec![error]).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("Upstream said no"), "{message}");
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_error_in_the_stream_is_tried_again() {
+        let error = sse(&[json!({"error": {"code": 502, "message": "Bad upstream"}})]);
+        let done = reply("", &[("done", r#"{"result":"ok"}"#)], "tool_calls");
+        let (result, requests) = run_script(&test_db(), vec![error, done]).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_filtered_reply_ends_the_query() {
+        let filtered = reply("", &[], "content_filter");
+        let (result, requests) = run_script(&test_db(), vec![filtered]).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("content filter"), "{message}");
+        assert_eq!(requests.len(), 1);
     }
 }
 

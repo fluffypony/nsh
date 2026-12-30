@@ -2854,11 +2854,14 @@ pub fn spawn_openai_stream(
                 Ok(None) => break,
                 broken => {
                     let error = match broken {
-                        Ok(Some(Err(e))) => e.to_string(),
-                        _ => format!("no data for {}s", limit.as_secs()),
+                        Ok(Some(Err(error))) => broken_stream(error),
+                        _ => ProviderError {
+                            status: None,
+                            message: format!("no data for {}s", limit.as_secs()),
+                        },
                     };
                     if let Some(path) = &debug_path {
-                        crate::debug_io::append(path, "raw_provider_response", &error);
+                        crate::debug_io::append(path, "raw_provider_response", &error.message);
                     }
                     let _ = tx.send(StreamEvent::Error(error)).await;
                     break;
@@ -2887,8 +2890,20 @@ pub fn spawn_openai_stream(
                 generation_id = Some(id.to_string());
             }
 
+            let finish_reason = chunk["choices"][0]["finish_reason"].as_str();
+            let error = &chunk["error"];
+            if !error.is_null() || finish_reason == Some("error") {
+                let text = error["message"].as_str().or(error.as_str());
+                let error = ProviderError {
+                    status: error["code"].as_u64().and_then(|code| code.try_into().ok()),
+                    message: text.unwrap_or("the reply ended with an error").to_string(),
+                };
+                let _ = tx.send(StreamEvent::Error(error)).await;
+                return;
+            }
+
             let delta = &chunk["choices"][0]["delta"];
-            if let Some(content) = delta["content"].as_str()
+            if let Some(content) = delta["content"].as_str().or(delta["refusal"].as_str())
                 && !content.is_empty()
             {
                 let _ = tx.send(StreamEvent::TextDelta(content.to_string())).await;
@@ -2928,7 +2943,13 @@ pub fn spawn_openai_stream(
                     }
                 }
             }
-            if chunk["choices"][0]["finish_reason"].as_str().is_some() {
+            // Gemini adds the cause after a colon.
+            if finish_reason.is_some_and(|reason| reason.starts_with("content_filter")) {
+                let text = "the content filter of the provider stopped the reply";
+                let _ = tx.send(StreamEvent::Refused(text.into())).await;
+                return;
+            }
+            if finish_reason.is_some() {
                 if current_tool_index.is_some() {
                     let _ = tx.send(StreamEvent::ToolUseEnd).await;
                 }

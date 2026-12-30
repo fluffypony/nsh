@@ -100,7 +100,9 @@ pub enum StreamEvent {
     Done {
         usage: Option<Usage>,
     },
-    Error(String),
+    /// The model or a content filter refused to answer. The text is for the user.
+    Refused(String),
+    Error(ProviderError),
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,20 @@ impl std::fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
+
+/// The error for a reply stream that broke. The text of the outer error hides the cause.
+fn broken_stream(error: eventsource_stream::EventStreamError<reqwest::Error>) -> ProviderError {
+    let message = match error {
+        eventsource_stream::EventStreamError::Transport(error) => {
+            format!("{:#}", anyhow::Error::from(error))
+        }
+        error => error.to_string(),
+    };
+    ProviderError {
+        status: None,
+        message,
+    }
+}
 
 pub fn error_status(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<ProviderError>()?.status

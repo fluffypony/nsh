@@ -228,8 +228,8 @@ impl LlmProvider for AnthropicProvider {
             while let Some(event) = stream.next().await {
                 let event = match event {
                     Ok(e) => e,
-                    Err(e) => {
-                        let _ = tx.send(StreamEvent::Error(e.to_string())).await;
+                    Err(error) => {
+                        let _ = tx.send(StreamEvent::Error(broken_stream(error))).await;
                         break;
                     }
                 };
@@ -286,6 +286,18 @@ impl LlmProvider for AnthropicProvider {
                             in_tool_use = false;
                         }
                     }
+                    "message_delta" => match data["delta"]["stop_reason"].as_str() {
+                        Some("refusal") => {
+                            let mut text = "the model refused to answer".to_string();
+                            if let Some(why) = data["delta"]["stop_details"]["explanation"].as_str()
+                            {
+                                text = format!("{text}: {why}");
+                            }
+                            let _ = tx.send(StreamEvent::Refused(text)).await;
+                            return;
+                        }
+                        _ => {}
+                    },
                     "message_stop" => {
                         if in_tool_use {
                             let _ = tx.send(StreamEvent::ToolUseEnd).await;
@@ -296,10 +308,13 @@ impl LlmProvider for AnthropicProvider {
                         break;
                     }
                     "error" => {
-                        let msg = data["error"]["message"].as_str().unwrap_or("Unknown error");
-                        let _ = tx.send(StreamEvent::Error(msg.to_string())).await;
-                        done_sent = true;
-                        break;
+                        let text = data["error"]["message"].as_str().unwrap_or("Unknown error");
+                        let error = ProviderError {
+                            status: None,
+                            message: text.to_string(),
+                        };
+                        let _ = tx.send(StreamEvent::Error(error)).await;
+                        return;
                     }
                     _ => {}
                 }
@@ -1516,7 +1531,7 @@ mod tests {
 
         let event = rx.recv().await.unwrap();
         match event {
-            StreamEvent::Error(msg) => assert_eq!(msg, "overloaded"),
+            StreamEvent::Error(error) => assert_eq!(error.message, "overloaded"),
             other => panic!("expected Error, got {other:?}"),
         }
     }
@@ -1628,6 +1643,32 @@ mod tests {
             let mut request = make_request(vec![], vec![], ToolChoice::Auto);
             request.model = configured.into();
             assert_eq!(make_provider().build_body(&request)["model"], sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_an_empty_reply() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        let refusal = json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": "refusal",
+                "stop_details": {"type": "refusal", "explanation": "Not allowed."},
+            },
+        });
+        let body = format!("event: message_delta\ndata: {refusal}\n\n");
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let provider = make_provider_with_base_url(&server.uri());
+        let request = make_request(vec![], vec![], ToolChoice::Auto);
+        let mut rx = provider.stream(request).await.unwrap();
+        match rx.recv().await.unwrap() {
+            StreamEvent::Refused(text) => assert!(text.contains("Not allowed."), "{text}"),
+            other => panic!("expected Refused, got {other:?}"),
         }
     }
 }

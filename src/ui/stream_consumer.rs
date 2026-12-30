@@ -94,9 +94,14 @@ pub async fn consume_stream(
                 break;
             }
 
-            StreamEvent::Error(e) => {
+            StreamEvent::Refused(reason) => {
                 on_event(DisplayEvent::Done);
-                anyhow::bail!("Stream error: {e}");
+                anyhow::bail!(reason);
+            }
+
+            StreamEvent::Error(error) => {
+                on_event(DisplayEvent::Done);
+                return Err(error.into());
             }
         }
     }
@@ -270,9 +275,11 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let cancel = not_cancelled();
 
-        tx.send(StreamEvent::Error("connection lost".into()))
-            .await
-            .unwrap();
+        let error = crate::provider::ProviderError {
+            status: None,
+            message: "connection lost".into(),
+        };
+        tx.send(StreamEvent::Error(error)).await.unwrap();
         drop(tx);
 
         let result = consume_stream(&mut rx, &cancel, &mut |_| {}).await;
