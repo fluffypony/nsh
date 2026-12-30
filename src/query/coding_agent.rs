@@ -1144,15 +1144,15 @@ fn estimate_project_file_count(root: &Path, max_entries: usize) -> usize {
 
 fn describe_coding_tool_action(name: &str, input: &serde_json::Value) -> String {
     if let Some(desc) = crate::tools::runtime::describe::describe_common_tool(name, input) {
-        return desc;
+        return visible_line(desc);
     }
     match name {
-        "bash" => format!(
+        "bash" => visible_line(format!(
             "running {}",
             input["command"].as_str().unwrap_or("(missing command)")
-        ),
+        )),
         "done" => "finishing task".to_string(),
-        _ => name.to_string(),
+        _ => visible_line(name),
     }
 }
 
@@ -1716,6 +1716,19 @@ mod tests {
             describe_coding_tool_action("bash", &json!({"command": "cargo test"})),
             "running cargo test"
         );
+    }
+
+    #[test]
+    fn test_describe_coding_tool_action_shows_hidden_characters() {
+        let hidden = "a\u{1b}]52;c;ZXZpbA==\u{7}\nb";
+        let shown = "a\\u{1b}]52;c;ZXZpbA==\\u{7}\\nb";
+        for (name, input, expected) in [
+            (hidden, json!({}), shown.to_string()),
+            ("bash", json!({"command": hidden}), format!("running {shown}")),
+            ("read_file", json!({"path": hidden}), format!("reading {shown}")),
+        ] {
+            assert_eq!(describe_coding_tool_action(name, &input), expected);
+        }
     }
 
     #[test]
