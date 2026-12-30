@@ -962,29 +962,7 @@ impl Default for RedactionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            patterns: vec![
-                r"sk-[a-zA-Z0-9]{20,}".into(),
-                r"ghp_[a-zA-Z0-9]{36}".into(),
-                r"gho_[a-zA-Z0-9]{36}".into(),
-                r"AKIA[A-Z0-9]{16}".into(),
-                r"xoxb-[a-zA-Z0-9-]+".into(),
-                r"xoxp-[a-zA-Z0-9-]+".into(),
-                r"glpat-[a-zA-Z0-9-]+".into(),
-                r"ghu_[a-zA-Z0-9]+".into(),
-                r"Bearer [a-zA-Z0-9._-]{20,}".into(),
-                r"-----BEGIN[A-Z ]*PRIVATE KEY-----".into(),
-                r"eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}".into(),
-                r"sk_live_[a-zA-Z0-9]{24,}".into(),
-                r"rk_live_[a-zA-Z0-9]{24,}".into(),
-                r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}".into(),
-                r#"(?i)(password|passwd|pwd)\s*[=:]\s*("(\\.|[^"\\\n])*"|'[^'\n]*'|\S+)"#.into(),
-                r"mongodb(\+srv)?://[^\s]+@".into(),
-                r"postgres(ql)?://[^\s]+@".into(),
-                r"mysql://[^\s]+@".into(),
-                r"sk-ant-[a-zA-Z0-9-]{20,}".into(),
-                r"sk-or-v1-[a-zA-Z0-9]{20,}".into(),
-                r"npm_[a-zA-Z0-9]{36}".into(),
-            ],
+            patterns: Vec::new(),
             replacement: "[REDACTED]".into(),
             disable_builtin: false,
         }
@@ -2532,7 +2510,7 @@ base_url = "https://custom.api.example.com"
     fn test_redaction_config_default() {
         let rc = RedactionConfig::default();
         assert!(rc.enabled);
-        assert!(!rc.patterns.is_empty());
+        assert!(rc.patterns.is_empty());
         assert_eq!(rc.replacement, "[REDACTED]");
         assert!(!rc.disable_builtin);
     }
@@ -4448,7 +4426,7 @@ enabled = false
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         assert!(!config.redaction.enabled);
-        assert!(!config.redaction.patterns.is_empty());
+        assert!(config.redaction.patterns.is_empty());
         assert_eq!(config.redaction.replacement, "[REDACTED]");
     }
 
@@ -4893,19 +4871,6 @@ timeout_seconds = "fast"
         assert_eq!(config.tools.sensitive_file_access, "block");
     }
 
-    // ── RedactionConfig patterns are valid regex ────────
-
-    #[test]
-    fn test_redaction_default_patterns_are_valid_regex() {
-        let rc = RedactionConfig::default();
-        for pattern in &rc.patterns {
-            assert!(
-                regex::Regex::new(pattern).is_ok(),
-                "invalid regex pattern: {pattern}"
-            );
-        }
-    }
-
     // ── TOOL_BLOCKED_KEYS completeness ──────────────────
 
     #[test]
@@ -5040,7 +5005,7 @@ timeout_seconds = "fast"
         assert!(config.redaction.enabled);
         assert!(!config.redaction.disable_builtin);
         assert_eq!(config.redaction.replacement, "[REDACTED]");
-        assert!(!config.redaction.patterns.is_empty());
+        assert!(config.redaction.patterns.is_empty());
     }
 
     #[test]

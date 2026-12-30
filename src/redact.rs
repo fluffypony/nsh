@@ -821,6 +821,31 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     },
 ];
 
+/// Broader patterns, which leave the configured replacement and not a marker with a name.
+const DEFAULT_PATTERNS: &[&str] = &[
+    r"sk-[a-zA-Z0-9]{20,}",
+    r"ghp_[a-zA-Z0-9]{36}",
+    r"gho_[a-zA-Z0-9]{36}",
+    r"AKIA[A-Z0-9]{16}",
+    r"xoxb-[a-zA-Z0-9-]+",
+    r"xoxp-[a-zA-Z0-9-]+",
+    r"glpat-[a-zA-Z0-9-]+",
+    r"ghu_[a-zA-Z0-9]+",
+    r"Bearer [a-zA-Z0-9._-]{20,}",
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----",
+    r"eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}",
+    r"sk_live_[a-zA-Z0-9]{24,}",
+    r"rk_live_[a-zA-Z0-9]{24,}",
+    r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}",
+    r#"(?i)(password|passwd|pwd)\s*[=:]\s*("(\\.|[^"\\\n])*"|'[^'\n]*'|\S+)"#,
+    r"mongodb(\+srv)?://[^\s]+@",
+    r"postgres(ql)?://[^\s]+@",
+    r"mysql://[^\s]+@",
+    r"sk-ant-[a-zA-Z0-9-]{20,}",
+    r"sk-or-v1-[a-zA-Z0-9]{20,}",
+    r"npm_[a-zA-Z0-9]{36}",
+];
+
 static COMPILED_BUILTINS: LazyLock<Vec<CompiledSecretPattern>> = LazyLock::new(|| {
     BUILTIN_PATTERNS
         .iter()
@@ -931,6 +956,47 @@ fn strip_invisible_unicode(input: &str) -> String {
         .collect()
 }
 
+/// Puts the name of the pattern in place of each secret that `BUILTIN_PATTERNS` finds.
+fn redact_named_secrets(text: String) -> String {
+    let mut result = text;
+    for pat in compiled_builtins() {
+        let text_check = if pat.case_insensitive {
+            result.to_lowercase()
+        } else {
+            result.clone()
+        };
+        let has_keyword = pat.keywords.iter().any(|kw| {
+            if pat.case_insensitive {
+                text_check.contains(&kw.to_lowercase())
+            } else {
+                text_check.contains(kw)
+            }
+        });
+        if !has_keyword {
+            continue;
+        }
+        result = pat
+            .regex
+            .replace_all(&result, |caps: &regex::Captures| {
+                let full = &caps[0];
+                let ordinary_word = caps
+                    .name("login")
+                    .is_some_and(|login| !is_login(login.as_str()));
+                if is_generic_false_positive(caps) || ordinary_word {
+                    return full.to_string();
+                }
+                let secret = caps
+                    .name("secret")
+                    .or_else(|| caps.get(1))
+                    .map_or(full, |m| m.as_str());
+                let marker = format!("[REDACTED:{}]", pat.id);
+                full.replace(secret, &mask_lines(secret, &marker))
+            })
+            .to_string();
+    }
+    result
+}
+
 pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
     if !config.enabled {
         return text.to_string();
@@ -939,53 +1005,23 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
     let mut result = strip_invisible_unicode(text);
 
     if !config.disable_builtin {
-        for pat in compiled_builtins() {
-            let text_check = if pat.case_insensitive {
-                result.to_lowercase()
-            } else {
-                result.clone()
-            };
-            let has_keyword = pat.keywords.iter().any(|kw| {
-                if pat.case_insensitive {
-                    text_check.contains(&kw.to_lowercase())
-                } else {
-                    text_check.contains(kw)
-                }
-            });
-            if !has_keyword {
-                continue;
-            }
-            result = pat
-                .regex
-                .replace_all(&result, |caps: &regex::Captures| {
-                    let full = &caps[0];
-                    let ordinary_word = caps
-                        .name("login")
-                        .is_some_and(|login| !is_login(login.as_str()));
-                    if is_generic_false_positive(caps) || ordinary_word {
-                        return full.to_string();
-                    }
-                    let secret = caps
-                        .name("secret")
-                        .or_else(|| caps.get(1))
-                        .map_or(full, |m| m.as_str());
-                    let marker = format!("[REDACTED:{}]", pat.id);
-                    full.replace(secret, &mask_lines(secret, &marker))
-                })
-                .to_string();
-        }
+        result = redact_named_secrets(result);
     }
 
-    for user_pattern in &config.patterns {
-        if let Ok(re) = regex::Regex::new(user_pattern) {
-            result = re
-                .replace_all(&result, |caps: &regex::Captures| {
-                    let mut marker = String::new();
-                    caps.expand(&config.replacement, &mut marker);
-                    mask_lines(&caps[0], &marker)
-                })
-                .to_string();
-        }
+    static DEFAULTS: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        let compiled = DEFAULT_PATTERNS.iter().map(|text| regex::Regex::new(text));
+        compiled.collect::<Result<_, _>>().unwrap()
+    });
+    let defaults = DEFAULTS.iter().filter(|_| !config.disable_builtin).cloned();
+    let custom = config.patterns.iter().filter_map(|text| regex::Regex::new(text).ok());
+    for pattern in defaults.chain(custom) {
+        result = pattern
+            .replace_all(&result, |caps: &regex::Captures| {
+                let mut marker = String::new();
+                caps.expand(&config.replacement, &mut marker);
+                mask_lines(&caps[0], &marker)
+            })
+            .into_owned();
     }
 
     result
@@ -1220,6 +1256,17 @@ mod tests {
     }
 
     #[test]
+    fn own_patterns_do_not_replace_the_ones_of_nsh() {
+        let mut config = test_config();
+        config.patterns = vec![r"blue-\w+".into()];
+        let text = "blue-heron, Authorization: Bearer abcdefghijklmnopqrst, passwd=x";
+        let output = redact_secrets(text, &config);
+        assert_eq!(output, "[REDACTED], Authorization: [REDACTED], [REDACTED]");
+        config.disable_builtin = true;
+        assert_eq!(redact_secrets(text, &config), text.replace("blue-heron", "[REDACTED]"));
+    }
+
+    #[test]
     fn a_secret_at_the_end_of_a_quoted_text_is_redacted() {
         let mut samples = samples::all();
         for (name, secret) in [
@@ -1315,7 +1362,7 @@ mod tests {
             "if text.contains(\"-----END PRIVATE KEY-----\") {",
             "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----",
         ] {
-            assert_eq!(redact_secrets(text, &test_config()), text);
+            assert_eq!(redact_named_secrets(text.into()), text);
         }
     }
 
@@ -1365,7 +1412,7 @@ mod tests {
                 "webhook_secret = [REDACTED:webhook-secret]",
             ),
         ] {
-            assert_eq!(redact_secrets(text, &test_config()), expected);
+            assert_eq!(redact_named_secrets(text.into()), expected);
         }
     }
 
@@ -1376,7 +1423,7 @@ mod tests {
             "export API_KEY=7hKeY2Qz91mVb4Tn8RwLx0Pd",
             "db_password: '9sPwD4rT71xQmZ28vLkB06nC'",
         ] {
-            let output = redact_secrets(text, &test_config());
+            let output = redact_named_secrets(text.into());
             assert!(output.contains("[REDACTED:"), "{output}");
         }
     }
@@ -1391,7 +1438,7 @@ mod tests {
             "password: string;",
             "pub api_key: String,",
         ] {
-            assert_eq!(redact_secrets(text, &test_config()), text);
+            assert_eq!(redact_named_secrets(text.into()), text);
         }
     }
 
