@@ -315,7 +315,8 @@ struct QueryLoopState {
     warned_of_limit: bool,
     /// The user has ended the query, so the next reply is the last one.
     last_reply: bool,
-    answer_saved: bool,
+    /// Length of the chat texts since the last other call. They are saved, and can be the answer.
+    saved_answer: usize,
     repeat_guard: RepeatGuard,
     abort_tool_loop: bool,
     empty_replies: u32,
@@ -334,7 +335,7 @@ impl QueryLoopState {
             ),
             warned_of_limit: false,
             last_reply: false,
-            answer_saved: false,
+            saved_answer: 0,
             repeat_guard: RepeatGuard::default(),
             abort_tool_loop: false,
             empty_replies: 0,
@@ -1114,7 +1115,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     "chat" => {
                         let chat_ctx = public_tool_ctx.with_render_output(true);
                         tools::chat::invoke(input, &chat_ctx)?;
-                        loop_state.answer_saved = true;
+                        loop_state.saved_answer += input["response"].as_str().map_or(0, str::len);
                         push_wrapped_tool_result(
                             &mut tool_results,
                             id.clone(),
@@ -1395,6 +1396,13 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     }
                 }
             }
+        }
+
+        // Before or beside other calls, a chat text only says what comes next
+        if response.content.iter().any(|block| {
+            matches!(block, ContentBlock::ToolUse { name, .. } if name != "chat" && name != "done")
+        }) {
+            loop_state.saved_answer = 0;
         }
 
         // ── Execute intermediate tools ─────────────────
@@ -1770,10 +1778,10 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             for (id, _) in &done_calls {
                 tool_results.log(id, false);
             }
-            if !loop_state.answer_saved {
-                // The next question can refer to what the user saw
-                let text = message_text_content(&response);
-                let answer = if text.trim().is_empty() { result } else { &text };
+            // The next question can refer to what the user saw. A longer chat text was the answer.
+            let text = message_text_content(&response);
+            let answer = if text.trim().is_empty() { result } else { &text };
+            if answer.len() > loop_state.saved_answer {
                 let answer = serde_json::json!({ "response": answer });
                 tools::chat::invoke(&answer, &public_tool_ctx.with_render_output(false))?;
             }
@@ -2711,6 +2719,30 @@ mod query_loop_tests {
             let exchanges = db.get_conversations("s1", 10).unwrap();
             let responses: Vec<_> = exchanges.iter().map(|c| c.response.as_str()).collect();
             assert_eq!(responses, [stored]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_status_text_does_not_take_the_place_of_the_answer() {
+        let look = ("list_directory", r#"{"path":"."}"#);
+        for (text, works, result, stored) in [
+            ("I look at both disks first.", true, "22 GB.", vec!["I look at both disks first.", "22 GB."]),
+            ("One moment.", false, "22 GB are free.", vec!["One moment.", "22 GB are free."]),
+            ("22 GB are free.", false, "Answered.", vec!["22 GB are free."]),
+        ] {
+            let chat = json!({"response": text}).to_string();
+            let mut calls = vec![("chat", chat.as_str())];
+            if works {
+                calls.push(look);
+            }
+            let done = json!({"result": result}).to_string();
+            let done = reply("", &[("done", done.as_str())], "tool_calls");
+            let db = test_db();
+            let (outcome, _) = run_script(&db, vec![reply("", &calls, "tool_calls"), done]).await;
+            outcome.unwrap();
+            let exchanges = db.get_conversations("s1", 10).unwrap();
+            let responses: Vec<_> = exchanges.iter().map(|c| c.response.as_str()).collect();
+            assert_eq!(responses, stored);
         }
     }
 
