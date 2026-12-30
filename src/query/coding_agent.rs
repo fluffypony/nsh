@@ -1161,11 +1161,12 @@ fn is_dev_command_allowed(command: &str) -> bool {
             "find" => !argv
                 .iter()
                 .any(|a| matches!(*a, "-exec" | "-execdir" | "-delete" | "-ok")),
-            // `git` with no subcommand just shows help
-            "git" => argv.get(1).is_none_or(|sub| {
+            "git" => {
+                // `git` with no subcommand just shows help
+                let subcommand = argv.get(1).copied().unwrap_or_default();
                 matches!(
-                    *sub,
-                    "diff"
+                    subcommand,
+                    "" | "diff"
                         | "status"
                         | "log"
                         | "branch"
@@ -1175,7 +1176,11 @@ fn is_dev_command_allowed(command: &str) -> bool {
                         | "tag"
                         | "stash"
                 )
-            }),
+                // Nobody is asked here, so nothing that the user could not get back:
+                // `stash clear`, `branch -D`, or `--output` over any file
+                && crate::security::assess_single_command(argv).0 == crate::security::RiskLevel::Safe
+                && (subcommand == "branch" || !crate::security::has_side_effects(argv))
+            }
             _ => true,
         }
     };
@@ -1715,6 +1720,10 @@ mod tests {
     fn test_dev_command_allowlist_allows_safe_chaining() {
         assert!(is_dev_command_allowed("cargo build && cargo test"));
         assert!(is_dev_command_allowed("git status || git diff"));
+        assert!(is_dev_command_allowed("git stash && git branch topic && git stash pop"));
+        assert!(!is_dev_command_allowed("git stash clear"));
+        assert!(!is_dev_command_allowed("git branch -D topic"));
+        assert!(!is_dev_command_allowed("git log --output=../notes.txt"));
         assert!(is_dev_command_allowed("cat Cargo.toml | grep name"));
     }
 

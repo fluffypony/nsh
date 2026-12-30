@@ -844,7 +844,7 @@ fn check_redirect(cmd: &str) -> Option<(RiskLevel, &'static str)> {
     found
 }
 
-fn assess_single_command(argv: &[&str]) -> (RiskLevel, Option<&'static str>) {
+pub(crate) fn assess_single_command(argv: &[&str]) -> (RiskLevel, Option<&'static str>) {
     let mut worst = (RiskLevel::Safe, None);
     for command in started_commands(argv) {
         let rated = assess_program(command);
