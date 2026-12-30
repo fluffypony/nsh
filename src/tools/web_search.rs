@@ -21,14 +21,15 @@ async fn execute(query: &str, config: &Config) -> anyhow::Result<String> {
 fn build_request(query: &str, config: &Config) -> anyhow::Result<ChatRequest> {
     let ws_provider_name = &config.web_search.provider;
     let ws_model = &config.web_search.model;
+    // The model name alone cannot tell: the default search model looks capable everywhere.
+    if ws_provider_name == "ollama" {
+        anyhow::bail!(
+            "Web search not available with provider ollama. \
+             Set [web_search] provider to openrouter or another search-capable provider."
+        );
+    }
     let model_caps = crate::config::model_capabilities(ws_provider_name, ws_model);
     if !model_caps.supports_web_search {
-        if ws_provider_name == "ollama" {
-            anyhow::bail!(
-                "Web search not available with provider ollama. \
-                 Configure [web_search] provider to use openrouter or another search-capable provider."
-            );
-        }
         anyhow::bail!(
             "Web search requires a search-capable provider/model. \
              Configure [web_search] to use a supported combination instead of {}/{}.",
@@ -150,6 +151,12 @@ mod tests {
         ) -> anyhow::Result<tokio::sync::mpsc::Receiver<provider::StreamEvent>> {
             anyhow::bail!("stream not used in web_search tool")
         }
+    }
+
+    fn config_without_search_model() -> Config {
+        let mut config = Config::default();
+        config.web_search.model = "google/gemini-3-flash-preview".into();
+        config
     }
 
     #[tokio::test]
@@ -307,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn execute_rejects_non_search_capable_provider_model() {
-        let config = Config::default();
+        let config = config_without_search_model();
 
         let err = execute_with_provider_factory("find docs", &config, |_name, _cfg| {
             anyhow::bail!("provider factory should not be called")
@@ -324,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn invoke_wraps_unsupported_config_as_failure_outcome() {
-        let config = Config::default();
+        let config = config_without_search_model();
         let ctx = ToolInvocationContext::standalone(&config, false);
         let outcome = invoke(&serde_json::json!({"query": "find docs"}), &ctx)
             .await
