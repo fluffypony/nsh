@@ -7,6 +7,8 @@ pub struct TransportHint {
     pub strip_provider_prefix: bool,
 }
 
+pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
 pub fn model_name_for_transport(original_model: &str, strip_provider_prefix: bool) -> String {
     if strip_provider_prefix && let Some((_, plain)) = original_model.split_once('/') {
         return plain.to_string();
@@ -59,7 +61,7 @@ pub fn resolve_openai_compat_config(
                 .ok_or_else(|| anyhow::anyhow!("Gemini not configured"))?;
             OpenAICompatProviderConfig {
                 api_key: auth.resolve_api_key("gemini")?,
-                base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                base_url: GEMINI_BASE_URL.into(),
                 strip_provider_prefix: false,
                 fallback_model: None,
                 extra_headers: vec![],

@@ -1,10 +1,14 @@
 use reqwest::Client;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 use crate::provider::*;
+
+/// Gemini's `extra_content` for each tool call id of this run.
+type ThoughtSignatures = Arc<Mutex<HashMap<String, serde_json::Value>>>;
 
 pub struct OpenAICompatProvider {
     client: Client,
@@ -14,6 +18,7 @@ pub struct OpenAICompatProvider {
     fallback_model: Option<String>,
     extra_headers: Vec<(String, String)>,
     debug_provider_name: String,
+    thought_signatures: ThoughtSignatures,
 }
 
 pub struct OpenAICompatProviderConfig {
@@ -43,7 +48,27 @@ impl OpenAICompatProvider {
             fallback_model: config.fallback_model,
             extra_headers: config.extra_headers,
             debug_provider_name: config.debug_provider_name,
+            thought_signatures: ThoughtSignatures::default(),
         })
+    }
+
+    /// Google rejects a replayed tool call that lacks its thought signature. Calls
+    /// from stored history or another model have none, so they get the placeholder
+    /// Google documents for that case.
+    fn attach_thought_signatures(&self, messages: &mut [serde_json::Value]) {
+        let Ok(known) = self.thought_signatures.lock() else {
+            return;
+        };
+        let calls = messages
+            .iter_mut()
+            .filter_map(|message| message.get_mut("tool_calls")?.as_array_mut())
+            .flatten();
+        for call in calls {
+            let signature = call["id"].as_str().and_then(|id| known.get(id)).cloned();
+            call["extra_content"] = signature.unwrap_or_else(
+                || json!({"google": {"thought_signature": "skip_thought_signature_validator"}}),
+            );
+        }
     }
 
     fn build_request_body(&self, request: &ChatRequest) -> serde_json::Value {
@@ -53,11 +78,14 @@ impl OpenAICompatProvider {
         );
         let anthropic = is_anthropic_model(&model);
 
-        let messages = if anthropic {
+        let mut messages = if anthropic {
             build_openai_messages(&request.messages, "")
         } else {
             build_openai_messages(&request.messages, &request.system)
         };
+        if self.base_url == crate::provider::routing::GEMINI_BASE_URL {
+            self.attach_thought_signatures(&mut messages);
+        }
         let mut tools = build_openai_tools(&request.tools);
         let caps = crate::config::model_capabilities(&self.debug_provider_name, &model);
 
@@ -106,21 +134,12 @@ impl OpenAICompatProvider {
                 last["cache_control"] = json!({"type": "ephemeral"});
             }
             body["tools"] = json!(tools);
-        }
-
-        match request.tool_choice {
-            ToolChoice::Required => {
-                body["tool_choice"] = json!("required");
-            }
-            ToolChoice::None => {
-                body["tool_choice"] = json!("none");
-            }
-            ToolChoice::Auto => {
-                body["tool_choice"] = json!("auto");
-            }
-        }
-        if model_is_codex_like || !caps.supports_tool_calling {
-            body["tool_choice"] = json!("none");
+            // OpenAI rejects a `tool_choice` that comes without tools.
+            body["tool_choice"] = json!(match request.tool_choice {
+                ToolChoice::Required => "required",
+                ToolChoice::None => "none",
+                ToolChoice::Auto => "auto",
+            });
         }
 
         if anthropic {
@@ -457,7 +476,7 @@ impl LlmProvider for OpenAICompatProvider {
         } = self
             .send_transport_request(body, &model, "stream fallback")
             .await?;
-        spawn_openai_stream(response, debug_path)
+        spawn_openai_stream(response, debug_path, self.thought_signatures.clone())
     }
 }
 
@@ -1412,7 +1431,6 @@ mod tests {
         assert_eq!(body["model"], "gpt-4");
         assert_eq!(body["max_tokens"], 1024);
         assert_eq!(body["stream"], false);
-        assert_eq!(body["tool_choice"], "auto");
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[0]["content"], "Be helpful");
@@ -1447,12 +1465,48 @@ mod tests {
         assert_eq!(tools[0]["function"]["name"], "my_tool");
     }
 
+    // OpenAI answers a `tool_choice` without tools with a 400.
     #[test]
-    fn build_request_body_tool_choice_none() {
+    fn build_request_body_omits_tool_choice_without_tools() {
         let provider = make_provider();
-        let req = make_chat_request("gpt-4", "", vec![], vec![], ToolChoice::None, None);
-        let body = provider.build_request_body(&req);
-        assert_eq!(body["tool_choice"], "none");
+        for choice in [ToolChoice::None, ToolChoice::Auto, ToolChoice::Required] {
+            let req = make_chat_request("gpt-4", "", vec![], vec![], choice, None);
+            let body = provider.build_request_body(&req);
+            assert!(body.get("tool_choice").is_none());
+        }
+    }
+
+    #[test]
+    fn thought_signatures_are_replayed_to_gemini_only() {
+        let calls = ["known", "from_history"].map(|id| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "run_command".into(),
+            input: json!({}),
+        });
+        let messages = vec![Message {
+            role: Role::Assistant,
+            content: calls.to_vec(),
+        }];
+        let request = make_chat_request("m", "", messages, vec![], ToolChoice::Auto, None);
+
+        let mut provider = make_provider();
+        let real = json!({"google": {"thought_signature": "abc"}});
+        provider
+            .thought_signatures
+            .lock()
+            .unwrap()
+            .insert("known".into(), real.clone());
+        let body = provider.build_request_body(&request);
+        assert!(body["messages"][0]["tool_calls"][0]["extra_content"].is_null());
+
+        provider.base_url = crate::provider::routing::GEMINI_BASE_URL.into();
+        let body = provider.build_request_body(&request);
+        let calls = &body["messages"][0]["tool_calls"];
+        assert_eq!(calls[0]["extra_content"], real);
+        assert_eq!(
+            calls[1]["extra_content"]["google"]["thought_signature"],
+            "skip_thought_signature_validator"
+        );
     }
 
     #[test]
@@ -1850,7 +1904,12 @@ mod tests {
     #[test]
     fn build_request_body_tool_choice_none_value() {
         let provider = make_provider();
-        let req = make_chat_request("gpt-4", "", vec![], vec![], ToolChoice::None, None);
+        let tool = ToolDefinition {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: json!({}),
+        };
+        let req = make_chat_request("gpt-4", "", vec![], vec![tool], ToolChoice::None, None);
         let body = provider.build_request_body(&req);
         assert_eq!(body["tool_choice"], "none");
     }
@@ -1858,7 +1917,12 @@ mod tests {
     #[test]
     fn build_request_body_tool_choice_auto_value() {
         let provider = make_provider();
-        let req = make_chat_request("gpt-4", "", vec![], vec![], ToolChoice::Auto, None);
+        let tool = ToolDefinition {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: json!({}),
+        };
+        let req = make_chat_request("gpt-4", "", vec![], vec![tool], ToolChoice::Auto, None);
         let body = provider.build_request_body(&req);
         assert_eq!(body["tool_choice"], "auto");
     }
@@ -2543,7 +2607,7 @@ mod tests {
         let sse = "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"id\":\"gen-1\",\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n";
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev, StreamEvent::GenerationId(id) if id == "gen-1"));
         let ev = rx.recv().await.unwrap();
@@ -2562,7 +2626,7 @@ mod tests {
         );
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev, StreamEvent::ToolUseStart { name, .. } if name == "search"));
@@ -2585,7 +2649,7 @@ mod tests {
         );
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev, StreamEvent::ToolUseStart { ref name, .. } if name == "foo"));
@@ -2601,12 +2665,48 @@ mod tests {
         assert!(matches!(ev, StreamEvent::Done { .. }));
     }
 
+    // Gemini omits the index, and gemini-3.5-flash-lite repeats the id.
+    #[tokio::test]
+    async fn spawn_openai_stream_separates_gemini_parallel_calls() {
+        let sse = concat!(
+            "data: {\"id\":\"g\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"extra_content\":{\"google\":{\"thought_signature\":\"abc\"}},\"function\":{\"name\":\"foo\",\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n\n",
+            "data: {\"id\":\"g\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bar\",\"arguments\":\"{\\\"b\\\":2}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (url, _handle) = start_sse_server(sse).await;
+        let resp = reqwest::get(&url).await.unwrap();
+        let signatures = ThoughtSignatures::default();
+        let mut rx = spawn_openai_stream(resp, None, signatures.clone()).unwrap();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::ToolUseStart { id, name } => calls.push((id, name, String::new())),
+                StreamEvent::ToolUseDelta(json) => calls.last_mut().unwrap().2.push_str(&json),
+                StreamEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            (calls[0].1.as_str(), calls[0].2.as_str()),
+            ("foo", "{\"a\":1}")
+        );
+        assert_eq!(
+            (calls[1].1.as_str(), calls[1].2.as_str()),
+            ("bar", "{\"b\":2}")
+        );
+        assert_ne!(calls[0].0, calls[1].0);
+        let known = signatures.lock().unwrap();
+        assert_eq!(known[&calls[0].0]["google"]["thought_signature"], "abc");
+        assert_eq!(known.len(), 1);
+    }
+
     #[tokio::test]
     async fn spawn_openai_stream_done_marker() {
         let sse = "data: {\"id\":\"g\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n";
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let _ = rx.recv().await.unwrap(); // TextDelta
         let ev = rx.recv().await.unwrap();
@@ -2622,7 +2722,7 @@ mod tests {
         );
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev, StreamEvent::TextDelta(t) if t == "real"));
@@ -2633,7 +2733,7 @@ mod tests {
         let sse = "data: not-json\n\ndata: {\"id\":\"g\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev, StreamEvent::TextDelta(t) if t == "ok"));
@@ -2647,7 +2747,7 @@ mod tests {
         );
         let (url, _handle) = start_sse_server(sse).await;
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let _ = rx.recv().await.unwrap(); // ToolUseStart
         let _ = rx.recv().await.unwrap(); // ToolUseDelta
@@ -2672,7 +2772,7 @@ mod tests {
             socket.shutdown().await.unwrap();
         });
         let resp = reqwest::get(&url).await.unwrap();
-        let mut rx = spawn_openai_stream(resp, None).unwrap();
+        let mut rx = spawn_openai_stream(resp, None, Default::default()).unwrap();
         let _ = rx.recv().await.unwrap(); // GenerationId
         let _ = rx.recv().await.unwrap(); // TextDelta "hi"
         let ev = rx.recv().await;
@@ -2710,6 +2810,7 @@ mod tests {
 pub fn spawn_openai_stream(
     resp: reqwest::Response,
     debug_path: Option<std::path::PathBuf>,
+    thought_signatures: ThoughtSignatures,
 ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamEvent>> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
@@ -2717,6 +2818,7 @@ pub fn spawn_openai_stream(
         use futures::StreamExt;
         let mut stream = resp.bytes_stream().eventsource();
         let mut current_tool_index: Option<usize> = None;
+        let mut seen_tool_ids = HashSet::new();
         let mut done_sent = false;
         let mut generation_id: Option<String> = None;
         // Add timeout bounds to detect stalled SSE connections (300s for thinking models)
@@ -2765,14 +2867,28 @@ pub fn spawn_openai_stream(
             }
             if let Some(tool_calls) = delta["tool_calls"].as_array() {
                 for tc in tool_calls {
-                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                    if current_tool_index != Some(idx) {
+                    let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                    // Gemini sends each parallel call whole, with no index, and
+                    // some of its models give two calls the same id.
+                    let index = tc["index"].as_u64().map(|index| index as usize);
+                    let starts_call = match index {
+                        Some(_) => current_tool_index != index,
+                        None => current_tool_index.is_none() || !name.is_empty(),
+                    };
+                    if starts_call {
                         if current_tool_index.is_some() {
                             let _ = tx.send(StreamEvent::ToolUseEnd).await;
                         }
-                        current_tool_index = Some(idx);
-                        let id = tc["id"].as_str().unwrap_or("").to_string();
-                        let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                        current_tool_index = Some(index.unwrap_or(0));
+                        let mut id = tc["id"].as_str().unwrap_or("").to_string();
+                        if id.is_empty() || !seen_tool_ids.insert(id.clone()) {
+                            id = uuid::Uuid::new_v4().to_string();
+                        }
+                        if let Some(signature) = tc.get("extra_content")
+                            && let Ok(mut known) = thought_signatures.lock()
+                        {
+                            known.insert(id.clone(), signature.clone());
+                        }
                         if !name.is_empty() {
                             let _ = tx.send(StreamEvent::ToolUseStart { id, name }).await;
                         }
