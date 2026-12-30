@@ -209,7 +209,6 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
 
     let max_iterations = config.execution.effective_max_tool_iterations();
     let mut modified_files = HashSet::<String>::new();
-    let mut last_text = String::new();
     let display = crate::streaming::StreamDisplay::new(&config.display, false);
 
     for step in 1..=max_iterations {
@@ -261,12 +260,12 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("\x1b[33m⚠ LLM call failed: {e}, retrying...\x1b[0m");
-                if step < max_iterations - 1 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
+                if step == max_iterations || is_permanent_failure(&e) {
+                    return Err(e);
                 }
-                break;
+                eprintln!("\x1b[33m⚠ LLM call failed: {e}, retrying...\x1b[0m");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
             }
         };
         let response = match display.consume_stream(&mut rx, cancelled).await {
@@ -275,12 +274,12 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                 if e.to_string().contains("interrupted") {
                     anyhow::bail!("interrupted");
                 }
-                eprintln!("\x1b[33m⚠ Stream error: {e}\x1b[0m");
-                if step < max_iterations - 1 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
+                if step == max_iterations || is_permanent_failure(&e) {
+                    return Err(e);
                 }
-                break;
+                eprintln!("\x1b[33m⚠ Stream error: {e}\x1b[0m");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
             }
         };
         if let Some(path) = &debug_path {
@@ -291,12 +290,6 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                     .unwrap_or_else(|_| format!("{response:?}")),
             );
         }
-        messages.push(response.clone());
-
-        if let Some(text) = crate::provider::last_nonempty_text_content(&response) {
-            last_text = text;
-        }
-
         let mut tool_results = Vec::new();
         let mut finished: Option<String> = None;
 
@@ -467,9 +460,10 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         }
 
         if tool_results.is_empty() {
-            if !last_text.trim().is_empty() {
-                break;
+            if let Some(text) = crate::provider::last_nonempty_text_content(&response) {
+                return Ok(text);
             }
+            // The empty reply itself stays out, because a provider can refuse an empty message
             messages.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -479,18 +473,28 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             continue;
         }
 
+        messages.push(response);
         messages.push(Message {
             role: Role::Tool,
             content: tool_results,
         });
     }
 
-    eprintln!("\x1b[1;36m✓ Coding agent finished.\x1b[0m");
-    if last_text.trim().is_empty() {
-        Ok("Coding agent reached iteration limit".into())
-    } else {
-        Ok(last_text)
-    }
+    anyhow::bail!("the task was not finished after {max_iterations} steps")
+}
+
+/// Whether the same request would fail again: every model of the chain refused it with a 4xx
+/// status. 408 and 429 pass with time.
+fn is_permanent_failure(error: &anyhow::Error) -> bool {
+    static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"API error \((?:\w+ )?(\d{3})\b").unwrap()
+    });
+    // The chain joins the failures of its models with " | "
+    error.to_string().split(" | ").all(|failure| {
+        STATUS.captures(failure).is_some_and(|found| {
+            found[1].starts_with('4') && !matches!(&found[1], "408" | "429")
+        })
+    })
 }
 
 fn build_coding_system_prompt(
@@ -1162,6 +1166,136 @@ fn is_under_working_dir_for_tests(path: &Path, working_dir: &Path) -> anyhow::Re
 mod tests {
     use super::*;
     use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    /// A streamed reply with one delta.
+    fn reply(delta: serde_json::Value) -> ResponseTemplate {
+        let chunk = json!({"choices": [{"delta": delta}]});
+        ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        )
+    }
+
+    fn tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let function = json!({"name": name, "arguments": arguments.to_string()});
+        json!([{"index": 0, "id": "call-1", "function": function}])
+    }
+
+    /// Runs the agent for at most three steps. The provider gives the replies in turn and then
+    /// repeats the last one. Returns the result and the requests that the provider got.
+    async fn run_agent(
+        replies: Vec<ResponseTemplate>,
+    ) -> (anyhow::Result<String>, Vec<serde_json::Value>) {
+        let server = MockServer::start().await;
+        let last = replies.len() - 1;
+        for (i, reply) in replies.into_iter().enumerate() {
+            let mock = Mock::given(matchers::any()).respond_with(reply);
+            let mock = if i < last { mock.up_to_n_times(1) } else { mock };
+            mock.mount(&server).await;
+        }
+
+        let mut config = Config::default();
+        config.provider.default = "openai".into();
+        config.provider.fallback_model = None;
+        config.provider.openai = Some(crate::config::ProviderAuth {
+            api_key: Some("test-key".into()),
+            api_key_cmd: None,
+            base_url: Some(server.uri()),
+        });
+        config.models.coding = vec!["test-model".into()];
+        config.execution.max_tool_iterations = 3;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let result = run_coding_agent(CodingAgentRequest {
+            task: "fix the bug",
+            context: "",
+            config: &config,
+            db: &db,
+            project_context_xml: "",
+            cancelled: &Arc::default(),
+            force_autorun: false,
+        })
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        let requests = requests.iter().map(|request| request.body_json().unwrap());
+        (result, requests.collect())
+    }
+
+    #[tokio::test]
+    async fn test_agent_fails_at_once_when_the_provider_refuses_the_request() {
+        let refusal = ResponseTemplate::new(400).set_body_string("no such model");
+
+        let (result, requests) = run_agent(vec![refusal]).await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("no such model"), "{error}");
+        // One step is a request for a stream and the same one without a stream
+        assert!(requests.len() <= 2, "{} requests", requests.len());
+    }
+
+    #[tokio::test]
+    async fn test_agent_goes_on_after_an_empty_reply() {
+        let look = json!({
+            "content": "Let me look first.",
+            "tool_calls": tool_call("look", json!({}))
+        });
+        let done = json!({"tool_calls": tool_call("done", json!({"result": "fixed"}))});
+
+        let (result, requests) = run_agent([look, json!({}), done].map(reply).into()).await;
+
+        assert_eq!(result.unwrap(), "fixed");
+        let messages = requests[2]["messages"].as_array().unwrap();
+        let empty = messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["content"].is_null()
+                && message["tool_calls"].is_null()
+        });
+        assert!(!empty, "a provider can refuse an empty message: {messages:?}");
+    }
+
+    #[tokio::test]
+    async fn test_agent_fails_when_the_steps_run_out() {
+        let look = json!({"content": "Looking.", "tool_calls": tool_call("look", json!({}))});
+
+        let (result, requests) = run_agent(vec![reply(look)]).await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("3 steps"), "{error}");
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
+    fn test_only_a_refusal_by_every_model_is_permanent() {
+        let chain = |failures: &str| {
+            anyhow::anyhow!(
+                "All models in chain exhausted (attempted models: a, b). Failures: {failures}"
+            )
+        };
+        let refused = "a attempt 1: API error (primary 400 Bad Request): bad schema";
+        let unknown = "b attempt 1: Anthropic API error (404 Not Found): no such model";
+        assert!(is_permanent_failure(&chain(refused)));
+        assert!(is_permanent_failure(&chain(&format!("{refused} | {unknown}"))));
+        for other in [
+            "b attempt 1: API error (fallback 429 Too Many Requests): slow down",
+            "b attempt 1: API error (primary 408 Request Timeout): ",
+            "b attempt 2: API error (primary 503 Service Unavailable): code 400",
+            "b attempt 1: error sending request for url (http://localhost/v1)",
+        ] {
+            assert!(!is_permanent_failure(&chain(other)), "{other}");
+            let both = format!("{refused} | {other}");
+            assert!(!is_permanent_failure(&chain(&both)), "{both}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_ends_with_a_reply_that_is_only_text() {
+        let (result, requests) =
+            run_agent(vec![reply(json!({"content": "Nothing to fix."}))]).await;
+
+        assert_eq!(result.unwrap(), "Nothing to fix.");
+        assert_eq!(requests.len(), 1);
+    }
 
     #[test]
     fn test_describe_coding_tool_action_read_file() {

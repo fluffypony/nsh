@@ -1325,7 +1325,12 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                     has_terminal_tool = true;
                                     (summary, false)
                                 }
-                                Err(e) => (format!("Coding agent error: {e}"), true),
+                                Err(e) => {
+                                    if !cancelled.load(Ordering::SeqCst) {
+                                        eprintln!("\x1b[31m✗ Coding agent failed: {e}\x1b[0m");
+                                    }
+                                    (format!("Coding agent error: {e}"), true)
+                                }
                             };
                             let finalized = finalize_tool_content(&content, config);
                             push_wrapped_tool_result(
