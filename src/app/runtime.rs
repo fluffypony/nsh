@@ -63,13 +63,17 @@ pub(super) async fn handle_update_command() -> anyhow::Result<()> {
         "https://github.com/fluffypony/nsh/releases/download/v{version}/nsh-{target}.tar.gz"
     );
     eprintln!("nsh: downloading {target}...");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?;
     let download_response = client.get(&url).send().await?;
-    if !download_response.status().is_success() {
+    if download_response.status() == reqwest::StatusCode::NOT_FOUND {
         eprintln!("nsh: no pre-built binary available. Build from source:");
         eprintln!("  cargo install --git https://github.com/fluffypony/nsh");
         std::process::exit(1);
     }
+    let download_response = download_response.error_for_status()?;
 
     let bytes = download_response.bytes().await?;
 
