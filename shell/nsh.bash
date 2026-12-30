@@ -110,6 +110,7 @@ nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pen
 : ${__nsh_history:=""}
 : ${__nsh_history_text:=""}
 : ${__nsh_first_command:=""} # of the newest history entry
+: ${__nsh_trap_seen:=""}
 
 # Newest history entry: whole in __nsh_history, without its number in __nsh_history_text
 __nsh_read_history() {
@@ -186,16 +187,63 @@ __nsh_command_start() {
 # first one after the prompt starts a command line of the user, or the first one of the next line.
 # Bash 3.2 has no useful $HISTCMD, but shows a prompt before each line.
 __nsh_debug_trap() {
+    __nsh_trap_seen=1
     if [[ -n "$__nsh_at_prompt" || (-n "$__nsh_cmd" && "$HISTCMD" != "$__nsh_histcmd") ]] &&
         [[ -z "${COMP_LINE+x}" && "$BASH_SUBSHELL" == 0 ]] &&
         [[ "$BASH_COMMAND" != __nsh_* && "${FUNCNAME[1]:-}" != __nsh_* ]] && ! __nsh_is_prompt_entry; then
         __nsh_command_start
     fi
+    # $? for the user's own trap code, when that follows. Otherwise 0, because with extdebug any
+    # other status stops the command.
+    [[ $# -lt 2 ]] || return "$1"
+    return 0
+}
+
+# These two put our code in front of what the user or another tool has in the trap.
+# A trap prints as: trap -- '<code>' <signal>
+__nsh_add_debug_trap() {
+    local exit_code=$? current newline=$'\n'
+    PROMPT_COMMAND="${PROMPT_COMMAND#__nsh_add_debug_trap;}"
+    current="$(trap -p DEBUG)"
+    [[ "$current" == *__nsh_debug_trap* ]] && return $exit_code
+    eval "set -- $current"
+    # "$_" as the last argument keeps $_ for the user's next command
+    if [[ -n "${3:-}" ]]; then
+        trap "__nsh_debug_trap \$? \"\$_\"$newline$3" DEBUG
+    else
+        trap '__nsh_debug_trap "$_"' DEBUG
+    fi
+    return $exit_code
+}
+__nsh_add_exit_trap() {
+    local current newline=$'\n'
+    current="$(trap -p EXIT)"
+    [[ "$current" == *__nsh_cleanup* ]] && return
+    eval "set -- $current"
+    trap "__nsh_cleanup${3:+$newline$3}" EXIT
 }
 
 # Our last entry in PROMPT_COMMAND. The prompt functions of the user and of other tools come after
 # it, because some of these tools take any command that runs after their own as the user's.
 __nsh_prompt_done() {
+    local exit_code=$?
+    if [[ ${#FUNCNAME[@]} -eq 1 ]]; then
+        __nsh_trap_seen=""
+        # Our DEBUG trap runs before this test too, unless another one has replaced it
+        [[ -n "$__nsh_trap_seen" ]] || __nsh_add_debug_trap
+    elif [[ -z "$__nsh_trap_seen" && "$PROMPT_COMMAND" != __nsh_add_debug_trap* ]]; then
+        # Another tool has replaced the trap and runs our entries inside a function of its own,
+        # where the trap cannot be set. So do that once from outside, at the next prompt.
+        PROMPT_COMMAND="__nsh_add_debug_trap;$PROMPT_COMMAND"
+    fi
+    # Nothing may follow, it would count as the user's command
+    __nsh_prompt_ready "$exit_code"
+}
+# Traced: otherwise the DEBUG trap of the shell does not exist inside a function
+declare -ft __nsh_add_debug_trap __nsh_prompt_done
+
+__nsh_prompt_ready() {
+    __nsh_trap_seen=""
     # Redact-next-command mechanism. Done here and not in the DEBUG trap, because that does not run
     # for a line that is only a subshell.
     local redact_next="$HOME/.nsh/redact_next_${NSH_SESSION_ID}"
@@ -204,16 +252,7 @@ __nsh_prompt_done() {
         command touch "$HOME/.nsh/redact_active_${NSH_SESSION_ID}"
     fi
     __nsh_at_prompt=1
-}
-
-# ── Hook self-healing ───────────────────────────────────
-__nsh_ensure_hooks() {
-    # Idempotent: only add our hooks if not already present to prevent growth on reloads
-    case ";${PROMPT_COMMAND:-};" in
-        *";__nsh_prompt_command;"*) ;;
-        *) PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending;__nsh_prompt_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
-    esac
-    trap '__nsh_debug_trap' DEBUG 2>/dev/null
+    return "$1"
 }
 
 __nsh_prompt_command() {
@@ -235,6 +274,8 @@ __nsh_prompt_command() {
     # The DEBUG trap saw no command: nothing was run, or only a subshell such as (exit 7)
     if [[ -n "$__nsh_at_prompt" || -z "$__nsh_history" ]]; then
         local last="$__nsh_history"
+        # First prompt: the user's start-up files can have replaced both traps
+        [[ -n "$last" ]] || { __nsh_add_exit_trap; __nsh_trap_seen=""; }
         __nsh_read_history
         if [[ -n "$__nsh_at_prompt" && "$__nsh_history" != "$last" && "$__nsh_history_text" == \(* ]]; then
             cmd="$__nsh_history_text"
@@ -254,7 +295,6 @@ __nsh_prompt_command() {
         command rm -f "$HOME/.nsh/redact_active_${NSH_SESSION_ID}" 2>/dev/null
     fi
     __nsh_at_prompt=""
-    __nsh_ensure_hooks
 
     # Synchronous CWD persist — atomic tmp+mv, no subprocess
     if [[ -n "$NSH_TTY" ]]; then
@@ -272,7 +312,7 @@ __nsh_prompt_command() {
 
         # Deduplication guard
         if [[ "$cmd" == "$__nsh_last_recorded_cmd" && "$start" == "$__nsh_last_recorded_start" ]]; then
-            return
+            return $exit_code
         fi
         __nsh_last_recorded_cmd="$cmd"
         __nsh_last_recorded_start="$start"
@@ -362,10 +402,13 @@ __nsh_prompt_command() {
     fi
 
     __nsh_emit_iterm2_cwd
+    # For the prompt functions that follow
+    return $exit_code
 }
 
 # ── Check for pending commands from nsh query ───────────
 __nsh_check_pending() {
+    local exit_code=$?
     # Atomic JSON payload file (new format)
     local payload_file="$HOME/.nsh/pending_${NSH_SESSION_ID}.json"
     if [[ -f "$payload_file" ]]; then
@@ -379,7 +422,7 @@ __nsh_check_pending() {
                 autorun="false"
             pending="$(printf '%s' "$raw" | command nsh parse-pending-json pending 2>/dev/null)" || \
                 pending="false"
-            if [[ -z "$cmd" ]]; then return; fi
+            if [[ -z "$cmd" ]]; then return $exit_code; fi
             __nsh_pending_cmd="$cmd"
             if [[ "$autorun" == "True" || "$autorun" == "true" ]]; then
                 history -s -- "$cmd"
@@ -407,10 +450,12 @@ __nsh_check_pending() {
             unset _NSH_RELOADING
         fi
     fi
+    return $exit_code
 }
 
 # ── Cleanup (with session-owner guard) ──────────────────
 __nsh_cleanup() {
+    local exit_code=$?
     if [[ "$$" == "${__NSH_SESSION_OWNER_PID:-}" ]]; then
         nsh session end --session "$NSH_SESSION_ID" 2>/dev/null
         if [[ -n "$NSH_TTY" ]]; then
@@ -418,6 +463,7 @@ __nsh_cleanup() {
             command rm -f "$HOME/.nsh/cwd_${_tty_safe}" 2>/dev/null
         fi
     fi
+    return $exit_code
 }
 
 # ── Always-run: exports, aliases, hooks ─────────────────
@@ -430,16 +476,19 @@ alias '??'='nsh_query_think'
 alias '?!'='nsh_query_private'
 
 # Hook registration (idempotent)
-case ";${PROMPT_COMMAND:-};" in
+case "${PROMPT_COMMAND[*]:-}" in
     *__nsh_prompt_done*) ;;
     *__nsh_check_pending*) # a reload from a version of these hooks without __nsh_prompt_done
         PROMPT_COMMAND="${PROMPT_COMMAND/__nsh_check_pending/__nsh_check_pending;__nsh_prompt_done}"
         __nsh_read_history
         __nsh_at_prompt=1
         ;;
-    *) PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending;__nsh_prompt_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+    *) # A reload that finds nothing here: another tool holds our entries and runs them
+        [[ -n "${_NSH_RELOADING:-}" ]] ||
+            PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending;__nsh_prompt_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
 esac
-trap '__nsh_debug_trap' DEBUG
+# A reload runs inside a prompt function, where the DEBUG trap cannot be seen
+[[ -n "${_NSH_RELOADING:-}" ]] || __nsh_add_debug_trap
 
 # ── Session init (ONE TIME ONLY) ────────────────────────
 if [[ -z "${NSH_SESSION_ID:-}" ]]; then
@@ -458,7 +507,7 @@ if [[ -z "${NSH_SESSION_ID:-}" ]]; then
     disown $! 2>/dev/null
 fi
 
-trap '__nsh_cleanup' EXIT
+__nsh_add_exit_trap
 
 # ── Post-init hook integrity check ──────────────────────
 for _nsh_fn in __nsh_prompt_command __nsh_check_pending __nsh_prompt_done __nsh_debug_trap; do

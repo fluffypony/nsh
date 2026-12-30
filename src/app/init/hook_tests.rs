@@ -241,6 +241,12 @@ impl Shell {
         assert!(output.contains("hooks reloaded"), "{output}");
     }
 
+    /// Types a line that ends the shell and returns the exit code.
+    fn exit(&mut self, line: &str) -> Option<i32> {
+        self.send(&format!("{line}\r"));
+        self.wait_for_end()
+    }
+
     /// Goes on reading: on macOS a shell cannot end while the terminal holds output.
     fn wait_for_end(&mut self) -> Option<i32> {
         let end = Instant::now() + LIMIT;
@@ -490,6 +496,51 @@ fn bash_keeps_a_suspended_program() {
         let jobs = shell.line("jobs");
         assert!(jobs.contains("[1]+  Stopped"), "{jobs}");
         shell.line("kill %1; fg");
+    }
+}
+
+#[test]
+fn bash_keeps_the_traps_and_the_exit_status_of_the_user() {
+    let before = r#"
+PROMPT_COMMAND='echo $? >> ~/status'
+trap 'echo "$? $BASH_COMMAND" >> ~/debug' DEBUG
+trap 'echo "exit $?" >> ~/exit' EXIT"#;
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, before, "");
+        for line in ["false", "(exit 3)", "true"] {
+            shell.line(line);
+        }
+        assert_eq!(shell.text("status"), "0\n1\n3\n0\n");
+        let debug = shell.text("debug");
+        assert!(
+            debug.contains("0 false\n") && debug.contains("3 true\n"),
+            "{debug}"
+        );
+        assert_eq!(shell.exit("exit 5"), Some(5));
+        assert_eq!(shell.text("exit"), "exit 5\n");
+        assert_eq!(shell.called("session end").len(), 1);
+
+        let mut shell = Shell::open(&program, "", "");
+        shell.line("true a b");
+        assert!(
+            shell.line("echo \"[$_]\"").contains("\n[b]"),
+            "{}",
+            shell.screen()
+        );
+    }
+}
+
+#[test]
+fn bash_records_on_after_a_reload() {
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, "PROMPT_COMMAND='echo $? >> ~/status'", "");
+        shell.line_with_reload("echo a");
+        shell.line("false");
+        shell.line("true");
+        shell.assert_recorded(&[("echo a", "0"), ("false", "1"), ("true", "0")]);
+        assert_eq!(shell.text("status"), "0\n0\n1\n0\n");
+        assert_eq!(shell.exit("exit"), Some(0));
+        assert_eq!(shell.called("session end").len(), 1);
     }
 }
 
