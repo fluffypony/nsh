@@ -74,9 +74,6 @@ sha2 = "0.10"
 aes-gcm = "0.10"
 hex = "0.4"
 
-# String similarity (episodic dedup)
-strsim = "0.11"
-
 # Myers diff for write_file
 similar = "2"
 

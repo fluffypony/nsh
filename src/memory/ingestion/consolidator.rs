@@ -1,39 +1,33 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::memory::types::EpisodicEventCreate;
+
+/// Find a recent row that records the same event: same command, same result,
+/// same folder. Similar text is not enough, because `systemctl stop nginx` and
+/// `systemctl start nginx` are nearly the same text.
 pub fn find_merge_candidate(
     conn: &Connection,
-    new_summary: &str,
+    new: &EpisodicEventCreate,
     time_window_secs: i64,
 ) -> anyhow::Result<Option<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, summary FROM episodic_memory
-         WHERE occurred_at >= datetime('now', ? || ' seconds')
-         ORDER BY occurred_at DESC
-         LIMIT 20",
-    )?;
-
-    let neg = format!("-{time_window_secs}");
-    let rows: Vec<(String, String)> = stmt
-        .query_map(params![neg], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    for (id, existing_summary) in &rows {
-        let similarity = strsim::jaro_winkler(new_summary, existing_summary);
-        // Require both summaries to exceed a minimum length before
-        // considering them duplicates — very short summaries like "Ran `ls` (exit 0)"
-        // produce false-positive matches at the 0.85 threshold.
-        // Exact matches always merge. For fuzzy matches, require both
-        // summaries to exceed 20 chars to avoid false positives on short
-        // structurally-similar summaries like "Ran `ls` (exit 0)" vs "Ran `cd` (exit 0)".
-        let is_exact = (similarity - 1.0).abs() < f64::EPSILON;
-        let long_enough = existing_summary.chars().count() > 20 && new_summary.chars().count() > 20;
-        if similarity > 0.85 && (is_exact || long_enough) {
-            return Ok(Some(id.clone()));
-        }
-    }
-
-    Ok(None)
+    let id = conn
+        .query_row(
+            "SELECT id FROM episodic_memory
+             WHERE occurred_at >= datetime('now', ? || ' seconds')
+               AND summary = ? AND command IS ? AND exit_code IS ? AND working_dir IS ?
+             ORDER BY occurred_at DESC
+             LIMIT 1",
+            params![
+                format!("-{time_window_secs}"),
+                new.summary,
+                new.command,
+                new.exit_code,
+                new.working_dir,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -47,175 +41,130 @@ mod tests {
         conn
     }
 
+    #[tokio::test]
+    async fn different_commands_keep_their_own_rows() {
+        use crate::memory::ingestion::{IngestionBuffer, make_test_event, pipeline};
+        use crate::memory::test_support::{MockLlm, setup_memory};
+
+        let (db, config) = setup_memory();
+        let buffer = std::sync::Mutex::new(IngestionBuffer::new(15, 60));
+        let pipeline = pipeline::MemoryIngestionPipeline::new(&db, &config, &buffer, &[]);
+        let llm = MockLlm {
+            response: serde_json::json!([]),
+        };
+
+        let commands = [
+            "systemctl stop nginx.service",
+            "systemctl start nginx.service",
+            "ssh deploy@web-01.example.com",
+            "ssh deploy@web-02.example.com",
+            "mv report.txt archive/2026",
+            "cp report.txt archive/2026",
+        ];
+        let mut events: Vec<_> = commands.iter().map(|c| make_test_event(c, 0)).collect();
+        // The same command in the same folder is a repeat. In another folder it is not.
+        events.push(make_test_event(commands[0], 0));
+        events.push(make_test_event(commands[0], 0));
+        events[7].working_dir = Some("/srv".into());
+        for dir in ["/work/shop-api", "/work/shop-app"] {
+            let mut event = make_test_event("", 0);
+            event.event_type = crate::memory::types::ShellEventType::ProjectSwitch;
+            event.command = None;
+            event.exit_code = None;
+            event.working_dir = Some(dir.into());
+            events.push(event);
+        }
+        pipeline.ingest_batch(&events, &llm).await.unwrap();
+
+        let conn = db.lock().unwrap();
+        let rows = crate::memory::store::episodic::list_all(&conn).unwrap();
+        for row in &rows {
+            let expected = match (&row.command, &row.working_dir) {
+                (Some(command), _) => format!("Ran `{command}` (exit 0)"),
+                (None, dir) => format!("Switched to project at {}", dir.as_deref().unwrap()),
+            };
+            assert_eq!(row.summary, expected);
+        }
+        assert_eq!(rows.len(), commands.len() + 3);
+    }
+
+    fn build_event() -> EpisodicEventCreate {
+        let event = crate::memory::ingestion::make_test_event("cargo build", 0);
+        crate::memory::ingestion::fast_path_episodic(&event)
+    }
+
+    fn insert_aged(conn: &Connection, event: &EpisodicEventCreate, age_secs: u32) -> String {
+        let id = crate::memory::store::episodic::insert(conn, event).unwrap();
+        conn.execute(
+            "UPDATE episodic_memory SET occurred_at = datetime('now', ?) WHERE id = ?",
+            params![format!("-{age_secs} seconds"), id],
+        )
+        .unwrap();
+        id
+    }
+
     #[test]
     fn no_candidate_empty_db() {
         let conn = setup();
-        let result = find_merge_candidate(&conn, "ran cargo build", 30).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn finds_similar_recent() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_TEST', 'command_execution', 'user', 'Ran cargo build successfully', 'cargo build', datetime('now'))",
-            [],
-        ).unwrap();
-
-        let result =
-            find_merge_candidate(&conn, "Ran cargo build successfully with output", 30).unwrap();
-        assert_eq!(result, Some("ep_TEST".to_string()));
-    }
-
-    #[test]
-    fn rejects_dissimilar() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_TEST', 'command_execution', 'user', 'Installed npm packages', 'npm install', datetime('now'))",
-            [],
-        ).unwrap();
-
-        let result = find_merge_candidate(&conn, "Ran cargo build", 30).unwrap();
+        let result = find_merge_candidate(&conn, &build_event(), 30).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn finds_exact_match() {
         let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_EXACT', 'command_execution', 'user', 'Ran cargo build', 'cargo build', datetime('now'))",
-            [],
-        ).unwrap();
-
-        let result = find_merge_candidate(&conn, "Ran cargo build", 30).unwrap();
-        assert_eq!(
-            result,
-            Some("ep_EXACT".to_string()),
-            "exact match should be found"
-        );
+        let id = insert_aged(&conn, &build_event(), 0);
+        let result = find_merge_candidate(&conn, &build_event(), 30).unwrap();
+        assert_eq!(result, Some(id));
     }
 
     #[test]
-    fn similarity_threshold_boundary() {
+    fn finds_exact_match_without_a_command() {
         let conn = setup();
-        // Insert a moderately similar string
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_SIM', 'command_execution', 'user', 'Compiled the Rust application', 'rust compile', datetime('now'))",
-            [],
-        ).unwrap();
+        let mut event = build_event();
+        event.summary = "Session started".into();
+        event.command = None;
+        event.exit_code = None;
+        event.working_dir = None;
+        let id = insert_aged(&conn, &event, 0);
+        assert_eq!(find_merge_candidate(&conn, &event, 30).unwrap(), Some(id));
+    }
 
-        // Very different string should not match (Jaro-Winkler < 0.85)
-        let result =
-            find_merge_candidate(&conn, "Deployed Docker container to production", 30).unwrap();
-        assert!(result.is_none(), "dissimilar strings should not match");
+    #[test]
+    fn a_difference_in_command_exit_code_or_folder_is_no_match() {
+        let conn = setup();
+        insert_aged(&conn, &build_event(), 0);
+
+        let mut other_command = build_event();
+        other_command.command = Some("cargo build --release".into());
+        let mut other_exit = build_event();
+        other_exit.exit_code = Some(1);
+        let mut other_folder = build_event();
+        other_folder.working_dir = Some("/srv".into());
+        for event in [other_command, other_exit, other_folder] {
+            assert_eq!(find_merge_candidate(&conn, &event, 30).unwrap(), None);
+        }
     }
 
     #[test]
     fn time_window_excludes_old() {
         let conn = setup();
-        // Insert an event from 60 seconds ago
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_OLD', 'command_execution', 'user', 'Ran cargo build', 'cargo build', datetime('now', '-60 seconds'))",
-            [],
-        ).unwrap();
-
-        // With a 30-second window, the 60-second-old event should not be found
-        let result = find_merge_candidate(&conn, "Ran cargo build", 30).unwrap();
-        assert!(
-            result.is_none(),
-            "events outside time window should not match"
+        let id = insert_aged(&conn, &build_event(), 60);
+        assert_eq!(find_merge_candidate(&conn, &build_event(), 30).unwrap(), None);
+        assert_eq!(
+            find_merge_candidate(&conn, &build_event(), 600).unwrap(),
+            Some(id)
         );
     }
 
     #[test]
     fn picks_most_recent_match() {
         let conn = setup();
-        // Insert two similar events at different times
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_OLDER', 'command_execution', 'user', 'Ran cargo build successfully', 'cargo build', datetime('now', '-10 seconds'))",
-            [],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_NEWER', 'command_execution', 'user', 'Ran cargo build successfully', 'cargo build', datetime('now', '-5 seconds'))",
-            [],
-        ).unwrap();
-
-        // The query is sorted DESC by occurred_at, so most recent should be checked first
-        let result =
-            find_merge_candidate(&conn, "Ran cargo build successfully with output", 30).unwrap();
+        insert_aged(&conn, &build_event(), 10);
+        let newer = insert_aged(&conn, &build_event(), 5);
         assert_eq!(
-            result,
-            Some("ep_NEWER".to_string()),
-            "should pick most recent match"
-        );
-    }
-
-    #[test]
-    fn handles_special_characters() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_SPEC', 'command_execution', 'user', 'Ran `cargo build` with --release flag', 'cargo build', datetime('now'))",
-            [],
-        ).unwrap();
-
-        let result = find_merge_candidate(
-            &conn,
-            "Ran `cargo build` with --release flag successfully",
-            30,
-        )
-        .unwrap();
-        assert_eq!(result, Some("ep_SPEC".to_string()));
-    }
-
-    #[test]
-    fn empty_summary_no_match() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_EMPTY', 'command_execution', 'user', '', 'test', datetime('now'))",
-            [],
-        ).unwrap();
-
-        let result = find_merge_candidate(&conn, "Ran cargo build", 30).unwrap();
-        assert!(result.is_none(), "empty summaries should not match");
-    }
-
-    #[test]
-    fn large_time_window() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_WIDE', 'command_execution', 'user', 'Ran cargo build', 'cargo', datetime('now', '-300 seconds'))",
-            [],
-        ).unwrap();
-
-        // With a 600-second window, the 300-second-old event should be found
-        let result = find_merge_candidate(&conn, "Ran cargo build", 600).unwrap();
-        assert_eq!(result, Some("ep_WIDE".to_string()));
-    }
-
-    #[test]
-    fn jaro_winkler_slightly_different() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO episodic_memory (id, event_type, actor, summary, search_keywords, occurred_at)
-             VALUES ('ep_CLOSE', 'command_execution', 'user', 'Ran cargo build (exit 0)', 'cargo', datetime('now'))",
-            [],
-        ).unwrap();
-
-        // Slight variation should still match (Jaro-Winkler > 0.85)
-        let result = find_merge_candidate(&conn, "Ran cargo build (exit 1)", 30).unwrap();
-        assert!(
-            result.is_some(),
-            "slight variations should still match with Jaro-Winkler > 0.85"
+            find_merge_candidate(&conn, &build_event(), 30).unwrap(),
+            Some(newer)
         );
     }
 }

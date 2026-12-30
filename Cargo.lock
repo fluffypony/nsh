@@ -2896,7 +2896,6 @@ dependencies = [
  "signal-hook 0.4.3",
  "similar",
  "strip-ansi-escapes",
- "strsim",
  "tar",
  "tempfile",
  "tiktoken-rs",

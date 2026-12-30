@@ -97,7 +97,7 @@ impl<'a> MemoryIngestionPipeline<'a> {
                 let episodic = ingestion::fast_path_episodic(event);
                 let merge_id = {
                     let conn = self.db.lock().unwrap();
-                    ingestion::consolidator::find_merge_candidate(&conn, &episodic.summary, 30)?
+                    ingestion::consolidator::find_merge_candidate(&conn, &episodic, 30)?
                 };
                 let op = if let Some(target_id) = merge_id {
                     MemoryOp::EpisodicMerge {
@@ -345,12 +345,10 @@ mod tests {
 
         assert!(buffer.lock().unwrap().is_empty());
 
-        // At least one episodic event should be persisted (the second may merge
-        // with the first via Jaro-Winkler consolidation, so count >= 1)
         {
             let conn = db.lock().unwrap();
             let count = crate::memory::store::episodic::count(&conn).unwrap();
-            assert!(count >= 1, "should persist at least one episodic event, got {count}");
+            assert_eq!(count, 2);
         }
     }
 
