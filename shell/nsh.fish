@@ -276,7 +276,7 @@ function __nsh_check_pending --on-event fish_prompt
             set -g __nsh_pending_cmd $cmd
             if test "$autorun" = "True" -o "$autorun" = "true"
                 builtin history append -- "$cmd" 2>/dev/null
-                builtin eval -- "$cmd"
+                builtin eval "$cmd"
                 return
             end
             printf '\x1b[2m  nsh: next step from previous task — Enter to continue, edit to modify, Ctrl-C to cancel\x1b[0m\n' >&2

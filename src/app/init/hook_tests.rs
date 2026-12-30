@@ -660,6 +660,15 @@ fn fish_keeps_the_lines_of_a_suggestion() {
 }
 
 #[test]
+fn fish_runs_a_command_by_itself_when_that_is_allowed() {
+    for program in installed("fish") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.suggest(SUGGESTION, true);
+        assert_eq!(shell.text("out"), SUGGESTION_RESULT, "{}", shell.screen());
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
