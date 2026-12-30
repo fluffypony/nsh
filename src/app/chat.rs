@@ -3,7 +3,7 @@ use crate::daemon_db::DbAccess;
 pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
     use std::io::Write;
 
-    if !super::daemon_runtime::ensure_daemon_ready(false)? {
+    if !super::daemon_runtime::ensure_daemon_ready()? {
         return Ok(());
     }
     let config = crate::config::Config::load()?;

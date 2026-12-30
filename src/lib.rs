@@ -3,6 +3,16 @@
 //! Provides the core modules for the nsh shell assistant, including LLM query
 //! processing, tool execution, memory management, and shell integration.
 
+// These hide the macros of the standard library, because `nsh query --json` must not
+// write terminal codes to stderr.
+macro_rules! eprint {
+    ($($text:tt)*) => { $crate::json_display::print_to_stderr(format_args!($($text)*)) };
+}
+macro_rules! eprintln {
+    () => { eprint!("\n") };
+    ($($text:tt)*) => { eprint!("{}\n", format_args!($($text)*)) };
+}
+
 pub(crate) mod ansi;
 pub(crate) mod app;
 pub(crate) mod audit;

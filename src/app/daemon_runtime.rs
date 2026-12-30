@@ -6,24 +6,17 @@ pub(super) fn bootstrap_global_daemon() -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     if !crate::daemon_client::is_global_daemon_running() {
-        anyhow::bail!("nsh is still starting up");
+        anyhow::bail!("the daemon is still starting up, try again in a moment");
     }
     crate::daemon_client::ensure_daemon_version_matches()?;
     Ok(())
 }
 
-pub(super) fn ensure_daemon_ready(json: bool) -> anyhow::Result<bool> {
+pub(super) fn ensure_daemon_ready() -> anyhow::Result<bool> {
     if bootstrap_global_daemon().is_ok() {
         return Ok(true);
     }
-    if json {
-        eprintln!(
-            "{}",
-            serde_json::json!({"type": "error", "message": "nsh is still starting up"})
-        );
-    } else {
-        eprintln!("\x1b[2mnsh is still starting up, try again in a moment.\x1b[0m");
-    }
+    eprintln!("\x1b[2mnsh is still starting up, try again in a moment.\x1b[0m");
     Ok(false)
 }
 

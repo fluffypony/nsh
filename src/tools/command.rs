@@ -288,7 +288,7 @@ fn emit_command_preview(request: &CommandRequest, json_output: bool) -> anyhow::
             "risk": request.risk.to_string(),
             "pending": request.pending,
         });
-        eprintln!("{}", serde_json::to_string(&event)?);
+        crate::json_display::emit(&event);
         return Ok(());
     }
 

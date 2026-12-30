@@ -668,3 +668,59 @@ fn cliproxy_status_includes_update_meta_fields() {
         "missing installed_version"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_mode_writes_one_event_per_line() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+    let server = MockServer::start().await;
+    let chunk = serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [
+            {"index": 0, "id": "a", "function": {"name": "chat", "arguments": "{\"response\":\"Paris\"}"}},
+            {"index": 1, "id": "b", "function": {"name": "done", "arguments": "{\"result\":\"ok\"}"}},
+        ]},
+        "finish_reason": "tool_calls",
+    }]});
+    // The second query gets the 404 that the server gives by default.
+    Mock::given(matchers::any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {chunk}\n\n"), "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let home = test_home();
+    std::fs::create_dir(home.path().join(".nsh")).unwrap();
+    std::fs::write(
+        home.path().join(".nsh/config.toml"),
+        format!(
+            "[provider.openrouter]\napi_key = \"k\"\nbase_url = \"{}\"\n[models]\nmain = [\"m\"]\n[cliproxyapi]\nenabled = false\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+
+    for (code, expected) in [
+        (
+            0,
+            "tool_start tool_end tool_start tool_end chat result done",
+        ),
+        (1, "error done"),
+    ] {
+        let output = run_nsh_until(home.path(), &["query", "--json", "hello"], |output| {
+            output.status.success()
+        });
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let types: Vec<_> = stdout
+            .lines()
+            .map(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).expect(line);
+                event["type"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(types.join(" "), expected);
+        assert_eq!(output.status.code(), Some(code));
+        assert!(!output.stderr.contains(&0x1b), "terminal codes on stderr");
+    }
+}

@@ -1,4 +1,37 @@
+use crate::json_display::emit;
+
 pub(super) async fn handle_query_command(
+    words: Vec<String>,
+    think: bool,
+    private: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    if json {
+        crate::json_display::turn_on();
+    }
+    let result = run_query(words, think, private, json).await;
+    let interrupted = matches!(&result, Err(error) if error.to_string() == "interrupted");
+    if let Err(error) = &result {
+        let error = format!("{error:#}");
+        if json {
+            emit(&serde_json::json!({"type": "error", "message": error}));
+        } else if interrupted {
+            eprint!("\x1b[?25h\x1b[0m");
+            std::io::Write::flush(&mut std::io::stderr()).ok();
+        } else {
+            eprintln!("\x1b[33mnsh: {error}\x1b[0m");
+        }
+    }
+    if json {
+        emit(&serde_json::json!({"type": "done"}));
+    }
+    if result.is_err() {
+        std::process::exit(if interrupted { 130 } else { 1 });
+    }
+    Ok(())
+}
+
+async fn run_query(
     words: Vec<String>,
     think: bool,
     private: bool,
@@ -10,13 +43,10 @@ pub(super) async fn handle_query_command(
         serde_json::json!({"session_id": session_id, "tty": tty, "think": think, "private": private, "json": json}).to_string();
     crate::debug_io::daemon_log("daemon.log", "query_start", &query_json);
     if words.is_empty() {
-        eprintln!("Usage: ? <your question>");
-        std::process::exit(1);
+        anyhow::bail!("Usage: ? <your question>");
     }
 
-    if !super::daemon_runtime::ensure_daemon_ready(json)? {
-        std::process::exit(1);
-    }
+    super::daemon_runtime::bootstrap_global_daemon()?;
 
     if crate::history_import::import_in_progress() {
         eprintln!("\x1b[2m⏳ nsh is still indexing history; results may be incomplete.\x1b[0m");
@@ -50,15 +80,12 @@ pub(super) async fn handle_query_command(
     let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());
     if private {
         if json {
-            eprintln!(
-                "{}",
-                serde_json::json!({"type": "private_mode", "enabled": true})
-            );
+            emit(&serde_json::json!({"type": "private_mode", "enabled": true}));
         } else {
             eprintln!("\x1b[2m🔒 private mode\x1b[0m");
         }
     }
-    let result = crate::query::handle_query(
+    crate::query::handle_query(
         &query_text,
         &config,
         &db,
@@ -70,17 +97,5 @@ pub(super) async fn handle_query_command(
             json_output: json,
         },
     )
-    .await;
-    if let Err(ref error) = result
-        && error.to_string() == "interrupted"
-    {
-        eprint!("\x1b[?25h\x1b[0m");
-        std::io::Write::flush(&mut std::io::stderr()).ok();
-        std::process::exit(130);
-    }
-    if let Err(error) = result {
-        eprintln!("\x1b[33mnsh: {error}\x1b[0m");
-        std::process::exit(1);
-    }
-    Ok(())
+    .await
 }

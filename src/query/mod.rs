@@ -6,6 +6,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::json_display::emit;
 use crate::{config::Config, context, daemon_db::DbAccess, provider::*, streaming, tools};
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +20,11 @@ type ToolFuture = std::pin::Pin<
     >,
 >;
 
+/// The text of a tool that ends the query, in JSON mode.
+fn emit_result(text: &str) {
+    emit(&serde_json::json!({"type": "result", "result": text}));
+}
+
 fn display_tool_error(error: &str, json_output: bool) {
     if json_output {
         let event = serde_json::json!({
@@ -26,7 +32,7 @@ fn display_tool_error(error: &str, json_output: bool) {
             "error": error,
             "report_url": "https://github.com/fluffypony/nsh/issues/new"
         });
-        eprintln!("{}", serde_json::to_string(&event).unwrap_or_default());
+        emit(&event);
     } else {
         eprintln!(
             "  \x1b[31m↳ tool error: {}\x1b[0m",
@@ -650,7 +656,12 @@ async fn retry_or_fail(
         eprint!("\x1b[33mRetry? [Y/n] \x1b[0m");
         let _ = std::io::Write::flush(&mut std::io::stderr());
         if !crate::tools::read_tty_confirmation_default_yes() {
-            return Err(error.context(format!("no answer from {provider}")));
+            // The user has just read the reason, but a script has not.
+            anyhow::ensure!(
+                !session.opts.json_output,
+                "no answer from {provider}: {text}"
+            );
+            anyhow::bail!("no answer from {provider}");
         }
     } else if retryable && loop_state.failures_in_a_row <= 5 {
         eprintln!(
@@ -752,7 +763,7 @@ fn handle_cut_reply(
     if !text.trim().is_empty() {
         // The user saw this text while it arrived.
         let answer = serde_json::json!({"response": text});
-        tools::chat::invoke(&answer, &ctx.with_render_output(false))?;
+        tools::chat::invoke(&answer, &ctx.with_render_output(ctx.json_output))?;
         messages.push(reply);
         answered = true;
     }
@@ -833,9 +844,13 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
         if reply.truncated {
             let answered = handle_cut_reply(messages, response, &public_tool_ctx, boundary)?;
-            eprintln!(
-                "\x1b[33mnsh: the reply was cut at the token limit ({MAX_REPLY_TOKENS} for one reply)\x1b[0m"
-            );
+            let note =
+                format!("the reply was cut at the token limit ({MAX_REPLY_TOKENS} for one reply)");
+            if opts.json_output {
+                emit(&serde_json::json!({"type": "notice", "message": note}));
+            } else {
+                eprintln!("\x1b[33mnsh: {note}\x1b[0m");
+            }
             loop_state.cut_replies += 1;
             if loop_state.cut_replies < 2 {
                 continue;
@@ -859,7 +874,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             } else if !text.trim().is_empty() {
                 // The user saw this answer while it arrived.
                 let answer = serde_json::json!({"response": text});
-                tools::chat::invoke(&answer, &public_tool_ctx.with_render_output(false))?;
+                let ctx = public_tool_ctx.with_render_output(opts.json_output);
+                tools::chat::invoke(&answer, &ctx)?;
                 return Ok(());
             } else {
                 loop_state.empty_replies += 1;
@@ -1230,6 +1246,9 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                         )?;
                                     }
                                     has_terminal_tool = true;
+                                    if opts.json_output {
+                                        emit_result(&summary);
+                                    }
                                     (summary, false)
                                 }
                                 Err(e) => {
@@ -1264,11 +1283,9 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 let result = crate::skills::execute_skill(skill, input);
                                 tool_results.log(id, result.is_err());
                                 match result {
-                                    Ok(output) => {
-                                        if !output.is_empty() {
-                                            eprintln!("{output}");
-                                        }
-                                    }
+                                    Ok(output) if output.is_empty() => {}
+                                    Ok(output) if opts.json_output => emit_result(&output),
+                                    Ok(output) => eprintln!("{output}"),
                                     Err(e) => eprintln!("Skill error: {e}"),
                                 }
                             }
@@ -1586,8 +1603,12 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 tool_results.log(id, false);
             }
             loop_state.flush_deferred_chat_renders(session)?;
-            let th = crate::tui::theme::current_theme();
-            eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
+            if opts.json_output {
+                emit_result(result);
+            } else {
+                let th = crate::tui::theme::current_theme();
+                eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
+            }
             return Ok(());
         }
         for (id, _) in done_calls {

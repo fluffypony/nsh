@@ -59,6 +59,7 @@ impl StreamDisplay {
 
     fn start_spinner(&self) -> bool {
         if self.json_output
+            || crate::json_display::is_on()
             || self
                 .spinner_active
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -110,15 +111,16 @@ impl StreamDisplay {
         self.stop_spinner();
         self.last_stream_had_text.store(false, Ordering::SeqCst);
         let mut is_streaming = false;
-        let mut json_display = self.json_output.then_some(crate::json_display::JsonDisplay);
         let color = self.chat_color.clone();
         let last_stream_had_text = Arc::clone(&self.last_stream_had_text);
         crate::stream_consumer::consume_stream(rx, cancelled, &mut |event| {
             if let crate::stream_consumer::DisplayEvent::TextChunk(_) = event {
                 last_stream_had_text.store(true, Ordering::SeqCst);
             }
-            if let Some(display) = json_display.as_mut() {
-                display.handle_event(event);
+            if self.json_output {
+                if let Some(event) = crate::json_display::reply_event(event) {
+                    crate::json_display::emit(&event);
+                }
                 return;
             }
             match event {

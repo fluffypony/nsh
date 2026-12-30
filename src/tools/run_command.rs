@@ -173,8 +173,11 @@ pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocat
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let mut pumped =
-            crate::tools::process_pump::attach_output_pumps(child, &config.redaction, true);
+        let mut pumped = crate::tools::process_pump::attach_output_pumps(
+            child,
+            &config.redaction,
+            !crate::json_display::is_on(),
+        );
 
         let timeout_secs = config.execution.tool_timeout_seconds.max(30);
         let mut start = std::time::Instant::now();
