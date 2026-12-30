@@ -3,7 +3,9 @@ mod options;
 mod persist;
 
 use anyhow::Result;
-use std::io::{self, BufRead, Write};
+#[cfg(not(test))]
+use std::io::BufRead;
+use std::io::{self, Write};
 
 use detect::{DetectedKey, detect_api_keys, mask_key};
 use options::{ProviderKind, ProviderOption, build_provider_options, models_for_provider};
@@ -125,6 +127,10 @@ fn print_no_keys_guidance() {
     eprintln!("Or edit the config manually: \x1b[1mnsh config edit\x1b[0m");
 }
 
+#[cfg(test)]
+use tests::next_answer as read_line_from_tty;
+
+#[cfg(not(test))]
 fn read_line_from_tty() -> Result<String> {
     let mut input = String::new();
     #[cfg(unix)]
@@ -169,6 +175,13 @@ pub fn run_autoconfigure(interactive: bool) -> Result<()> {
 
     if interactive {
         let (option, key) = run_interactive_flow(&options, &keys)?;
+        if option.kind == ProviderKind::Manual {
+            eprintln!(
+                "Nothing was changed. Your config file is \x1b[1m{}\x1b[0m",
+                crate::config::Config::path().display()
+            );
+            return Ok(());
+        }
         eprintln!(
             "How should nsh handle suggested commands?\n  \x1b[1m1\x1b[0m) prefill\n  \x1b[1m2\x1b[0m) confirm\n  \x1b[1m3\x1b[0m) autorun"
         );
@@ -207,6 +220,44 @@ pub fn run_autoconfigure(interactive: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::autoconfigure::persist::{ensure_table, to_toml_array};
+    use crate::test_support::EnvVarGuard;
+    use serial_test::serial;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    thread_local! {
+        static ANSWERS: RefCell<VecDeque<String>> = RefCell::default();
+    }
+
+    /// Stands in for the terminal. Without an answer it fails, so that no test can hang.
+    pub(super) fn next_answer() -> Result<String> {
+        ANSWERS
+            .with_borrow_mut(|answers| answers.pop_front())
+            .ok_or_else(|| anyhow::anyhow!("no answer left"))
+    }
+
+    fn answer(answers: &[&str]) {
+        ANSWERS.set(answers.iter().map(|text| text.to_string()).collect());
+    }
+
+    #[test]
+    #[serial]
+    fn the_manual_choice_leaves_the_config_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        // So that the scan finds no password manager
+        let _path = EnvVarGuard::set("PATH", home.path());
+        let config_path = crate::config::Config::path();
+        let content = "[provider]\ndefault = \"ollama\"\n\n[execution]\nmode = \"confirm\"\n";
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, content).unwrap();
+        let manual = build_provider_options(&detect_api_keys()).len().to_string();
+        answer(&[&manual, "1"]);
+
+        run_autoconfigure(true).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), content);
+    }
 
     #[test]
     fn mask_key_long() {
