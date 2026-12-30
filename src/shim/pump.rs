@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use signal_hook::iterator::Signals;
@@ -33,6 +33,9 @@ const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 /// note and the last 50 lines, `truncate_for_storage` does not shorten them any more.
 const FIRST_LINES: usize = 99;
 
+/// How many outputs can wait for the record of their command.
+const MAX_WAITING: usize = 64;
+
 struct Row {
     /// What the screen shows.
     shown: String,
@@ -42,7 +45,9 @@ struct Row {
 }
 
 /// The start of the output of a command.
+#[derive(Clone)]
 struct Mark {
+    time: SystemTime,
     /// How many lines the history had.
     history: usize,
     /// What the screen showed.
@@ -50,6 +55,31 @@ struct Mark {
     /// The first lines since then that the history has forgotten, and how many more it forgot.
     first: Vec<String>,
     forgotten: usize,
+}
+
+impl Mark {
+    /// Looks for the line where the user entered the command. Returns how many lines the screen
+    /// had below it, how long its prompt is, and whether no other prompt came after it.
+    fn command_line(&self, command: &str) -> (usize, usize, bool) {
+        let command = command.lines().next().unwrap_or_default().trim();
+        let line = self.visible.iter().enumerate().rev().find_map(|(row, line)| {
+            let mut places = line.match_indices(command).map(|(at, _)| line.split_at(at));
+            // A command without a prompt is only the echo of what was typed ahead, and the
+            // prompt can have a part at the right margin
+            let (prompt, _) = places.find(|(prompt, rest)| {
+                let right = &rest[command.len()..];
+                prompt.ends_with(char::is_whitespace)
+                    && (right.trim().is_empty() || right.starts_with("  "))
+            })?;
+            Some((row, prompt))
+        });
+        let Some((row, prompt)) = line else {
+            return (usize::MAX, 0, false);
+        };
+        let below = &self.visible[row + 1..];
+        let last = !below.iter().any(|line| line.starts_with(prompt));
+        (below.len(), prompt.len(), last)
+    }
 }
 
 pub struct CaptureEngine {
@@ -76,6 +106,8 @@ pub struct CaptureEngine {
     /// The rows of the screen as they were at the last mark or resize, from the top.
     known_rows: VecDeque<Row>,
     mark_state: Option<Mark>,
+    /// Outputs whose record had not come when the next command started, oldest first.
+    waiting: VecDeque<(Mark, String)>,
     /// True when we're inside an OSC 133;C..D boundary (command output region).
     osc133_in_command_output: bool,
     /// Accumulated command output lines for the current OSC 133 region.
@@ -129,6 +161,7 @@ impl CaptureEngine {
             line_open: false,
             known_rows: VecDeque::new(),
             mark_state: None,
+            waiting: VecDeque::new(),
             osc133_in_command_output: false,
             osc133_command_output: Vec::new(),
             osc133_last_exit_code: None,
@@ -494,6 +527,7 @@ impl CaptureEngine {
         self.save_screen();
         let visible = self.parser.screen().contents();
         self.mark_state = Some(Mark {
+            time: SystemTime::now(),
             history: self.history_lines.len(),
             visible: visible.lines().map(|l| l.to_string()).collect(),
             first: Vec::new(),
@@ -524,6 +558,61 @@ impl CaptureEngine {
             lines.extend(visible[overlap..].iter().map(|line| line.to_string()));
         }
         Some(truncate_for_storage(&lines.join("\n"), max_bytes))
+    }
+
+    /// Like `capture_since_mark`, but the record of the command can still have the output.
+    pub fn read_since_mark(&mut self, max_bytes: usize) -> Option<String> {
+        self.save_scrolled();
+        let mark = self.mark_state.clone();
+        let output = self.capture_since_mark(max_bytes);
+        self.mark_state = mark;
+        output
+    }
+
+    /// Keeps the output since the mark before the next one replaces it. The hooks send a record
+    /// in the background, so it can come after the next command has started.
+    pub fn keep_output(&mut self, max_bytes: usize) {
+        let Some(mark) = &self.mark_state else {
+            return;
+        };
+        let mark = Mark {
+            visible: mark.visible.clone(),
+            first: Vec::new(),
+            ..*mark
+        };
+        if let Some(output) = self.capture_since_mark(max_bytes) {
+            self.waiting.push_back((mark, output));
+        }
+        if self.waiting.len() > MAX_WAITING {
+            self.waiting.pop_front();
+        }
+    }
+
+    /// The output of the command that a record names. Records can come in any order and
+    /// `started_at` has whole seconds, so more than one output can match. The right one began
+    /// when the command was the last thing on the screen.
+    pub fn output_of(
+        &mut self,
+        command: &str,
+        started_at: &str,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let started = chrono::DateTime::parse_from_rfc3339(started_at).map(SystemTime::from);
+        let waiting = self.waiting.iter().map(|(mark, _)| mark).zip(0..);
+        let ((_, _, last), i) = waiting
+            .filter(|(mark, _)| started.is_ok_and(|started| mark.time >= started))
+            // The open output counts in any case, because the clock can have been changed
+            .chain(self.mark_state.iter().zip(self.waiting.len()..))
+            .map(|(mark, i)| (mark.command_line(command), i))
+            .min()?;
+        // Bash records a line that is only a subshell, but sets no mark for it
+        if command.starts_with('(') && !last {
+            return None;
+        }
+        match self.waiting.remove(i) {
+            Some((_, output)) => Some(output),
+            None => self.capture_since_mark(max_bytes),
+        }
     }
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
@@ -1447,11 +1536,16 @@ fn handle_daemon_connection_inner(
             handle_local_capture_request(request, capture, max_output_bytes)
         }
         // Record needs special handling: capture output locally, then forward
-        crate::daemon::DaemonRequest::Record { output, .. } if output.is_none() => {
+        crate::daemon::DaemonRequest::Record {
+            output: None,
+            command,
+            started_at,
+            ..
+        } => {
             let captured = capture
                 .lock()
                 .ok()
-                .and_then(|mut eng| eng.capture_since_mark(max_output_bytes));
+                .and_then(|mut eng| eng.output_of(command, started_at, max_output_bytes));
             let enriched = enrich_record_with_output(request, captured);
             forward_to_global_daemon(&enriched)
         }
@@ -1666,6 +1760,7 @@ fn handle_local_capture_request(
         },
         crate::daemon::DaemonRequest::CaptureMark { .. } => match capture.lock() {
             Ok(mut eng) => {
+                eng.keep_output(max_output_bytes);
                 eng.mark();
                 crate::daemon::DaemonResponse::ok()
             }
@@ -1673,7 +1768,7 @@ fn handle_local_capture_request(
         },
         crate::daemon::DaemonRequest::CaptureRead { max_lines, .. } => match capture.lock() {
             Ok(mut eng) => {
-                let text = eng.capture_since_mark(max_output_bytes).unwrap_or_default();
+                let text = eng.read_since_mark(max_output_bytes).unwrap_or_default();
                 let lines: Vec<&str> = text.lines().collect();
                 let start = lines.len().saturating_sub(max_lines);
                 let result = lines[start..].join("\n");
@@ -2022,6 +2117,126 @@ mod tests {
         redaction.pass_visible(b"without marks", |_| panic!("the flag exists"));
     }
 
+    /// Shows a line at a prompt as a shell does, and sets the mark as its hooks do.
+    fn enter(eng: &mut CaptureEngine, line: &str) {
+        eng.process(format!("~ $ {line}\r\n").as_bytes());
+        eng.keep_output(65536);
+        eng.mark();
+    }
+
+    /// The start time in the record of a command.
+    fn started(seconds_ago: u64) -> String {
+        let time = SystemTime::now() - Duration::from_secs(seconds_ago);
+        let time = chrono::DateTime::<chrono::Utc>::from(time);
+        time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    }
+
+    // The records of commands that the user typed ahead can have to wait for the daemon.
+    #[test]
+    fn a_late_record_gets_the_output_of_its_command() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut eng = engine_with_earlier_output(1100);
+            let started = started(0);
+            let commands = ["seq 3000", "vim", "ls"];
+            enter(&mut eng, commands[0]);
+            for i in 0..300 {
+                eng.process(numbered(i * 10 + 1..=i * 10 + 10).as_bytes());
+            }
+            enter(&mut eng, commands[1]);
+            eng.process(b"\x1b[?1049h\x1b[2Jan editor\x1b[?1049l");
+            enter(&mut eng, commands[2]);
+            eng.process(b"Cargo.toml\r\n");
+
+            let first = expected(&numbered(1..=99));
+            let last = expected(&numbered(2952..=3000));
+            let long = format!("{first}\n[... 2852 lines omitted ...]\n{last}\n~ $ vim");
+            let outputs = [long.as_str(), "~ $ ls", "Cargo.toml"];
+            for i in order {
+                let output = eng.output_of(commands[i], &started, 65536);
+                assert_eq!(output.as_deref(), Some(outputs[i]), "{order:?} {}", commands[i]);
+            }
+        }
+    }
+
+    // The terminal shows at once what the user types while a command starts. That is before the
+    // mark, but without a prompt.
+    #[test]
+    fn a_line_typed_ahead_is_not_taken_for_the_command() {
+        for (first, second) in [
+            ("make\r\nls\r\npwd", "ls\r\npwd"),
+            ("make            12:00\r\nls", "ls              12:01"),
+            ("which ls", "ls"),
+            ("ls /", "ls"),
+        ] {
+            let mut eng = engine_with_earlier_output(5);
+            let started = started(0);
+            enter(&mut eng, first);
+            eng.process(b"the first output\r\n");
+            enter(&mut eng, second);
+            eng.process(b"the second output\r\n");
+            let output = eng.output_of("ls", &started, 65536).unwrap();
+            assert_eq!(output, "the second output", "{first:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_does_not_get_an_older_output_of_the_same_command() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        enter(&mut eng, "make");
+        eng.process(b"failed\r\n");
+        enter(&mut eng, "make");
+        eng.process(b"built\r\n");
+        eng.waiting[0].0.time -= Duration::from_secs(5);
+        assert_eq!(eng.output_of("make", &started(0), 65536).unwrap(), "built");
+        assert_eq!(eng.output_of("make", &started(5), 65536).unwrap(), "failed\n~ $ make");
+    }
+
+    // The hooks send no record when the user leaves a shell or presses Ctrl-C in the hook.
+    #[test]
+    fn outputs_without_a_record_do_not_shift_the_next_ones() {
+        let mut eng = engine_with_earlier_output(5);
+        let started = started(0);
+        for i in 0..100 {
+            enter(&mut eng, "exit");
+            eng.process(format!("the end of shell {i}\r\n").as_bytes());
+        }
+        assert!(eng.waiting.len() <= MAX_WAITING);
+        enter(&mut eng, "ls");
+        eng.process(b"Cargo.toml\r\n");
+        enter(&mut eng, "pwd");
+        eng.process(b"/tmp\r\n");
+        assert_eq!(eng.output_of("ls", &started, 65536).unwrap(), "Cargo.toml\n~ $ pwd");
+        assert_eq!(eng.output_of("pwd", &started, 65536).unwrap(), "/tmp");
+    }
+
+    // The bash hook sends a record for a line that is only a subshell, but sets no mark for it.
+    #[test]
+    fn a_record_without_a_mark_does_not_take_another_output() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        let started = started(0);
+        enter(&mut eng, "make");
+        eng.process(b"built\r\n~ $ (exit 7)\r\n");
+        assert_eq!(eng.output_of("(exit 7)", &started, 65536), None);
+        enter(&mut eng, "(ls) | wc");
+        eng.process(b"1 1 11\r\n");
+        assert_eq!(eng.output_of("(exit 7)", &started, 65536), None);
+        assert_eq!(eng.output_of("(ls) | wc", &started, 65536).unwrap(), "1 1 11");
+        assert_eq!(eng.output_of("(exit 7)", &started, 65536), None);
+        let output = eng.output_of("make", &started, 65536).unwrap();
+        assert_eq!(output, "built\n~ $ (exit 7)\n~ $ (ls) | wc");
+    }
+
+    #[test]
+    fn a_record_with_a_wrong_time_gets_the_open_output() {
+        for time in [started(0).replace("20", "21"), "yesterday".into()] {
+            let mut eng = engine_with_earlier_output(5);
+            enter(&mut eng, "exit");
+            enter(&mut eng, "ls");
+            eng.process(b"Cargo.toml\r\n");
+            assert_eq!(eng.output_of("ls", &time, 65536).unwrap(), "Cargo.toml", "{time}");
+        }
+    }
+
     // Such a display starts over at the top of the screen, with or without clearing it.
     #[test]
     fn a_progress_display_at_the_top_of_the_screen_is_captured_once() {
@@ -2331,6 +2546,56 @@ mod tests {
             panic!("expected scrollback");
         };
         assert!(data.to_string().len() > 100_000);
+    }
+
+    // The second command starts before the record of the first comes, and an old daemon asks for
+    // the output again after each record.
+    #[test]
+    #[serial_test::serial]
+    fn commands_typed_ahead_are_recorded_with_their_own_output() {
+        use crate::daemon::{DaemonRequest, DaemonResponse};
+
+        let (_home, _guard) = crate::test_support::temp_home();
+        let records = crate::test_support::fake_global_daemon(DaemonResponse::ok());
+        let engine = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        let capture = Arc::new(Mutex::new(engine));
+        let state = remote_state(&capture);
+        let show = |text: &str| capture.lock().unwrap().process(text.as_bytes());
+        let send = |request: &DaemonRequest| {
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            nsh_proto::sync_framing::write_message(&mut &client, request).unwrap();
+            handle_daemon_connection_inner(server, &capture, 65_536, "test", &state);
+            nsh_proto::sync_framing::read_frame(&mut &client).unwrap();
+        };
+        let started_at = started(0);
+        let recorded = |command: &str| {
+            send(&DaemonRequest::Record {
+                session: "test".into(),
+                command: command.into(),
+                cwd: "/tmp".into(),
+                exit_code: 0,
+                started_at: started_at.clone(),
+                tty: "/dev/ttys999".into(),
+                pid: 1,
+                shell: "zsh".into(),
+                duration_ms: Some(0),
+                output: None,
+            });
+            let DaemonRequest::Record { output, .. } = records.recv().unwrap() else {
+                panic!("expected a record");
+            };
+            send(&DaemonRequest::CaptureRead { session: "test".into(), max_lines: 500 });
+            output
+        };
+
+        show("~ $ echo one\r\n");
+        send(&DaemonRequest::CaptureMark { session: "test".into() });
+        show("one\r\n~ $ echo two\r\n");
+        send(&DaemonRequest::CaptureMark { session: "test".into() });
+        show("two\r\n");
+        assert_eq!(recorded("echo one").as_deref(), Some("one\n~ $ echo two"));
+        assert_eq!(recorded("echo two").as_deref(), Some("two"));
+        assert_eq!(recorded("echo three"), None);
     }
 
     #[test]
