@@ -180,11 +180,14 @@ pub fn run_autoconfigure(interactive: bool) -> Result<()> {
     eprintln!("\x1b[1mnsh autoconfigure\x1b[0m");
     eprintln!("Scanning for API keys and subscriptions...\n");
 
-    let keys = detect_api_keys();
-    let options = build_provider_options(&keys);
+    configure(&detect_api_keys(), interactive)
+}
+
+fn configure(keys: &[DetectedKey], interactive: bool) -> Result<()> {
+    let options = build_provider_options(keys);
 
     if interactive {
-        let (option, key) = run_interactive_flow(&options, &keys)?;
+        let (option, key) = run_interactive_flow(&options, keys)?;
         if option.kind == ProviderKind::Manual {
             eprintln!(
                 "Nothing was changed. Your config file is \x1b[1m{}\x1b[0m",
@@ -203,7 +206,7 @@ pub fn run_autoconfigure(interactive: bool) -> Result<()> {
             _ => "prefill",
         };
         let models = models_for_provider(&option.id);
-        save_config_routing(&option.id, &key, &models, execution_mode, &keys, &options)?;
+        save_config_routing(&option.id, &key, &models, execution_mode, keys, &options)?;
         eprintln!("\x1b[32m✓ nsh configured successfully!\x1b[0m");
         eprintln!("  Provider: \x1b[1m{}\x1b[0m", option.display_name);
         eprintln!("  Model: \x1b[1m{}\x1b[0m", models.default_model);
@@ -213,7 +216,7 @@ pub fn run_autoconfigure(interactive: bool) -> Result<()> {
     match run_noninteractive_pick(&options) {
         Some((option, key)) => {
             let models = models_for_provider(&option.id);
-            save_config_routing(&option.id, &key, &models, "prefill", &keys, &options)?;
+            save_config_routing(&option.id, &key, &models, "prefill", keys, &options)?;
             eprintln!("\x1b[32m✓ nsh configured successfully!\x1b[0m");
             eprintln!("  Provider: \x1b[1m{}\x1b[0m", option.display_name);
             eprintln!("  Model: \x1b[1m{}\x1b[0m", models.default_model);
@@ -366,16 +369,14 @@ while (my $client = $server->accept) {
     fn the_manual_choice_leaves_the_config_alone() {
         let home = tempfile::tempdir().unwrap();
         let _home = EnvVarGuard::set("HOME", home.path());
-        // So that the scan finds no password manager
-        let _path = EnvVarGuard::set("PATH", home.path());
         let config_path = crate::config::Config::path();
         let content = "[provider]\ndefault = \"ollama\"\n\n[execution]\nmode = \"confirm\"\n";
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
-        let manual = build_provider_options(&detect_api_keys()).len().to_string();
+        let manual = build_provider_options(&[]).len().to_string();
         answer(&[&manual, "1"]);
 
-        run_autoconfigure(true).unwrap();
+        configure(&[], true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), content);
     }
