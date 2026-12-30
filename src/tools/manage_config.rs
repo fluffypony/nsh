@@ -68,7 +68,7 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
             {
                 eprintln!("{red}✗ Invalid configuration: {e}{reset}");
                 eprintln!("{dim}The change was not applied.{reset}");
-                return Ok(ConfigOutcome::Declined("Config change declined".to_string()));
+                anyhow::bail!("the change was not applied, the config would be invalid: {e}");
             }
 
             eprintln!("{bold_yellow}nsh config change:{reset}");
@@ -110,7 +110,7 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
             {
                 eprintln!("{red}✗ Invalid configuration: {e}{reset}");
                 eprintln!("{dim}The change was not applied.{reset}");
-                return Ok(ConfigOutcome::Declined("Config change declined".to_string()));
+                anyhow::bail!("the change was not applied, the config would be invalid: {e}");
             }
 
             eprintln!("{bold_yellow}nsh config removal:{reset}");
@@ -755,6 +755,25 @@ c = 42
             assert!(error.to_string().contains("is not a table"), "{error}");
             assert_eq!(doc.to_string(), text);
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_invalid_value_is_an_error_with_the_reason_and_leaves_the_file_alone() {
+        use crate::test_support::EnvVarGuard;
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let _xdg = EnvVarGuard::remove("XDG_DATA_HOME");
+        let path = home.path().join(".nsh/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "[redaction]\npatterns = [\"ACME-[0-9]+\"]\n";
+        std::fs::write(&path, text).unwrap();
+
+        let value = json!(["ACME-[0-9]+", "hunter2("]);
+        let input = json!({"action": "set", "key": "redaction.patterns", "value": value});
+        let error = execute_outcome(&input).unwrap_err().to_string();
+        assert!(error.contains("not a valid regular expression: unclosed group"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]
