@@ -49,6 +49,14 @@ pub(crate) fn validate_path_with_access(
     path: &Path,
     sensitive_file_access: crate::config::SensitiveFileAccess,
 ) -> anyhow::Result<()> {
+    validate_path_asking(path, sensitive_file_access, crate::tools::prompt_tty_confirmation)
+}
+
+fn validate_path_asking(
+    path: &Path,
+    sensitive_file_access: crate::config::SensitiveFileAccess,
+    confirm: impl Fn(&str) -> std::io::Result<bool>,
+) -> anyhow::Result<()> {
     let s = path.to_string_lossy();
 
     if s.as_bytes().contains(&0) {
@@ -72,22 +80,34 @@ pub(crate) fn validate_path_with_access(
         std::env::current_dir()?.join(path)
     };
 
+    let real_target = resolve_folder_links(&canonical_target)?;
+
     let sensitive_dirs = crate::security::sensitive_dirs_write(&home);
-    if sensitive_file_access != crate::config::SensitiveFileAccess::Allow {
-        for dir in &sensitive_dirs {
-            if canonical_target.starts_with(dir) {
-                if sensitive_file_access == crate::config::SensitiveFileAccess::Ask {
-                    eprintln!(
-                        "\x1b[1;33m⚠ '{}' is in a sensitive directory\x1b[0m",
-                        path.display()
-                    );
-                    if crate::tools::prompt_tty_confirmation("\x1b[1;33mAllow write? [y/N]\x1b[0m ")
-                        .unwrap_or(false)
-                    {
-                        break;
-                    }
-                }
-                anyhow::bail!("writes to {} are blocked", dir.display());
+    let sensitive_dir = |path: &Path| sensitive_dirs.iter().find(|dir| path.starts_with(dir));
+    let named_dir = sensitive_dir(&canonical_target);
+    if sensitive_file_access != crate::config::SensitiveFileAccess::Allow
+        && (named_dir.is_some() || sensitive_dir(&real_target).is_some())
+    {
+        let approved = sensitive_file_access == crate::config::SensitiveFileAccess::Ask && {
+            // A yes allows the write to the real path, so the question has to show it
+            let real_path = if real_target == canonical_target {
+                String::new()
+            } else {
+                format!("\n  Its real path is {real_target:?}")
+            };
+            confirm(&format!(
+                "\x1b[1;33m⚠ {canonical_target:?} is in a sensitive directory{real_path}\n\
+                 Allow write? [y/N]\x1b[0m "
+            ))
+            .unwrap_or(false)
+        };
+        if !approved {
+            match named_dir {
+                Some(dir) => anyhow::bail!("writes to {} are blocked", dir.display()),
+                None => anyhow::bail!(
+                    "path resolves to a blocked sensitive directory: {}",
+                    real_target.display()
+                ),
             }
         }
     }
@@ -102,30 +122,20 @@ pub(crate) fn validate_path_with_access(
         }
     }
 
-    let mut current = canonical_target.parent().map(|p| p.to_path_buf());
-    while let Some(path) = current {
-        if path.exists() {
-            let real_path = path.canonicalize()?;
-            if sensitive_file_access != crate::config::SensitiveFileAccess::Allow
-                && sensitive_dirs.iter().any(|d| real_path.starts_with(d))
-            {
-                anyhow::bail!(
-                    "path resolves to a blocked sensitive directory: {}",
-                    real_path.display()
-                );
-            }
-            if real_path.starts_with("/etc") && !is_root() {
-                anyhow::bail!("symlink resolves to /etc/ (requires root)");
-            }
-            break;
-        }
-        if path.parent().is_none() || path == std::path::Path::new("/") {
-            break;
-        }
-        current = path.parent().map(|pp| pp.to_path_buf());
+    if real_target.starts_with("/etc") && !is_root() {
+        anyhow::bail!("symlink resolves to /etc/ (requires root)");
     }
 
     Ok(())
+}
+
+/// Where a write to `target` goes once the links among its folders are followed.
+fn resolve_folder_links(target: &Path) -> std::io::Result<PathBuf> {
+    let Some(folder) = target.ancestors().skip(1).find(|folder| folder.exists()) else {
+        return Ok(target.to_path_buf());
+    };
+    let rest = target.strip_prefix(folder).unwrap_or(target);
+    Ok(folder.canonicalize()?.join(rest))
 }
 
 pub(crate) fn backup_to_trash(path: &Path) -> anyhow::Result<PathBuf> {
@@ -228,7 +238,7 @@ fn execute_asking(
     }
 
     let path = expand_tilde(raw_path);
-    validate_path_with_access(&path, config.tools.sensitive_file_access)?;
+    validate_path_asking(&path, config.tools.sensitive_file_access, &confirm)?;
 
     let cyan_italic = "\x1b[3;36m";
     let bold = "\x1b[1m";
@@ -824,6 +834,84 @@ mod tests {
         let written = execute_asking(&input, &ctx, |_| Ok(true)).unwrap();
         assert_eq!(written.into_parts(), ("File written successfully.".to_string(), false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_ask_mode_writes_to_a_sensitive_folder_only_after_a_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", &home);
+        let file = home.join(".aws/config");
+        std::fs::create_dir(home.join(".aws")).unwrap();
+        let db = test_db();
+        let mut config = test_config();
+        config.tools.sensitive_file_access = crate::config::SensitiveFileAccess::Ask;
+        let ctx = ToolInvocationContext::query("q", &db, "s", false, &config, false);
+        let input = serde_json::json!({ "path": "~/.aws/config", "content": "region = x" });
+
+        let questions = std::cell::Cell::new(0);
+        let declined = execute_asking(&input, &ctx, |_| {
+            questions.set(questions.get() + 1);
+            Ok(false)
+        });
+        assert!(declined.unwrap_err().to_string().contains("are blocked"));
+        assert_eq!(questions.get(), 1);
+        assert!(!file.exists());
+
+        let written = execute_asking(&input, &ctx, |_| Ok(true)).unwrap();
+        assert_eq!(written.into_parts(), ("File written successfully.".to_string(), false));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "region = x");
+    }
+
+    /// The question about `path` in ask mode, and whether a yes allows the write.
+    #[cfg(unix)]
+    fn ask_about(path: &Path) -> (String, anyhow::Result<()>) {
+        let question = std::cell::RefCell::new(String::new());
+        let access = crate::config::SensitiveFileAccess::Ask;
+        let result = validate_path_asking(path, access, |text| {
+            question.borrow_mut().push_str(text);
+            Ok(true)
+        });
+        (question.into_inner(), result)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_the_sensitive_question_shows_where_the_write_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", &home);
+        std::fs::create_dir(home.join(".ssh")).unwrap();
+        std::fs::create_dir(home.join("dotfiles")).unwrap();
+        for (link, target) in [("link", ".ssh"), (".aws", ".ssh"), (".kube", "dotfiles")] {
+            std::os::unix::fs::symlink(home.join(target), home.join(link)).unwrap();
+        }
+
+        for (named, real) in [
+            ("link/new/config", ".ssh/new/config"),
+            (".aws/config", ".ssh/config"),
+            (".kube/config", "dotfiles/config"),
+        ] {
+            let (question, result) = ask_about(&home.join(named));
+            assert!(result.is_ok(), "{named}: {result:?}");
+            for path in [named, real] {
+                assert!(question.contains(home.join(path).to_str().unwrap()), "{question}");
+            }
+        }
+
+        // The usual case has no second path, and a path cannot hide a part of itself
+        let (question, _) = ask_about(&home.join(".ssh/a\r\u{1b}[2Kb"));
+        assert!(question.contains(r"/.ssh/a\r\u{1b}[2Kb"), "{question:?}");
+        assert_eq!(question.matches("/.ssh/").count(), 1, "{question:?}");
+
+        // Nothing changes for other files, and block mode never asks
+        assert_eq!(ask_about(&home.join("dotfiles/x")).0, "");
+        for named in ["link/config", ".aws/config", ".kube/config"] {
+            let error = validate_path(&home.join(named)).unwrap_err().to_string();
+            assert!(error.contains("blocked"), "{named}: {error}");
+        }
     }
 
     #[test]
