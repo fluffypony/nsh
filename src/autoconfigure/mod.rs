@@ -3,9 +3,7 @@ mod options;
 mod persist;
 
 use anyhow::Result;
-#[cfg(not(test))]
-use std::io::BufRead;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 
 use detect::{DetectedKey, detect_api_keys, mask_key};
 use options::{ProviderKind, ProviderOption, build_provider_options, models_for_provider};
@@ -135,17 +133,18 @@ use tests::next_answer as read_line_from_tty;
 
 #[cfg(not(test))]
 fn read_line_from_tty() -> Result<String> {
-    let mut input = String::new();
     #[cfg(unix)]
-    {
-        if let Ok(tty) = std::fs::File::open("/dev/tty") {
-            let mut reader = io::BufReader::new(tty);
-            reader.read_line(&mut input)?;
-            return Ok(input.trim().to_string());
-        }
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        return read_answer(io::BufReader::new(tty));
     }
-    io::stdin().read_line(&mut input)?;
-    Ok(input.trim().to_string())
+    read_answer(io::stdin().lock())
+}
+
+/// The end of the input is no empty answer, because that would choose the default over and over.
+fn read_answer(mut input: impl BufRead) -> Result<String> {
+    let mut line = String::new();
+    anyhow::ensure!(input.read_line(&mut line)? > 0, "the input ended before the last answer");
+    Ok(line.trim().to_string())
 }
 
 fn prompt_choice(prompt: &str, max: usize, default: Option<usize>) -> Result<usize> {
@@ -373,6 +372,13 @@ while (my $client = $server->accept) {
         configure(&[], true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), content);
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_no_answer() {
+        assert_eq!(read_answer(&b" 2\n"[..]).unwrap(), "2");
+        assert_eq!(read_answer(&b"\n"[..]).unwrap(), "");
+        assert!(read_answer(&b""[..]).is_err());
     }
 
     #[test]
