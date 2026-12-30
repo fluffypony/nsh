@@ -28,17 +28,24 @@ pub fn keep_ends(text: &str, limit: usize) -> String {
     with_gap(start, total - limit, split_at_char(rest, total - limit).1)
 }
 
-/// Like [`keep_ends`], but redacts first, so that no half of a secret stays at the cut. Of a very
-/// long text only the parts that stay are redacted, because the whole takes too much time.
-///
-/// Such a text may come without its middle: `total` is the number of characters that it had.
+/// Like [`keep_ends`], but redacts first, so that no half of a secret stays at the cut.
+pub fn redact_and_keep_ends(
+    text: &str,
+    limit: usize,
+    redaction: &crate::config::RedactionConfig,
+) -> String {
+    redact_and_keep_ends_of(text, text.chars().count(), limit, redaction)
+}
+
+/// [`redact_and_keep_ends`] for a text that had `total` characters and may have lost its middle. Of
+/// a very long text only the parts that stay are redacted, because the whole takes too much time.
 pub fn redact_and_keep_ends_of(
     text: &str,
     total: usize,
     limit: usize,
     redaction: &crate::config::RedactionConfig,
 ) -> String {
-    if total <= limit + 2 * REDACTION_MARGIN {
+    if total.saturating_sub(2 * REDACTION_MARGIN) <= limit {
         return keep_ends(&crate::redact::redact_secrets(text, redaction), limit);
     }
     let (first, last) = shares(limit);
@@ -92,7 +99,7 @@ pub fn shorten_piped_input(query: &str, limit: usize) -> String {
         .and_then(|rest| rest.rsplit_once("\n</piped_input>\n\n"))
         .map_or_else(
             || query.to_string(),
-            |(piped, question)| with_piped_input(&truncate(piped, limit), question),
+            |(piped, question)| with_piped_input(&keep_ends(piped, limit), question),
         )
 }
 
@@ -325,6 +332,8 @@ mod tests {
         let short = shorten_piped_input(&query, 100);
         assert!(short.len() < 250 && short.ends_with("\n\nwhy is this so long"), "{short}");
         assert_eq!(shorten_piped_input(&short, 200), short);
+        let query = with_piped_input(&format!("{}the error", "x".repeat(900)), "why");
+        assert!(shorten_piped_input(&query, 100).contains("xthe error\n"));
         let plain = "a question ".repeat(100);
         assert_eq!(shorten_piped_input(&plain, 100), plain);
     }

@@ -1753,7 +1753,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 loop_state.tool_health.record(&name, !is_error);
                 command_failed |= name == "run_command" && !content.ends_with("[exit code: 0]");
                 let finalized = finalize_tool_content(&content, config);
-                let finalized = crate::util::truncate(&finalized, 32000);
+                let finalized = crate::util::keep_ends(&finalized, 32000);
                 let wrapped = crate::security::wrap_tool_result(&name, &finalized, boundary);
                 tool_results.push(ContentBlock::ToolResult {
                     tool_use_id: id,

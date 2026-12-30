@@ -17,7 +17,7 @@ pub fn trivial_summary(cmd: &str, exit_code: i32, output: &str) -> Option<String
 
 pub fn build_summary_prompt(cmd: &CommandForSummary) -> String {
     let output = cmd.output.as_deref().unwrap_or("");
-    let truncated = crate::util::truncate(output, 20000);
+    let truncated = crate::util::keep_ends(output, 20000);
 
     format!(
         "Summarize this shell command and its output in 1-2 sentences. Focus on: what \
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn test_build_summary_prompt_truncates_long_output() {
-        let long_output = "x".repeat(25000);
+        let long_output = "x".repeat(25000) + "the error";
         let cmd = CommandForSummary {
             id: 2,
             command: "long-cmd".into(),
@@ -195,6 +195,7 @@ mod tests {
         let prompt = build_summary_prompt(&cmd);
         assert!(prompt.len() < 25000);
         assert!(prompt.contains("long-cmd"));
+        assert!(prompt.contains("xthe error"));
     }
 
     #[test]

@@ -201,7 +201,8 @@ fn read_parts(stream: &mut UnixStream) -> std::io::Result<DaemonResponse> {
     loop {
         match nsh_proto::sync_framing::read_frame(stream) {
             Ok(part) => data.extend(part),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // Without any part, the daemon has ended before it could answer
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !data.is_empty() => break,
             Err(e) => return Err(e),
         }
     }
@@ -611,6 +612,11 @@ mod tests {
             });
             assert!(send_request("ends", &DaemonRequest::Status).is_ok());
             requests.join().unwrap();
+
+            let (mut client, daemon) = UnixStream::pair().unwrap();
+            drop(daemon);
+            let error = super::super::no_valid_reply(super::super::read_parts(&mut client).unwrap_err());
+            assert!(super::super::can_send_again(&error.into()));
 
             let (mut client, _daemon) = UnixStream::pair().unwrap();
             let limit = std::time::Duration::from_millis(10);

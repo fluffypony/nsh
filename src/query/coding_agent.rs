@@ -945,20 +945,13 @@ async fn execute_bash(
         }
         combined.push_str(&stderr_text);
     }
-    if combined.chars().count() > 8000 {
-        combined = combined.chars().take(8000).collect::<String>() + "\n...[truncated]";
-    }
 
     if combined.trim().is_empty() {
         eprintln!("  \x1b[2m↳ output: (no output)\x1b[0m");
     }
 
-    let redacted = crate::redact::redact_secrets(&combined, &config.redaction);
-    Ok(format!(
-        "exit_code={}\n{}",
-        status.code().unwrap_or(-1),
-        redacted.trim_end()
-    ))
+    let shown = crate::util::redact_and_keep_ends(combined.trim_end(), 8000, &config.redaction);
+    Ok(format!("exit_code={}\n{shown}", status.code().unwrap_or(-1)))
 }
 
 /// Kills the command and what it started. They have no process group of their own, because then
@@ -1431,6 +1424,20 @@ mod tests {
         config.execution.allow_unsafe_autorun = true;
         let output = execute_bash(&input, &config, &Arc::default(), Path::new("/")).await;
         assert!(output.unwrap().contains("42"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_gives_the_end_of_a_long_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("long.txt");
+        // One very long line, and then an error
+        std::fs::write(&file, "0".repeat(100_000) + "\n").unwrap();
+        let input = json!({"command": format!("cat {} missing.txt", file.display())});
+        let output =
+            execute_bash(&input, &Config::default(), &Arc::default(), dir.path()).await.unwrap();
+        assert!(output.starts_with("exit_code=1\n000") && output.len() < 8100, "{output}");
+        assert!(output.contains("000\ncat: missing.txt"), "{output}");
     }
 
     #[tokio::test]

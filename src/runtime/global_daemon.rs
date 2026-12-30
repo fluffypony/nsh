@@ -1321,7 +1321,9 @@ fn try_execute_write(
                     })?
                 {
                     if command.trim() == suggested_cmd.trim() {
-                        let snippet = crate::util::truncate(output_text, 500);
+                        let redaction = crate::memory::privacy::redaction_settings();
+                        let snippet =
+                            crate::util::redact_and_keep_ends(output_text, 500, &redaction);
                         let snippet_ref = if snippet.is_empty() {
                             None
                         } else {
@@ -2839,6 +2841,25 @@ pub(crate) mod tests_lifecycle {
     }
 
     #[test]
+    #[serial]
+    fn the_next_question_knows_the_end_of_a_long_output() {
+        let _home = temp_home();
+        let writer = Writer::new();
+        let db = &writer.db;
+        db.create_session("s1", "/dev/ttys999", "zsh", 0).unwrap();
+        db.insert_conversation("s1", "build it", "command", "make", None, false, true).unwrap();
+        let mut request = failed_command("make");
+        if let DaemonRequest::Record { output, .. } = &mut request {
+            *output = Some(format!("{}error: no rule", "compiling\n".repeat(1000)));
+        }
+        writer.execute(request);
+
+        let snippet = db.get_conversations("s1", 1).unwrap().remove(0).result_output_snippet.unwrap();
+        assert!(snippet.starts_with("compiling\n") && snippet.len() < 600, "{snippet}");
+        assert!(snippet.ends_with("\nerror: no rule"), "{snippet}");
+    }
+
+    #[test]
     fn questions_and_the_marker_of_the_hooks_are_no_commands() {
         let writer = Writer::new();
         writer.db.create_session("s1", "/dev/ttys999", "zsh", 0).unwrap();
@@ -3857,8 +3878,8 @@ fn write_response_in_parts(
 #[cfg(all(test, unix))]
 mod tests_replies {
     use super::{
-        MemoryQueueGuards, MemoryTaskTracker, ReadCommand, execute_write, handle_global_connection,
-        write_response,
+        MemoryQueueGuards, MemoryTaskTracker, ReadCommand, execute_read, execute_write,
+        handle_global_connection, write_response,
     };
     use crate::daemon::{DaemonRequest, DaemonResponse};
     use crate::test_support::EnvVarGuard;
@@ -3906,6 +3927,47 @@ mod tests_replies {
         let response = crate::daemon_client::send_to_global(&request).unwrap();
 
         assert!(response.into_payload::<String>().unwrap() == export);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_outputs_of_the_history_arrive_whole() {
+        use crate::daemon_db::DbAccess;
+        let home = tempfile::Builder::new().prefix("nsh-").tempdir_in("/tmp").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let socket = crate::daemon::global_daemon_socket_path();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (write_tx, _write_rx) = std::sync::mpsc::channel();
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<ReadCommand>();
+        let output = format!("{}the error", "x".repeat(60_000));
+        let stored = output.clone();
+        std::thread::spawn(move || {
+            let mut db = crate::db::Db::open_in_memory().unwrap();
+            db.max_output_bytes = 65_536;
+            for number in 0..20 {
+                let time = format!("2026-01-01T00:00:{number:02}Z");
+                db.insert_command(
+                    "s1", "make", "/", Some(2), &time, None, Some(&stored), "tty", "zsh", 1,
+                )
+                .unwrap();
+            }
+            let command = read_rx.recv().unwrap();
+            let memory = crate::memory::MemorySystem::open_in_memory().unwrap();
+            let reply = execute_read(&db, &memory, &MemoryTaskTracker::default(), command.request);
+            command.reply.send(reply).unwrap();
+        });
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_global_connection(stream, write_tx, read_tx, Default::default(), Default::default());
+        });
+
+        let _session = EnvVarGuard::set("NSH_SESSION_ID", "s1");
+        let history = crate::daemon_db::DaemonDb::new().recent_commands_with_summaries("s1", 20);
+
+        let history = history.unwrap();
+        assert_eq!(history.len(), 20);
+        assert!(history.iter().all(|command| command.output.as_ref() == Some(&output)));
     }
 
     #[test]

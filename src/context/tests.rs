@@ -769,10 +769,11 @@ fn a_secret_at_the_limit_of_an_output_is_not_sent_in_part() {
         started_at: "2025-06-01T12:00:00Z".into(),
         duration_ms: None,
         summary: None,
-        output: Some(format!("{} {token} {}", "x".repeat(limit - 10), "y".repeat(limit))),
+        output: Some(format!("{} {token} {}the error", "x".repeat(limit / 4 - 10), "y".repeat(limit))),
     }];
     let xml = build_xml_context(&ctx, &Config::default());
-    assert!(xml.contains("xxx") && xml.contains("[... truncated]"));
+    assert!(xml.contains("xxx") && xml.contains(" characters left out ...]"));
+    assert!(xml.contains("ythe error"), "the end of the output is missing");
     assert!(!xml.contains("ghp_"), "the first part of the token is in the prompt");
 }
 

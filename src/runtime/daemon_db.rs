@@ -565,12 +565,13 @@ impl DbAccess for DaemonDb {
         session_id: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<CommandWithSummary>> {
-        let response: CommandsWithSummariesResponse =
-            self.request_data(DaemonRequest::RecentCommandsWithSummaries {
-                session: session_id.to_string(),
-                limit,
-                caller: Self::caller_context(),
-            })?;
+        // The whole outputs can be larger than a frame
+        let request = DaemonRequest::RecentCommandsWithSummaries {
+            session: session_id.to_string(),
+            limit,
+            caller: Self::caller_context(),
+        };
+        let response: CommandsWithSummariesResponse = self.request_data(request.in_parts())?;
         Ok(response.commands)
     }
 

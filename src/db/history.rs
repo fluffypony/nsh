@@ -29,7 +29,7 @@ impl Db {
     ) -> rusqlite::Result<Vec<CommandWithSummary>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT c.command, c.cwd, c.exit_code, c.started_at,
-                    c.duration_ms, c.summary, SUBSTR(c.output, 1, 6000)
+                    c.duration_ms, c.summary, c.output
              FROM commands c
              WHERE c.session_id = ?
              ORDER BY c.started_at DESC
@@ -50,7 +50,7 @@ impl Db {
         if results.is_empty() {
             let mut fallback_stmt = self.conn.prepare_cached(
                 "SELECT c.command, c.cwd, c.exit_code, c.started_at,
-                        c.duration_ms, c.summary, SUBSTR(c.output, 1, 6000)
+                        c.duration_ms, c.summary, c.output
                  FROM commands c
                  JOIN sessions s ON s.id = c.session_id
                  JOIN sessions cur ON cur.id = ?

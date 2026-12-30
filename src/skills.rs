@@ -642,10 +642,13 @@ fn run_skill(
         result.push_str(&stderr);
     }
 
-    if result.len() > 8000 {
-        result.truncate(crate::util::truncate_bytes(&result, 8000).len());
-        result.push_str("\n... (truncated)");
-    }
+    // The user reads the output of a terminal skill, and the model that of the others
+    let result = if skill.terminal {
+        crate::util::keep_ends(&result, 8000)
+    } else {
+        let redaction = crate::memory::privacy::redaction_settings();
+        crate::util::redact_and_keep_ends(&result, 8000, &redaction)
+    };
 
     if !status.success() {
         anyhow::bail!("{result}\n[{status}]");
@@ -874,15 +877,23 @@ mod tests {
     fn long_output_and_docs_are_cut_between_characters() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("out.txt");
-        // One byte first, so that every cut at an even length falls inside a character
-        std::fs::write(&file, format!("x{}", "я".repeat(9000))).unwrap();
+        // The token stands where the start of the output is cut
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        std::fs::write(&file, format!("{} {token} {}!", "я".repeat(1980), "я".repeat(9000))).unwrap();
 
-        let output = execute_skill(&shell_skill(&format!("cat '{}'", file.display())), &json!({}));
-        let expected = format!("x{}\n... (truncated)", "я".repeat(3999));
-        assert_eq!(output.unwrap(), expected);
+        let mut skill = shell_skill(&format!("cat '{}'", file.display()));
+        for (terminal, has_token) in [(false, false), (true, true)] {
+            skill.terminal = terminal;
+            let output = execute_skill(&skill, &json!({})).unwrap();
+            assert!(output.starts_with("яя") && output.ends_with("яя!"), "{output}");
+            assert_eq!(output.contains("ghp_"), has_token, "{output}");
+            assert!(output.contains(" characters left out ...]"), "{output}");
+            assert!(output.chars().count() < 8100);
+        }
 
         let mut skill = shell_skill("");
         let heading = "--- Skill Instructions ---\n";
+        // So that a cut at an even length falls inside a character
         assert_eq!(heading.len() % 2, 1);
         skill.docs = Some("я".repeat(9000));
         let output = execute_doc_skill(&skill, &json!({})).unwrap();
@@ -1411,7 +1422,7 @@ command = "echo project"
         };
         let result = execute_skill(&skill, &serde_json::json!({})).unwrap();
         assert!(result.len() <= 8100);
-        assert!(result.contains("truncated"));
+        assert!(result.contains("characters left out"));
     }
 
     #[tokio::test]
@@ -1965,10 +1976,8 @@ command = "echo hi"
             source_dir: None,
         };
         let result = execute_skill(&skill, &serde_json::json!({})).unwrap();
-        assert!(result.len() <= 8020);
-        if result.len() > 8000 {
-            assert!(result.contains("(truncated)"));
-        }
+        assert!(result.len() <= 8050);
+        assert!(result.contains("[... 2001 characters left out ...]"));
     }
 
     #[test]

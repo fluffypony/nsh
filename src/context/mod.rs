@@ -426,12 +426,11 @@ pub fn build_xml_context(ctx: &QueryContext, config: &Config) -> String {
                 && !output.trim().is_empty()
             {
                 let limit = config.context.max_output_context_chars;
-                // Read some more than fits: the first part of a secret is not recognised.
-                let output: String = output.chars().take(limit.saturating_add(4096)).collect();
-                let redacted = crate::redact::redact_secrets(&output, &config.redaction);
+                let output =
+                    crate::util::redact_and_keep_ends(output, limit, &config.redaction);
                 xml.push_str(&format!(
                     "      <output>{}</output>\n",
-                    xml_escape(&crate::util::truncate(&redacted, limit)),
+                    xml_escape(&output),
                 ));
             }
             if let Some(ref summary) = cmd.summary {

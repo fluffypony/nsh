@@ -204,11 +204,14 @@ pub fn execute_outcome(
     let max_chars = 8000;
     let mut result = String::new();
     if !stdout_str.is_empty() {
-        result.push_str(&crate::util::truncate(&stdout_str, max_chars));
+        let stdout = crate::util::redact_and_keep_ends(&stdout_str, max_chars, &config.redaction);
+        result.push_str(&stdout);
     }
     if !stderr_str.is_empty() {
         result.push_str("\n--- stderr ---\n");
-        result.push_str(&crate::util::truncate(&stderr_str, max_chars / 4));
+        let limit = max_chars / 4;
+        let stderr = crate::util::redact_and_keep_ends(&stderr_str, limit, &config.redaction);
+        result.push_str(&stderr);
     }
     result.push_str(&format!("\n[exit code: {}]", exit_code));
 
@@ -283,6 +286,15 @@ mod tests {
         config.tools.sensitive_file_access = SensitiveFileAccess::Allow;
         assert!(!must_ask(&cmd, &config));
         assert!(execute_content(&cmd, &config).contains("a line of the key"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_end_of_a_long_output_is_in_the_result() {
+        let config = test_config_with_allowlist(vec!["seq".into()]);
+        let result = execute_content("seq 1 5000", &config);
+        assert!(result.starts_with("1\n2\n") && result.len() < 8100, "{result}");
+        assert!(result.ends_with("\n4999\n5000\n\n[exit code: 0]"), "{result}");
     }
 
     #[test]

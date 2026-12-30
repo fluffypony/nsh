@@ -513,13 +513,15 @@ fn format_pumped_command_output(
 ) -> String {
     let mut result = String::new();
     if !stdout_text.trim().is_empty() {
-        result.push_str(&crate::util::truncate(stdout_text, 8000));
+        let stdout = crate::util::redact_and_keep_ends(stdout_text, 8000, &config.redaction);
+        result.push_str(&stdout);
     }
     if !stderr_text.trim().is_empty() {
         if !result.is_empty() {
             result.push_str("\n--- stderr ---\n");
         }
-        result.push_str(&crate::util::truncate(stderr_text, 4000));
+        let stderr = crate::util::redact_and_keep_ends(stderr_text, 4000, &config.redaction);
+        result.push_str(&stderr);
     }
     result.push_str(&format!("\n[exit code: {exit_code}]"));
 
@@ -1069,6 +1071,22 @@ mod tests {
         let xdg_config_guard = EnvVarGuard::remove("XDG_CONFIG_HOME");
         std::fs::create_dir_all(crate::config::Config::nsh_dir()).unwrap();
         (home, home_guard, xdg_data_guard, xdg_config_guard)
+    }
+
+    #[test]
+    fn the_end_of_a_long_output_is_in_the_result() {
+        let config = crate::config::Config::default();
+        // The token stands where the start of the output is cut
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let log = "Compiling a crate\n".repeat(1000);
+        let output = format!("{}{token} {log}error[E0308]: mismatched types", "x ".repeat(985));
+
+        let result = format_pumped_command_output(&output, &output, 101, &config);
+
+        assert_eq!(result.matches("error[E0308]: mismatched types\n").count(), 2, "{result}");
+        assert!(result.ends_with("\n[exit code: 101]"));
+        assert!(!result.contains("ghp_"), "{result}");
+        assert!(result.chars().count() < 12_300);
     }
 
     #[test]
