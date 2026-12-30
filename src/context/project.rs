@@ -7,7 +7,10 @@ use super::system_info::{format_size, output_with_timeout};
 pub(crate) fn detect_project_info(cwd: &str, config: &Config) -> ProjectInfo {
     let project_type = detect_project_type(cwd);
 
-    let project_root = if project_type != "unknown" {
+    let (git_branch, git_status, git_commits) = detect_git_info(cwd, config.context.git_commits);
+
+    // A git repository is a project, whatever it holds
+    let project_root = if project_type != "unknown" || git_branch.is_some() {
         find_project_root(cwd)
     } else {
         None
@@ -16,8 +19,6 @@ pub(crate) fn detect_project_info(cwd: &str, config: &Config) -> ProjectInfo {
     let root = project_root
         .as_ref()
         .map(|p| p.to_string_lossy().to_string());
-
-    let (git_branch, git_status, git_commits) = detect_git_info(cwd, config.context.git_commits);
 
     let files = if let Some(ref root_path) = project_root {
         let root_str = root_path.to_string_lossy();

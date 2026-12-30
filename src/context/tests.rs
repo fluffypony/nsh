@@ -1014,6 +1014,11 @@ fn test_detect_git_info_in_git_repo() {
     assert!(status.is_some());
     assert!(!commits.is_empty());
     assert_eq!(commits[0].message, "Initial commit");
+
+    // No file such as Cargo.toml is needed for the model to see branch and commits
+    let project = detect_project_info(dir, &Config::default());
+    assert_eq!(project.project_type, "unknown");
+    assert!(project.root.is_some());
 }
 
 #[test]
