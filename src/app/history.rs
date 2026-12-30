@@ -83,6 +83,10 @@ pub(super) fn handle_cost_command(period: String) -> anyhow::Result<()> {
         total_calls,
         cost(total_cost)
     );
+    eprintln!(
+        "Not counted: requests of the web_search and github tools, and those for memory and \
+         command summaries."
+    );
     Ok(())
 }
 
