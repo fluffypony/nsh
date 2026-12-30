@@ -38,19 +38,20 @@ where
         return Ok(());
     }
 
+    let redacted_query = crate::redact::redact_secrets(record.original_query, &config.redaction);
+    let redacted_response = crate::redact::redact_secrets(record.response, &config.redaction);
+
     if let Some(risk) = record.audit_risk {
         audit_log(
             record.session_id,
-            record.original_query,
+            &redacted_query,
             record.response_type,
-            record.response,
+            &redacted_response,
             risk,
         )
         .context("failed to write audit log for tool conversation")?;
     }
 
-    let redacted_query = crate::redact::redact_secrets(record.original_query, &config.redaction);
-    let redacted_response = crate::redact::redact_secrets(record.response, &config.redaction);
     let redacted_explanation = record
         .explanation
         .map(|value| crate::redact::redact_secrets(value, &config.redaction));
@@ -74,6 +75,39 @@ mod tests {
 
     fn test_db() -> crate::db::Db {
         crate::db::Db::open_in_memory().expect("in-memory db")
+    }
+
+    #[test]
+    fn a_tool_that_logs_itself_leaves_no_secret_in_the_audit_log() {
+        let db = test_db();
+        db.create_session("s1", "/dev/pts/0", "zsh", 1234)
+            .expect("create session");
+        let logged = std::cell::RefCell::new(String::new());
+
+        record_tool_conversation_with_audit(
+            &db,
+            &Config::default(),
+            false,
+            ToolConversationRecord {
+                session_id: "s1",
+                original_query: "call it with API_KEY=k9XvQ2mZ81Lp",
+                response_type: "command",
+                response: "API_KEY=k9XvQ2mZ81Lp ./deploy",
+                explanation: None,
+                executed: true,
+                pending: false,
+                audit_risk: Some("safe"),
+            },
+            |_, query, _, response, _| {
+                logged.replace(format!("{query}\n{response}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let logged = logged.into_inner();
+        assert!(logged.contains("./deploy"), "{logged}");
+        assert!(!logged.contains("k9Xv"), "{logged}");
     }
 
     #[test]

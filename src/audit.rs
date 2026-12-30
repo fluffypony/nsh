@@ -1,6 +1,23 @@
 use anyhow::Context;
+use serde_json::Value;
+use std::cell::Cell;
 use std::io::Write;
 use std::path::Path;
+
+use crate::config::RedactionConfig;
+use crate::tools::ToolInvocationContext;
+
+thread_local! {
+    /// Set by a tool that writes an entry of its own, so that `log_tool_call` adds no second one.
+    static LOGGED_ITSELF: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `log_tool_call` got on this thread. The tests write no log.
+    pub(crate) static TEST_ENTRIES: std::cell::RefCell<Vec<Value>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 pub fn audit_log(
     session_id: &str,
@@ -9,21 +26,87 @@ pub fn audit_log(
     response: &str,
     risk: &str,
 ) -> anyhow::Result<()> {
-    if cfg!(test) {
-        return Ok(());
-    }
-
-    if std::env::var("NSH_TEST_MODE").is_ok() {
-        return Ok(());
-    }
-
-    if std::env::var("RUST_TEST_THREADS").is_ok() {
+    LOGGED_ITSELF.set(true);
+    if is_test_run() {
         return Ok(());
     }
 
     let dir = crate::config::Config::nsh_dir();
     audit_log_to_dir(&dir, session_id, query, tool, response, risk)?;
     rotate_audit_log_in_dir(&dir)
+}
+
+/// Writes the entry of a tool call that has just ended on this thread. Whatever runs tools
+/// for a model or for another program calls this once per call.
+pub(crate) fn log_tool_call(
+    ctx: &ToolInvocationContext<'_>,
+    tool: &str,
+    input: &Value,
+    is_error: bool,
+) -> anyhow::Result<()> {
+    // The daemon writes the entry of a secret that it hands out
+    let has_entry = LOGGED_ITSELF.take() || (tool == "retrieve_secret" && !is_error);
+    if has_entry || ctx.private {
+        return Ok(());
+    }
+    let redaction = &ctx.config.redaction;
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "session": ctx.conversation_state().map_or("mcp", |(_, session)| session),
+        "query": loggable(&ctx.original_query.into(), false, redaction),
+        "tool": tool,
+        "args": loggable(input, false, redaction),
+        "outcome": if is_error { "error" } else { "ok" },
+    });
+    #[cfg(test)]
+    TEST_ENTRIES.with_borrow_mut(|entries| entries.push(entry.clone()));
+    if is_test_run() {
+        return Ok(());
+    }
+
+    let dir = crate::config::Config::nsh_dir();
+    append_entry(&dir, &entry)?;
+    rotate_audit_log_in_dir(&dir)
+}
+
+/// Shortens arguments for the log. The size replaces secrets and the texts of files.
+fn loggable(value: &Value, hidden: bool, redaction: &RedactionConfig) -> Value {
+    match value {
+        Value::String(text) if hidden => format!("({} bytes)", text.len()).into(),
+        Value::String(text) => {
+            crate::util::truncate(&crate::redact::redact_secrets(text, redaction), 2000).into()
+        }
+        Value::Array(items) => items
+            .iter()
+            .map(|item| loggable(item, hidden, redaction))
+            .collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| {
+                // manage_config has the name of its `value` in `key`
+                let setting = fields.get("key").and_then(Value::as_str);
+                let hidden = hidden
+                    || is_hidden_argument(name)
+                    || (name == "value" && setting.is_some_and(is_hidden_argument));
+                (name.clone(), loggable(value, hidden, redaction))
+            })
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+fn is_hidden_argument(name: &str) -> bool {
+    let name = name.to_lowercase().replace('-', "_");
+    matches!(name.as_str(), "content" | "search" | "replace" | "env" | "headers")
+        || ["secret", "password", "token", "api_key", "apikey", "authorization", "credential"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
+fn is_test_run() -> bool {
+    cfg!(test)
+        || std::env::var("NSH_TEST_MODE").is_ok()
+        || std::env::var("RUST_TEST_THREADS").is_ok()
 }
 
 fn audit_log_to_dir(
@@ -34,6 +117,18 @@ fn audit_log_to_dir(
     response: &str,
     risk: &str,
 ) -> anyhow::Result<()> {
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "session": session_id,
+        "query": query,
+        "tool": tool,
+        "response": response,
+        "risk": risk,
+    });
+    append_entry(dir, &entry)
+}
+
+fn append_entry(dir: &Path, entry: &Value) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("failed to create audit log directory {}", dir.display()))?;
     let path = dir.join("audit.log");
@@ -48,15 +143,8 @@ fn audit_log_to_dir(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to set audit log permissions for {}", path.display()))?;
     }
-    let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
-        "session": session_id,
-        "query": query,
-        "tool": tool,
-        "response": response,
-        "risk": risk,
-    });
-    writeln!(f, "{entry}")
+    // In one piece, because other nsh processes append to the same file
+    f.write_all(format!("{entry}\n").as_bytes())
         .with_context(|| format!("failed to append audit entry to {}", path.display()))?;
     Ok(())
 }
@@ -208,6 +296,43 @@ mod tests {
         let xdg_data_guard = EnvVarGuard::remove("XDG_DATA_HOME");
         let xdg_config_guard = EnvVarGuard::remove("XDG_CONFIG_HOME");
         (home, home_guard, xdg_data_guard, xdg_config_guard)
+    }
+
+    #[test]
+    fn the_audit_log_gets_short_arguments_without_secrets() {
+        let input = serde_json::json!({
+            "path": "/tmp/.env",
+            "content": "DB_PW: hunter2",
+            "lines": 3,
+            "command": format!("export API_KEY=k9XvQ2mZ81Lp; {}", "x".repeat(3000)),
+            "data": { "caption": "bank", "secret_value": "hunter2" },
+            "steps": [{ "Authorization": "Bearer hunter2" }, "deploy"],
+            "headers": { "X-Custom": "hunter2" },
+        });
+
+        let logged = loggable(&input, false, &RedactionConfig::default());
+
+        assert_eq!(logged["path"], "/tmp/.env");
+        assert_eq!(logged["content"], "(14 bytes)");
+        assert_eq!(logged["lines"], 3);
+        assert_eq!(logged["data"]["caption"], "bank");
+        assert_eq!(logged["steps"][1], "deploy");
+        let command = logged["command"].as_str().unwrap();
+        assert!(command.starts_with("export API_KEY=[REDACTED:"), "{command}");
+        assert!(command.len() < 2100, "{}", command.len());
+        let text = logged.to_string();
+        assert!(!text.contains("hunter2") && !text.contains("k9Xv"), "{text}");
+    }
+
+    #[test]
+    fn the_audit_log_shows_a_changed_setting_but_not_a_key() {
+        let logged = |key: &str| {
+            let input = serde_json::json!({ "action": "set", "key": key, "value": "allow" });
+            loggable(&input, false, &RedactionConfig::default())["value"].clone()
+        };
+
+        assert_eq!(logged("tools.sensitive_file_access"), "allow");
+        assert_eq!(logged("provider.openrouter.api_key"), "(5 bytes)");
     }
 
     #[test]

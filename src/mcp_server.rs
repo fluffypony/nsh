@@ -327,6 +327,11 @@ fn handle_request(
             }
 
             let result = execute_tool(name, &arguments, config, db);
+            let ctx = crate::tools::ToolInvocationContext::standalone(config, false);
+            let is_error = result["isError"] == true;
+            if let Err(e) = crate::audit::log_tool_call(&ctx, name, &arguments, is_error) {
+                eprintln!("nsh: {e:#}");
+            }
             JsonRpcResponse::success(req.id.clone(), result)
         }
 
@@ -344,5 +349,35 @@ fn write_response(w: &mut impl Write, resp: &JsonRpcResponse) {
     if let Ok(json) = serde_json::to_string(resp) {
         let _ = writeln!(w, "{json}");
         let _ = w.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_call_from_another_program_is_in_the_audit_log() {
+        let config = Config::default();
+        let db = crate::db::Db::open_in_memory().unwrap();
+
+        for command in ["echo hi", ""] {
+            let request = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "run_command", "arguments": { "command": command } },
+            }))
+            .unwrap();
+            handle_request(&request, &get_exposed_tool_defs(), &config, &db);
+        }
+
+        let entries = crate::audit::TEST_ENTRIES.take();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0]["session"], "mcp");
+        assert_eq!(entries[0]["tool"], "run_command");
+        assert_eq!(entries[0]["args"]["command"], "echo hi");
+        assert_eq!(entries[0]["outcome"], "ok");
+        assert_eq!(entries[1]["outcome"], "error");
     }
 }

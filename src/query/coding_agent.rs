@@ -139,6 +139,7 @@ pub struct CodingAgentRequest<'a> {
     pub context: &'a str,
     pub config: &'a Config,
     pub db: &'a dyn DbAccess,
+    pub tool_ctx: &'a crate::tools::ToolInvocationContext<'a>,
     pub project_context_xml: &'a str,
     pub cancelled: &'a Arc<AtomicBool>,
     pub force_autorun: bool,
@@ -150,6 +151,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         context,
         config,
         db,
+        tool_ctx,
         project_context_xml,
         cancelled,
         force_autorun,
@@ -438,6 +440,9 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                     (err_msg, true)
                 }
             };
+            if let Err(e) = crate::audit::log_tool_call(tool_ctx, name, input, is_error) {
+                eprintln!("  \x1b[31m↳ {e:#}\x1b[0m");
+            }
             let redacted = crate::redact::redact_secrets(&content, &config.redaction);
             let sanitized = crate::security::sanitize_tool_output(&redacted);
             let wrapped = crate::security::wrap_tool_result(name, &sanitized, &boundary);
@@ -564,18 +569,12 @@ fn execute_write_file_tool(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("content is required"))?;
     if let Some(marker) = crate::redact::find_marker(content, redaction) {
-        return Ok(format!(
-            "Error: content contains {marker} marker(s). You must provide actual content."
-        ));
+        anyhow::bail!("content contains {marker} marker(s). You must provide actual content.");
     }
 
     let path = expand_tilde(raw_path);
-    if let Err(e) = validate_path_with_access(&path, crate::config::SensitiveFileAccess::Block) {
-        return Ok(format!("Error: {e}"));
-    }
-    if let Err(e) = ensure_under_working_dir(&path, working_dir) {
-        return Ok(format!("Error: {e}"));
-    }
+    validate_path_with_access(&path, crate::config::SensitiveFileAccess::Block)?;
+    ensure_under_working_dir(&path, working_dir)?;
 
     let existing = std::fs::read_to_string(&path).ok();
     if let Some(old) = &existing {
@@ -611,18 +610,16 @@ fn execute_patch_file_tool(
         .into_iter()
         .find_map(|text| crate::redact::find_marker(text, redaction))
     {
-        return Ok(format!(
-            "Error: patch content contains {marker} marker(s). Provide actual values."
-        ));
+        anyhow::bail!("patch content contains {marker} marker(s). Provide actual values.");
     }
 
-    let prepared = match apply_patch_with_access(raw_path, search, replace, crate::config::SensitiveFileAccess::Block) {
-        Ok(p) => p,
-        Err(e) => return Ok(format!("Error: {e}")),
-    };
-    if let Err(e) = ensure_under_working_dir(&prepared.path, working_dir) {
-        return Ok(format!("Error: {e}"));
-    }
+    let prepared = apply_patch_with_access(
+        raw_path,
+        search,
+        replace,
+        crate::config::SensitiveFileAccess::Block,
+    )?;
+    ensure_under_working_dir(&prepared.path, working_dir)?;
 
     eprintln!("  \x1b[2m↳ patch {}\x1b[0m", prepared.path.display());
     print_diff(&prepared.original, &prepared.modified);
@@ -1321,14 +1318,14 @@ mod tests {
         let mut modified = HashSet::new();
 
         let input = json!({"path": path, "content": "DB_[REDACTED]\n"});
-        let written =
-            execute_write_file_tool(&input, &redaction, dir.path(), &mut modified).unwrap();
-        assert!(written.starts_with("Error: "), "{written}");
+        let refused =
+            execute_write_file_tool(&input, &redaction, dir.path(), &mut modified).unwrap_err();
+        assert!(refused.to_string().contains("[REDACTED] marker"), "{refused}");
 
         let input = json!({"path": path, "search": "DB_PASSWORD", "replace": "DB_[REDACTED]"});
-        let patched =
-            execute_patch_file_tool(&input, &redaction, dir.path(), &mut modified).unwrap();
-        assert!(patched.starts_with("Error: "), "{patched}");
+        let refused =
+            execute_patch_file_tool(&input, &redaction, dir.path(), &mut modified).unwrap_err();
+        assert!(refused.to_string().contains("[REDACTED] marker"), "{refused}");
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "DB_PASSWORD=hunter2\n");
     }

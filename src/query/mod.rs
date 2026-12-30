@@ -38,8 +38,39 @@ fn display_tool_error(error: &str, json_output: bool) {
     }
 }
 
+/// The results of the tool calls in one reply. Each call gets its entry in the audit log
+/// together with its result, so that a query that is cut off leaves a trace too.
+struct ToolResults<'a> {
+    blocks: Vec<ContentBlock>,
+    /// The calls without an entry so far
+    open_calls: Vec<&'a ContentBlock>,
+    ctx: &'a tools::ToolInvocationContext<'a>,
+}
+
+impl ToolResults<'_> {
+    fn push(&mut self, result: ContentBlock) {
+        if let ContentBlock::ToolResult { tool_use_id, is_error, .. } = &result {
+            self.log(tool_use_id, *is_error);
+        }
+        self.blocks.push(result);
+    }
+
+    /// For `push`, and for the tools that end the loop without a result.
+    fn log(&mut self, call_id: &str, is_error: bool) {
+        let is_call = |block: &&ContentBlock| {
+            matches!(block, ContentBlock::ToolUse { id, .. } if id == call_id)
+        };
+        if let Some(position) = self.open_calls.iter().position(is_call)
+            && let ContentBlock::ToolUse { name, input, .. } = self.open_calls.remove(position)
+            && let Err(error) = crate::audit::log_tool_call(self.ctx, name, input, is_error)
+        {
+            display_tool_error(&format!("{error:#}"), self.ctx.json_output);
+        }
+    }
+}
+
 fn push_wrapped_tool_result(
-    tool_results: &mut Vec<ContentBlock>,
+    tool_results: &mut ToolResults<'_>,
     tool_use_id: String,
     tool_name: &str,
     content: &str,
@@ -88,7 +119,7 @@ fn finalize_tool_content(content: &str, config: &Config) -> String {
 /// the Ok/Err conversion, redaction, sanitization, wrapping with boundary,
 /// and appending to results.
 fn push_outcome_tool_result(
-    tool_results: &mut Vec<ContentBlock>,
+    tool_results: &mut ToolResults<'_>,
     tool_use_id: String,
     tool_name: &str,
     result: anyhow::Result<tools::ToolInvocationOutcome>,
@@ -934,7 +965,11 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
         // ── Classify tool calls ────────────────────────
         let mut has_terminal_tool = false;
-        let mut tool_results: Vec<ContentBlock> = Vec::new();
+        let mut tool_results = ToolResults {
+            blocks: Vec::new(),
+            open_calls: response.content.iter().collect(),
+            ctx: &public_tool_ctx,
+        };
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
 
@@ -1021,6 +1056,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         }
                         Ok(tools::ToolInvocationResult::Terminal) => {
                             has_terminal_tool = true;
+                            tool_results.log(id, false);
                         }
                         Ok(result) => {
                             let (content, is_error) =
@@ -1117,6 +1153,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         let result = input["result"].as_str().unwrap_or("Task completed.");
                         let th = crate::tui::theme::current_theme();
                         eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
+                        tool_results.log(id, false);
                     }
 
                     "ask_user" => {
@@ -1257,6 +1294,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                     context: extra_context,
                                     config,
                                     db,
+                                    tool_ctx: &public_tool_ctx,
                                     project_context_xml: &xml_context,
                                     cancelled: &cancelled,
                                     force_autorun: opts.force_autorun,
@@ -1311,7 +1349,9 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                             has_terminal_tool = true;
                             let skill_name = name.strip_prefix("skill_").unwrap_or(name);
                             if let Some(skill) = skills.iter().find(|s| s.name == skill_name) {
-                                match crate::skills::execute_skill(skill, input) {
+                                let result = crate::skills::execute_skill(skill, input);
+                                tool_results.log(id, result.is_err());
+                                match result {
                                     Ok(output) => {
                                         if !output.is_empty() {
                                             eprintln!("{output}");
@@ -1643,7 +1683,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             push_wrapped_tool_result(&mut tool_results, id, &name, &finalized, is_error, boundary);
         }
 
-        if tool_results.is_empty() {
+        if tool_results.blocks.is_empty() {
             if loop_state.force_json_next {
                 continue;
             }
@@ -1667,7 +1707,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
         messages.push(Message {
             role: Role::Tool,
-            content: tool_results,
+            content: tool_results.blocks,
         });
     }
 
@@ -2157,6 +2197,84 @@ mod query_loop_tests {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Runs the calls in one round, then `done`. Returns tool, arguments and outcome of each
+    /// audit entry.
+    async fn audit_entries(
+        config: &Config,
+        private: bool,
+        calls: &[(&str, serde_json::Value)],
+    ) -> Vec<(String, serde_json::Value, String)> {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.create_session("audit", "tty0", "zsh", 1234).unwrap();
+        let streams = vec![tool_events(calls), done_tool_events("finished")];
+        let mut session = build_test_session(config, &db, "audit", streams);
+        session.opts.private = private;
+        session.opts.force_autorun = true;
+        run_agent_tool_loop(&mut session).await.unwrap();
+
+        let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+        let entries = crate::audit::TEST_ENTRIES.take();
+        assert!(entries.iter().all(|entry| entry["session"] == "audit"), "{entries:?}");
+        assert!(entries.iter().all(|entry| entry["query"] == "solve it"), "{entries:?}");
+        entries
+            .iter()
+            .map(|entry| (text(&entry["tool"]), entry["args"].clone(), text(&entry["outcome"])))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_tool_call_gets_one_audit_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        let mut config = Config::default();
+        config.tools.sensitive_file_access = crate::config::SensitiveFileAccess::Allow;
+        let calls = [
+            ("chat", serde_json::json!({"response": "hello"})),
+            ("command", serde_json::json!({"command": "please list files", "explanation": "x"})),
+            ("write_file", serde_json::json!({"path": file, "content": "hunter2", "reason": "r"})),
+            ("read_file", serde_json::json!({"path": dir.path().join("missing")})),
+            ("run_command", serde_json::json!({"command": "echo hi", "reason": "r"})),
+            ("grep_file", serde_json::json!({})),
+            ("skill_none", serde_json::json!({})),
+        ];
+
+        let entries = audit_entries(&config, false, &calls).await;
+
+        let mut seen: Vec<_> = entries.iter().map(|(tool, _, how)| format!("{tool} {how}")).collect();
+        seen.sort();
+        // `chat` writes its own entry, and so does a `command` that is not rejected
+        assert_eq!(
+            seen,
+            [
+                "command error",
+                "done ok",
+                "grep_file error",
+                "read_file error",
+                "run_command ok",
+                "skill_none error",
+                "write_file ok",
+            ]
+        );
+        let args = |tool: &str| &entries.iter().find(|entry| entry.0 == tool).unwrap().1;
+        assert_eq!(args("run_command"), &calls[4].1);
+        assert_eq!(args("write_file")["path"], calls[2].1["path"]);
+        assert_eq!(args("write_file")["content"], "(7 bytes)");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hunter2");
+
+        assert_eq!(audit_entries(&config, true, &calls[4..]).await, []);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_invalid_call_gets_one_audit_entry_each_time() {
+        // The last of them gets a second result, which tells the model to stop
+        let calls = vec![("grep_file", serde_json::json!({})); 4];
+
+        let entries = audit_entries(&Config::default(), false, &calls).await;
+
+        let count = entries.iter().filter(|(tool, ..)| tool == "grep_file").count();
+        assert_eq!(count, calls.len(), "{entries:?}");
     }
 
     #[tokio::test]

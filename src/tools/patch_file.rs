@@ -156,7 +156,7 @@ pub fn execute(
                     audit_risk: None,
                 },
             )?;
-            return Ok(ToolInvocationOutcome::success("Patch declined."));
+            return Ok(ToolInvocationOutcome::failure("Patch declined."));
         }
     }
 
