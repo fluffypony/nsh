@@ -27,6 +27,22 @@ pub(super) fn record_request(
     }
 }
 
+/// False in a root shell that kept the HOME of the user, like `sudo -s` on macOS. A daemon
+/// from there would hold the lock, and the user's own nsh could not talk to it.
+fn is_ours(dir: &std::path::Path) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid is a read-only syscall with no preconditions.
+        std::fs::metadata(dir).is_ok_and(|dir| dir.uid() == unsafe { libc::geteuid() })
+    }
+}
+
 pub(super) fn handle_daemon_send_command(action: DaemonSendAction) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     {
@@ -106,7 +122,8 @@ pub(super) fn handle_daemon_send_command(action: DaemonSendAction) -> anyhow::Re
     if matches!(
         &action,
         DaemonSendAction::Record { .. } | DaemonSendAction::Heartbeat { .. }
-    ) {
+    ) && is_ours(&crate::config::Config::nsh_dir())
+    {
         let _ = crate::daemon_client::ensure_global_daemon_running();
     }
 
@@ -347,6 +364,15 @@ mod tests {
         handle_daemon_send_command(DaemonSendAction::Heartbeat { session }).unwrap();
 
         assert!(ask_daemon(&DaemonRequest::Status).is_some());
+    }
+
+    #[test]
+    fn folder_of_another_user_is_not_ours() {
+        let own = tempfile::tempdir().unwrap();
+        assert!(is_ours(own.path()));
+        // SAFETY: geteuid is a read-only syscall with no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        assert_eq!(is_ours(std::path::Path::new("/")), is_root);
     }
 
     #[test]
