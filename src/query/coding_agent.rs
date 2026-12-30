@@ -733,10 +733,14 @@ async fn execute_bash(
     } else {
         eprintln!("  \x1b[2m↳ running: {shown} (timeout {timeout_seconds}s, estimated)\x1b[0m");
     }
+    // Ctrl-C reaches every process in the terminal's foreground. If the shell ended by it, nsh
+    // could no longer find what the shell had started, so the shell stops and waits for
+    // `kill_tree`. Programs do not inherit a trap, so SIGINT still ends them.
     #[cfg(unix)]
     let mut cmd = tokio::process::Command::new("sh");
     #[cfg(unix)]
-    cmd.arg("-c").arg(command);
+    cmd.arg("-c")
+        .arg(format!("trap 'kill -STOP $$' INT; {command}"));
 
     #[cfg(windows)]
     let mut cmd = tokio::process::Command::new("cmd");
@@ -746,17 +750,6 @@ async fn execute_bash(
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-
-    // Ctrl-C reaches every process in the terminal's foreground. If the shell ended by it, nsh
-    // could no longer find what the shell had started, so only nsh acts on it.
-    #[cfg(unix)]
-    // SAFETY: signal is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
-            Ok(())
-        });
-    }
 
     let mut child = cmd.spawn()?;
     let stdout = child
@@ -1450,11 +1443,12 @@ mod tests {
         unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
         for ctrl_c in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let pid_file = dir.path().join("pid");
+            let (pid_file, end_file) = (dir.path().join("pid"), dir.path().join("end"));
             let input = json!({
                 "command": format!(
-                    "echo $$ > '{}'; tail -f /dev/null & tail -f /dev/null; echo end",
-                    pid_file.display()
+                    "echo $$ > '{}'; tail -f /dev/null & tail -f /dev/null; echo end > '{}'",
+                    pid_file.display(),
+                    end_file.display()
                 ),
                 "timeout_seconds": if ctrl_c { 20 } else { 1 },
             });
@@ -1483,9 +1477,23 @@ mod tests {
             // SAFETY: the test started these processes, and none of them may outlive it
             let left = pids.iter().filter(|pid| unsafe { libc::kill(**pid, libc::SIGKILL) } == 0);
             assert_eq!(left.count(), 0, "Ctrl-C: {ctrl_c}, processes: {pids:?}");
+            assert!(!end_file.exists(), "the next command ran, Ctrl-C: {ctrl_c}");
             let expected = if ctrl_c { "command interrupted" } else { "command timed out after 2s" };
             assert_eq!(result.unwrap().unwrap_err().to_string(), expected);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_lets_sigint_end_the_programs_that_it_runs() {
+        // SAFETY: as in the test above
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        let input = json!({"command": "echo $(sh -c 'kill -INT $$'; echo $?)"});
+        let (config, cancelled) = (Config::default(), Arc::default());
+
+        let output = execute_bash(&input, &config, &cancelled, Path::new(".")).await;
+
+        assert_eq!(output.unwrap(), "exit_code=0\n130");
     }
 
     #[cfg(unix)]
