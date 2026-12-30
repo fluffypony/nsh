@@ -131,8 +131,7 @@ pub(super) async fn handle_update_command() -> anyhow::Result<()> {
         serde_json::to_string_pretty(&pending_info)?.as_bytes(),
     )?;
 
-    apply_pending_update(false);
-    super::daemon_runtime::signal_daemon_restart();
+    apply_pending_update()?;
     eprintln!("nsh: update applied, daemon will restart gracefully");
     Ok(())
 }
@@ -260,73 +259,71 @@ fn sha256_file(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub(super) fn apply_pending_update(_reexec: bool) {
-    let result = (|| -> anyhow::Result<()> {
-        let pending_path = crate::config::Config::nsh_dir().join("update_pending");
-        if !pending_path.exists() {
-            return Ok(());
-        }
-        let content = std::fs::read_to_string(&pending_path)?;
-        let info: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(value) => value,
-            Err(_) => {
-                let _ = std::fs::remove_file(&pending_path);
-                anyhow::bail!("corrupt update_pending file, removed");
-            }
-        };
-
-        let version = info["version"].as_str().unwrap_or("");
-        let staged_path_str = info["staged_path"].as_str().unwrap_or("");
-        let expected_sha = info["sha256"].as_str().unwrap_or("");
-
-        let staged_path = std::path::PathBuf::from(staged_path_str);
-        if !staged_path.exists() {
+pub(super) fn apply_pending_update() -> anyhow::Result<()> {
+    let pending_path = crate::config::Config::nsh_dir().join("update_pending");
+    if !pending_path.exists() {
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(&pending_path)?;
+    let info: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(value) => value,
+        Err(_) => {
             let _ = std::fs::remove_file(&pending_path);
-            return Ok(());
+            anyhow::bail!("corrupt update_pending file, removed");
         }
+    };
 
-        if expected_sha.is_empty() {
-            let _ = std::fs::remove_file(&pending_path);
-            anyhow::bail!("update_pending missing sha256");
-        }
-        let actual_sha = sha256_file(&staged_path)?;
-        if actual_sha != expected_sha {
-            let _ = std::fs::remove_file(&pending_path);
-            let _ = std::fs::remove_file(&staged_path);
-            anyhow::bail!("staged binary SHA mismatch");
-        }
+    let version = info["version"].as_str().unwrap_or("");
+    let staged_path_str = info["staged_path"].as_str().unwrap_or("");
+    let expected_sha = info["sha256"].as_str().unwrap_or("");
 
-        let core_dir = crate::config::Config::nsh_dir().join("bin");
-        std::fs::create_dir_all(&core_dir)?;
-        let core_path = core_dir.join("nsh-core");
-        let tmp_path = core_dir.join("nsh-core.tmp");
-        std::fs::copy(&staged_path, &tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::rename(&tmp_path, &core_path)?;
+    let staged_path = std::path::PathBuf::from(staged_path_str);
+    if !staged_path.exists() {
+        let _ = std::fs::remove_file(&pending_path);
+        return Ok(());
+    }
 
+    if expected_sha.is_empty() {
+        let _ = std::fs::remove_file(&pending_path);
+        anyhow::bail!("update_pending missing sha256");
+    }
+    let actual_sha = sha256_file(&staged_path)?;
+    if actual_sha != expected_sha {
         let _ = std::fs::remove_file(&pending_path);
         let _ = std::fs::remove_file(&staged_path);
-
-        eprintln!("nsh: updated to v{version}");
-
-        let notice_path = crate::config::Config::nsh_dir().join("update_notice");
-        let _ = std::fs::write(
-            &notice_path,
-            format!(
-                "v{version} installed — queries active immediately, shell hooks refresh on next terminal"
-            ),
-        );
-
-        super::daemon_runtime::signal_daemon_restart();
-        Ok(())
-    })();
-    if let Err(error) = result {
-        tracing::debug!("apply_pending_update failed: {error}");
+        anyhow::bail!("staged binary SHA mismatch");
     }
+
+    let core_dir = crate::config::Config::nsh_dir().join("bin");
+    std::fs::create_dir_all(&core_dir)?;
+    let core_path = core_dir.join(format!("nsh-core{}", std::env::consts::EXE_SUFFIX));
+    let tmp_path = core_dir.join("nsh-core.tmp");
+    std::fs::copy(&staged_path, &tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // Windows does not let a program overwrite itself, but it can be renamed.
+    #[cfg(windows)]
+    let _ = std::fs::rename(&core_path, core_dir.join("nsh-core.old"));
+    std::fs::rename(&tmp_path, &core_path)?;
+
+    let _ = std::fs::remove_file(&pending_path);
+    let _ = std::fs::remove_file(&staged_path);
+
+    eprintln!("nsh: updated to v{version}");
+
+    let notice_path = crate::config::Config::nsh_dir().join("update_notice");
+    let _ = std::fs::write(
+        &notice_path,
+        format!(
+            "v{version} installed — queries active immediately, shell hooks refresh on next terminal"
+        ),
+    );
+
+    super::daemon_runtime::signal_daemon_restart();
+    Ok(())
 }
 
 fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
@@ -410,6 +407,37 @@ mod tests {
     #[test]
     fn find_latest_for_target_empty_records() {
         assert!(find_latest_for_target(&[], "any-target").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn apply_pending_update_installs_or_says_why_not() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        let nsh_dir = home.path().join(".nsh");
+        std::fs::create_dir_all(&nsh_dir).unwrap();
+        let staged = nsh_dir.join("staged");
+        let core = nsh_dir.join("bin/nsh-core");
+        let stage = |sha: &str| {
+            std::fs::write(&staged, "new core").unwrap();
+            let info =
+                serde_json::json!({"version": "9.9.9", "staged_path": staged, "sha256": sha});
+            std::fs::write(nsh_dir.join("update_pending"), info.to_string()).unwrap();
+        };
+
+        apply_pending_update().unwrap(); // nothing staged
+
+        stage("0000");
+        let err = apply_pending_update().unwrap_err().to_string();
+        assert!(err.contains("SHA mismatch"), "{err}");
+        assert!(!core.exists() && !staged.exists());
+
+        std::fs::write(&staged, "new core").unwrap();
+        stage(&sha256_file(&staged).unwrap());
+        apply_pending_update().unwrap();
+        assert_eq!(std::fs::read_to_string(&core).unwrap(), "new core");
+        assert!(!nsh_dir.join("update_pending").exists());
     }
 
     #[test]

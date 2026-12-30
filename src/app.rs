@@ -87,7 +87,9 @@ pub fn main_inner() -> anyhow::Result<()> {
         return handle_cli_proxy_action(action);
     }
 
-    apply_pending_update(false);
+    if let Err(error) = apply_pending_update() {
+        tracing::debug!("apply_pending_update failed: {error}");
+    }
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
