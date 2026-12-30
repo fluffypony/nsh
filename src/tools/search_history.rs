@@ -112,7 +112,7 @@ fn execute(
         };
 
         if !entity_matches.is_empty() {
-            let summary = summarize_entity_matches(&entity_matches, &intent, limit);
+            let summary = summarize_entity_matches(&entity_matches, &intent, limit, config);
             if !summary.is_empty() {
                 return Ok(crate::redact::redact_secrets(&summary, &config.redaction));
             }
@@ -249,6 +249,7 @@ fn summarize_entity_matches(
     matches: &[crate::db::CommandEntityMatch],
     intent: &EntitySearchIntent,
     limit: usize,
+    config: &Config,
 ) -> String {
     if matches.is_empty() {
         return String::new();
@@ -256,12 +257,14 @@ fn summarize_entity_matches(
 
     if intent.latest_only {
         let m = &matches[0];
+        // The first part of a secret does not match the redaction patterns.
+        let command = crate::redact::redact_secrets(&m.command, &config.redaction);
         return format!(
             "Most recent matching target:\n- [{}] {} (via {})\n  command: {}\n",
             m.started_at,
             m.entity,
             m.executable,
-            crate::util::truncate(&m.command, 200)
+            crate::util::truncate(&command, 200)
         );
     }
 
@@ -821,6 +824,30 @@ mod tests {
         let result = execute(&db, &input, &config, "test_sess").unwrap();
         assert!(result.contains("$ mysql"), "{result}");
         assert!(!result.contains("hunter2"), "{result}");
+        assert!(!result.contains("ghp_"), "{result}");
+    }
+
+    #[test]
+    fn test_latest_target_redacts_a_secret_that_is_cut() {
+        let db = test_db();
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        db.insert_command(
+            "test_sess",
+            &format!("ssh web1.example.org echo {} {token}", "x".repeat(150)),
+            "/project",
+            Some(0),
+            "2025-06-01T00:00:00Z",
+            None,
+            None,
+            "",
+            "",
+            0,
+        )
+        .unwrap();
+        let config = Config::default();
+        let input = serde_json::json!({"command": "ssh", "latest_only": true});
+        let result = execute(&db, &input, &config, "test_sess").unwrap();
+        assert!(result.contains("command: ssh web1.example.org"), "{result}");
         assert!(!result.contains("ghp_"), "{result}");
     }
 
