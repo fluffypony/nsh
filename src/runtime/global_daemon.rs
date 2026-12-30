@@ -674,11 +674,14 @@ fn update_sidecar() {
     }
 }
 
-/// How long the daemon runs without local clients. Remote access keeps it up,
-/// because nothing on this machine would start it again for a remote device.
-fn idle_limit(config: &crate::config::Config) -> Option<Duration> {
-    let remote = cfg!(feature = "remote") && config.remote.enabled;
-    (!remote).then_some(Duration::from_secs(300))
+/// How long the daemon runs without local clients.
+const IDLE_LIMIT: Duration = Duration::from_secs(300);
+
+/// Remote access keeps an idle daemon up, because nothing on this machine would start
+/// it again for a remote device. The user can switch it off while the daemon runs.
+fn remote_access_is_on() -> bool {
+    cfg!(feature = "remote")
+        && crate::config::Config::load().is_ok_and(|config| config.remote.enabled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -691,7 +694,8 @@ fn run_global_accept_loop(
     last_activity: Arc<Mutex<Instant>>,
     restart_pending: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
-    idle_limit: Option<Duration>,
+    idle_limit: Duration,
+    serves_remote: bool,
     state_bus: Arc<crate::runtime::state_bus::StateBus>,
 ) -> anyhow::Result<()> {
     const MAX_GLOBAL_CONNS: usize = 32;
@@ -734,7 +738,10 @@ fn run_global_accept_loop(
             }
             Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let idle = last_activity.lock().unwrap().elapsed();
-                if idle_limit.is_some_and(|limit| idle > limit) {
+                if idle > idle_limit && serves_remote && remote_access_is_on() {
+                    // Look again after another idle time.
+                    *last_activity.lock().unwrap() = Instant::now();
+                } else if idle > idle_limit {
                     tracing::info!("nshd: idle timeout, shutting down");
                     log_daemon("server.lifecycle", "idle timeout reached; shutting down");
                     break;
@@ -945,7 +952,8 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Arc::clone(&last_activity),
         Arc::clone(&restart_pending),
         Arc::clone(&stop_requested),
-        idle_limit(&config),
+        IDLE_LIMIT,
+        config.remote.enabled,
         Arc::clone(&state_bus),
     )?;
 
@@ -2499,7 +2507,7 @@ pub(crate) mod tests_lifecycle {
         }
     }
 
-    fn start_accept_loop(idle_limit: Option<Duration>) -> RunningLoop {
+    fn start_accept_loop(idle_limit: Duration) -> RunningLoop {
         let (_, listener) = bind_global_listener().expect("bind");
         let active_conns = Arc::new(AtomicUsize::new(0));
         let restart_pending = Arc::new(AtomicBool::new(false));
@@ -2520,6 +2528,7 @@ pub(crate) mod tests_lifecycle {
                 restart,
                 stop,
                 idle_limit,
+                true,
                 Arc::default(),
             )
             .expect("accept loop");
@@ -2614,7 +2623,7 @@ pub(crate) mod tests_lifecycle {
     #[serial]
     fn restart_goes_ahead_although_a_connection_stays_open() {
         let _home = temp_home();
-        let running = start_accept_loop(None);
+        let running = start_accept_loop(IDLE_LIMIT);
         let _open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
             running.active_conns.load(Ordering::Relaxed) == 1
@@ -2639,7 +2648,7 @@ pub(crate) mod tests_lifecycle {
         let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
         std::fs::write(&marker, "").unwrap();
 
-        let running = start_accept_loop(None);
+        let running = start_accept_loop(IDLE_LIMIT);
 
         assert!(running.ended.recv_timeout(Duration::from_secs(10)).is_ok());
         assert!(running.restart_pending.load(Ordering::Relaxed));
@@ -2663,17 +2672,16 @@ pub(crate) mod tests_lifecycle {
 
     #[test]
     #[serial]
-    fn remote_access_keeps_an_idle_daemon_running() {
+    fn remote_access_keeps_an_idle_daemon_running_until_it_is_switched_off() {
         let _home = temp_home();
-        let mut config = crate::config::Config::default();
-        assert!(idle_limit(&config).is_some());
-        config.remote.enabled = true;
-        assert_eq!(idle_limit(&config), None);
+        let config = crate::config::Config::path();
+        std::fs::write(&config, "[remote]\nenabled = true\n").unwrap();
 
-        let running = start_accept_loop(Some(Duration::from_millis(200)));
+        let running = start_accept_loop(Duration::from_millis(200));
+        assert!(running.ended.recv_timeout(Duration::from_millis(800)).is_err());
+
+        std::fs::write(&config, "[remote]\nenabled = false\n").unwrap();
         assert!(running.ended.recv_timeout(Duration::from_secs(5)).is_ok());
-        let running = start_accept_loop(None);
-        assert!(running.ended.recv_timeout(Duration::from_millis(600)).is_err());
     }
 
     fn failed_command(command: &str) -> DaemonRequest {
