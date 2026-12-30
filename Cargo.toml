@@ -47,7 +47,7 @@ rusqlite = { version = "0.39", features = ["bundled", "modern_sqlite", "function
 
 # Terminal
 crossterm = "0.29"
-rustyline = { version = "19", default-features = false, features = ["buffer-redux"] }
+rustyline = { version = "18", default-features = false, features = ["buffer-redux"] }
 
 # Config
 dirs = "6"
