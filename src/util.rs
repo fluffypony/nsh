@@ -9,6 +9,66 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// How much text beyond a cut is redacted with the rest, because no pattern knows half a secret.
+pub const REDACTION_MARGIN: usize = 4096;
+
+/// How many characters stay of the start and of the end of a text that is longer than `limit`.
+/// Most of them are at the end, because programs report their errors there.
+pub fn shares(limit: usize) -> (usize, usize) {
+    (limit / 4, limit - limit / 4)
+}
+
+/// The start and the end of `text` if it has more than `limit` characters.
+pub fn keep_ends(text: &str, limit: usize) -> String {
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_string();
+    }
+    let (start, rest) = split_at_char(text, shares(limit).0);
+    with_gap(start, total - limit, split_at_char(rest, total - limit).1)
+}
+
+/// Like [`keep_ends`], but redacts first, so that no half of a secret stays at the cut. Of a very
+/// long text only the parts that stay are redacted, because the whole takes too much time.
+///
+/// Such a text may come without its middle: `total` is the number of characters that it had.
+pub fn redact_and_keep_ends_of(
+    text: &str,
+    total: usize,
+    limit: usize,
+    redaction: &crate::config::RedactionConfig,
+) -> String {
+    if total <= limit + 2 * REDACTION_MARGIN {
+        return keep_ends(&crate::redact::redact_secrets(text, redaction), limit);
+    }
+    let (first, last) = shares(limit);
+    let (start, _) = split_at_char(text, first + REDACTION_MARGIN);
+    let (_, end) = split_at_char(text, text.chars().count() - last - REDACTION_MARGIN);
+    let start = crate::redact::redact_secrets(start, redaction);
+    let end = crate::redact::redact_secrets(end, redaction);
+    // Half a secret can stand at the outer edge of each part, so the line that is cut there goes
+    let (inner, margin) =
+        split_at_char(&start, start.chars().count().saturating_sub(REDACTION_MARGIN));
+    let start = &start[..inner.len() + margin.rfind('\n').unwrap_or(0)];
+    let (margin, _) = split_at_char(&end, REDACTION_MARGIN);
+    let end = &end[margin.find('\n').map_or(margin.len(), |at| at + 1)..];
+    with_gap(
+        split_at_char(start, first).0,
+        total - limit,
+        split_at_char(end, end.chars().count().saturating_sub(last)).1,
+    )
+}
+
+fn with_gap(start: &str, left_out: usize, end: &str) -> String {
+    format!("{start}\n[... {left_out} characters left out ...]\n{end}")
+}
+
+/// `text` up to its character number `count`, and the rest.
+fn split_at_char(text: &str, count: usize) -> (&str, &str) {
+    let at = text.char_indices().nth(count).map_or(text.len(), |(at, _)| at);
+    text.split_at(at)
+}
+
 pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -209,6 +269,54 @@ mod tests {
     fn text_of_the_model_does_not_control_the_terminal() {
         let text = "a\u{1b}]52;c;eA==\u{7}b\r\n\tc\u{9b}8md 👨\u{200d}👩 é";
         assert_eq!(without_controls(text), "a]52;c;eA==b\n\tc8md 👨\u{200d}👩 é");
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_start_and_more_of_its_end() {
+        assert_eq!(keep_ends("日本123456", 8), "日本123456");
+        assert_eq!(
+            keep_ends("日本123456789é", 8),
+            "日本\n[... 4 characters left out ...]\n56789é"
+        );
+    }
+
+    #[test]
+    fn a_secret_at_a_cut_is_not_left_in_part() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        // Redaction makes this line much shorter
+        let long_line = format!("Bearer eyJ{0}.{0}.{0}\n", "x".repeat(300));
+        let limit = 1000;
+        let (first, last) = shares(limit);
+        for (filler, secret) in [(". ", token.clone()), (&long_line, format!("\n{token}\n"))] {
+            for total in [2_000, 9_000, 100_000] {
+                let cuts = [
+                    first,
+                    first + REDACTION_MARGIN,
+                    total - last,
+                    total.saturating_sub(last + REDACTION_MARGIN),
+                ];
+                for at in cuts.into_iter().flat_map(|cut| [cut.max(30) - 30, cut.max(10) - 10]) {
+                    if at + secret.len() > total {
+                        continue;
+                    }
+                    let mut text = filler.repeat(total / filler.len() + 1)[..total].to_string();
+                    text.replace_range(at..at + secret.len(), &secret);
+                    let short = redact_and_keep_ends_of(&text, total, limit, &Default::default());
+                    assert!(!short.contains("ghp_") && !short.contains("5F6"), "{total} {at}: {short}");
+                    assert!(short.chars().count() < limit + 60, "{total} {at}: {short}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_stays_if_most_of_a_long_text_is_secret() {
+        let line = |number| format!("{number} Bearer eyJ{0}.{0}.{0}\n", "x".repeat(300));
+        let text: String = (0..100).map(line).collect();
+        let count = text.chars().count();
+        let short = redact_and_keep_ends_of(&text, count, 8000, &Default::default());
+        assert!(short.starts_with("0 [REDACTED]\n1 [REDACTED]\n"), "{short}");
+        assert!(short.ends_with("\n97 [REDACTED]\n98 [REDACTED]\n99 [REDACTED]\n"), "{short}");
     }
 
     #[test]

@@ -1,4 +1,8 @@
 use crate::json_display::emit;
+use std::io::Read;
+
+/// How much of a piped text the model gets.
+const MAX_PIPED_CHARS: usize = 32_000;
 
 pub(super) async fn handle_query_command(
     words: Vec<String>,
@@ -56,19 +60,21 @@ async fn run_query(
     let mut query_text = words.join(" ");
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
-        use std::io::Read;
-
-        let max_pipe_bytes: u64 = 33000;
-        let mut piped = Vec::new();
-        std::io::stdin()
-            .take(max_pipe_bytes)
-            .read_to_end(&mut piped)?;
+        let (piped, total) = read_piped(std::io::stdin())?;
+        if total > MAX_PIPED_CHARS {
+            let (first, last) = crate::util::shares(MAX_PIPED_CHARS);
+            eprintln!(
+                "nsh: the piped text has {total} characters; the model gets the first {first} and the last {last}"
+            );
+        }
         if !piped.is_empty() {
-            // The limit can cut a character, and not every file is UTF-8.
-            let text = String::from_utf8_lossy(&piped);
-            let text = crate::redact::redact_secrets(&text, &config.redaction);
-            let truncated = crate::util::truncate(&text, 32000);
-            query_text = crate::util::with_piped_input(&truncated, &query_text);
+            let piped = crate::util::redact_and_keep_ends_of(
+                &piped,
+                total,
+                MAX_PIPED_CHARS,
+                &config.redaction,
+            );
+            query_text = crate::util::with_piped_input(&piped, &query_text);
         }
     }
 
@@ -105,4 +111,58 @@ async fn run_query(
         },
     )
     .await
+}
+
+/// Reads `input` to its end, so that the program that writes it is not stopped. Returns the text
+/// and its number of characters. A long text comes without its middle, because it can be endless.
+fn read_piped(mut input: impl Read) -> std::io::Result<(String, usize)> {
+    // `redact_and_keep_ends_of` needs so much of each end, and a character has up to four bytes
+    const KEEP: usize = 4 * (MAX_PIPED_CHARS + crate::util::REDACTION_MARGIN);
+    let mut kept = Vec::new();
+    let mut total = 0;
+    loop {
+        let before = kept.len();
+        if input.by_ref().take(KEEP as u64).read_to_end(&mut kept)? == 0 {
+            break;
+        }
+        // All bytes but the second to fourth of a character
+        total += kept[before..].iter().filter(|&byte| byte & 0xC0 != 0x80).count();
+        if kept.len() > 2 * KEEP {
+            kept.drain(KEEP..kept.len() - KEEP);
+        }
+    }
+    // The gap can split a character, and not every text is UTF-8
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    let total = total.max(text.chars().count());
+    Ok((text, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_piped_text_is_read_to_its_end() {
+        // The "x" makes every cut fall into a character
+        let text = format!("x{}\nFATAL out of memory", "日".repeat(200_000));
+        let (piped, total) = read_piped(text.as_bytes()).unwrap();
+        assert_eq!(total, text.chars().count());
+        assert!(piped.len() < text.len(), "the whole text is in memory");
+
+        let redaction = Default::default();
+        let sent =
+            crate::util::redact_and_keep_ends_of(&piped, total, MAX_PIPED_CHARS, &redaction);
+        assert!(sent.starts_with("x日日") && sent.ends_with("日\nFATAL out of memory"));
+        assert!(sent.contains("\n[... 168021 characters left out ...]\n"));
+        assert!(!sent.contains(char::REPLACEMENT_CHARACTER));
+    }
+
+    #[test]
+    fn a_short_piped_text_stays_whole() {
+        for bytes in ["".as_bytes(), "é\n".as_bytes(), b"caf\xe9"] {
+            let (piped, total) = read_piped(bytes).unwrap();
+            assert_eq!(piped, String::from_utf8_lossy(bytes));
+            assert_eq!(total, piped.chars().count());
+        }
+    }
 }
