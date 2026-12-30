@@ -40,6 +40,13 @@ const GEMINI_MAIN: &[&str] = &["gemini-3.5-flash-lite", "gemini-3-flash-preview"
 const GEMINI_FAST: &[&str] = &["gemini-3.5-flash-lite"];
 const GEMINI_CODING: &[&str] = &["gemini-3.1-pro-preview", "gemini-3-flash-preview"];
 
+// Subscriptions go through CLIProxyAPI, which knows only some ids of the vendor's API: no
+// aliases such as claude-haiku-4-5, and for OpenAI the models that Codex offers.
+const CLAUDE_SUB_FAST: &[&str] = &["claude-haiku-4-5-20251001"];
+const CODEX_SUB_MAIN: &[&str] = &["gpt-6.2-sol", "gpt-6-luna"];
+const CODEX_SUB_FAST: &[&str] = &["gpt-6-luna"];
+const GEMINI_SUB_MAIN: &[&str] = &["gemini-3-flash-preview"];
+
 const OPENROUTER_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
     default_model: "google/gemini-3-flash-preview",
     main: OPENROUTER_MAIN,
@@ -68,6 +75,25 @@ const GEMINI_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
     coding: GEMINI_CODING,
 };
 
+const CLAUDE_SUB_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
+    fast: CLAUDE_SUB_FAST,
+    ..ANTHROPIC_DEFAULTS
+};
+
+const CODEX_SUB_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
+    default_model: "gpt-6.2-sol",
+    main: CODEX_SUB_MAIN,
+    fast: CODEX_SUB_FAST,
+    coding: CODEX_SUB_MAIN,
+};
+
+const GEMINI_SUB_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
+    default_model: "gemini-3-flash-preview",
+    main: GEMINI_SUB_MAIN,
+    fast: GEMINI_SUB_MAIN,
+    coding: GEMINI_CODING,
+};
+
 /// Models for a provider nsh ships defaults for, or `None` for any other.
 pub fn builtin_provider_models(provider: &str) -> Option<ProviderModelDefaults> {
     match provider {
@@ -75,6 +101,9 @@ pub fn builtin_provider_models(provider: &str) -> Option<ProviderModelDefaults> 
         "anthropic" => Some(ANTHROPIC_DEFAULTS),
         "openai" => Some(OPENAI_DEFAULTS),
         "gemini" => Some(GEMINI_DEFAULTS),
+        "claude_sub" => Some(CLAUDE_SUB_DEFAULTS),
+        "codex_sub" => Some(CODEX_SUB_DEFAULTS),
+        "gemini_sub" => Some(GEMINI_SUB_DEFAULTS),
         _ => None,
     }
 }
@@ -96,6 +125,21 @@ mod tests {
         for provider in ["openrouter", "anthropic", "openai", "gemini"] {
             let defaults = provider_models(provider);
             assert_eq!(defaults.main.first(), Some(&defaults.default_model));
+        }
+    }
+
+    #[test]
+    fn a_subscription_gets_the_models_of_its_vendor() {
+        for (provider, vendor) in [
+            ("claude_sub", "claude-"),
+            ("codex_sub", "gpt-"),
+            ("gemini_sub", "gemini-"),
+        ] {
+            let defaults = provider_models(provider);
+            assert_eq!(defaults.main.first(), Some(&defaults.default_model));
+            for model in [defaults.main, defaults.fast, defaults.coding].concat() {
+                assert!(model.starts_with(vendor), "{provider}: {model}");
+            }
         }
     }
 
