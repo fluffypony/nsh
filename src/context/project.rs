@@ -1,8 +1,8 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::Config;
 use super::{CwdListingEntry, FileEntry, GitCommit, ProjectInfo};
-use super::system_info::format_size;
+use super::system_info::{format_size, output_with_timeout};
 
 pub(crate) fn detect_project_info(cwd: &str, config: &Config) -> ProjectInfo {
     let project_type = detect_project_type(cwd);
@@ -106,41 +106,12 @@ pub(crate) fn check_project_markers(dir: &std::path::Path, types: &mut Vec<&'sta
 }
 
 pub(crate) fn run_git_with_timeout(args: &[&str], cwd: &str) -> Option<String> {
-    let mut child = std::process::Command::new("git")
-        .args(args)
+    let mut git = std::process::Command::new("git");
+    git.args(args)
         .current_dir(cwd)
         // Killed at the time limit, `git status` would leave its index lock behind
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let timeout = Duration::from_secs(2);
-    let args_display = args.join(" ");
-    let start = Instant::now();
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                let output = child.wait_with_output().ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                return Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    tracing::warn!("git command timed out: git {args_display}");
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return None,
-        }
-    }
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    output_with_timeout(&mut git, Duration::from_secs(2))
 }
 
 pub(crate) fn detect_git_info(

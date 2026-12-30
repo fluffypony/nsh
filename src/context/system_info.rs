@@ -412,25 +412,42 @@ pub(crate) fn detect_hostname() -> String {
 }
 
 fn run_command_with_timeout(command: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = std::process::Command::new(command)
-        .args(args)
+    output_with_timeout(std::process::Command::new(command).args(args), timeout)
+}
+
+/// Runs a command and returns what it printed, or None if it fails or is out of time.
+/// A thread reads while we wait, because a command stops once its pipe is full.
+pub(crate) fn output_with_timeout(
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut output);
+        let _ = sender.send(output);
+    });
     let start = Instant::now();
 
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait_with_output().ok()?;
-                if !output.status.success() {
+            Ok(Some(status)) => {
+                if !status.success() {
                     return None;
                 }
-                return Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
+                let time_left = timeout.saturating_sub(start.elapsed());
+                let output = receiver.recv_timeout(time_left).ok()?;
+                return Some(String::from_utf8_lossy(&output).trim().to_string());
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
+                    tracing::warn!("command timed out: {command:?}");
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;

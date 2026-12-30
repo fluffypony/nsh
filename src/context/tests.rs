@@ -1026,6 +1026,23 @@ fn test_detect_git_info_leaves_the_index_alone() {
     assert!(std::fs::read(&index).unwrap() == before, "the index was rewritten");
 }
 
+#[test]
+fn test_run_git_with_timeout_returns_more_than_a_pipe_holds() {
+    let output = run_git_with_timeout(
+        &["-c", "alias.big=!yes | head -c 200000", "big"],
+        "/tmp",
+    );
+    assert_eq!(output.map(|text| text.len()), Some(199_999));
+}
+
+#[test]
+fn test_run_git_with_timeout_gives_up_after_two_seconds() {
+    let start = Instant::now();
+    let output = run_git_with_timeout(&["-c", "alias.slow=!sleep 6", "slow"], "/tmp");
+    assert_eq!(output, None);
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
 // --- gather_custom_instructions with project instructions ---
 
 #[test]
