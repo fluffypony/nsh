@@ -1,48 +1,40 @@
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::provider::{ChatRequest, ContentBlock, LlmProvider, StreamEvent, ToolChoice};
+use crate::provider::{
+    ChatRequest, ContentBlock, LlmProvider, ProviderError, StreamEvent, ToolChoice, error_status,
+};
 
 pub fn is_retryable_error(e: &anyhow::Error) -> bool {
+    if let Some(status) = error_status(e) {
+        return status == 429 || status >= 500;
+    }
     let msg = e.to_string();
-    msg.contains("429")
-        || msg.contains("Too Many Requests")
-        || msg.contains("500")
-        || msg.contains("502")
-        || msg.contains("503")
-        || msg.contains("504")
-        || msg.contains("Internal Server Error")
-        || msg.contains("Bad Gateway")
-        || msg.contains("Service Unavailable")
-        || msg.contains("Gateway Timeout")
-        || msg.contains("timeout")
-        || msg.contains("timed out")
+    msg.contains("timeout") || msg.contains("timed out")
 }
 
-fn push_chain_failure(
-    failures: &mut Vec<String>,
-    model: &str,
-    attempt: usize,
-    error: &anyhow::Error,
-) {
-    failures.push(format!("{model} attempt {}: {error}", attempt + 1));
-}
-
-fn exhausted_chain_error(chain: &[String], failures: Vec<String>) -> anyhow::Error {
+fn exhausted_chain_error(
+    chain: &[String],
+    failures: Vec<(String, anyhow::Error)>,
+) -> anyhow::Error {
     let attempted_models = if chain.is_empty() {
         "no models configured".to_string()
     } else {
         format!("attempted models: {}", chain.join(", "))
     };
 
-    if failures.is_empty() {
-        anyhow::anyhow!("All models in chain exhausted ({attempted_models})")
-    } else {
-        anyhow::anyhow!(
-            "All models in chain exhausted ({attempted_models}). Failures: {}",
-            failures.join(" | ")
-        )
+    let mut message = format!("All models in chain exhausted ({attempted_models})");
+    if !failures.is_empty() {
+        let failures: Vec<_> = failures.iter().map(|(at, e)| format!("{at}: {e}")).collect();
+        message += &format!(". Failures: {}", failures.join(" | "));
     }
+    // One failure that can pass makes the whole request worth another try.
+    let deciding = failures
+        .iter()
+        .find(|(_, e)| is_retryable_error(e))
+        .or(failures.last());
+    let status = deciding.and_then(|(_, e)| error_status(e));
+    ProviderError { status, message }.into()
 }
 
 pub async fn stream_with_complete_fallback(
@@ -105,21 +97,21 @@ pub async fn call_chain_with_fallback_think(
             match stream_with_complete_fallback(provider, req.clone()).await {
                 Ok(rx) => return Ok((rx, model.clone())),
                 Err(e) if is_retryable_error(&e) && attempt == 0 => {
-                    push_chain_failure(&mut failures, model, attempt, &e);
                     tracing::warn!("Model {model} attempt {}: {e}, retrying...", attempt + 1);
+                    failures.push((format!("{model} attempt {}", attempt + 1), e));
                     tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
                     continue;
                 }
                 Err(e) if i < chain.len() - 1 => {
-                    push_chain_failure(&mut failures, model, attempt, &e);
                     tracing::warn!(
                         "Model {model} failed: {e}, falling back to {}",
                         chain[i + 1]
                     );
+                    failures.push((format!("{model} attempt {}", attempt + 1), e));
                     break;
                 }
                 Err(e) => {
-                    push_chain_failure(&mut failures, model, attempt, &e);
+                    failures.push((format!("{model} attempt {}", attempt + 1), e));
                     return Err(exhausted_chain_error(chain, failures));
                 }
             }
@@ -318,36 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn retryable_429() {
-        let e = anyhow::anyhow!("HTTP 429 Too Many Requests");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_500() {
-        let e = anyhow::anyhow!("500 Internal Server Error");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_502() {
-        let e = anyhow::anyhow!("502 Bad Gateway");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_503() {
-        let e = anyhow::anyhow!("503 Service Unavailable");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_504() {
-        let e = anyhow::anyhow!("504 Gateway Timeout");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
     fn retryable_timeout() {
         let e = anyhow::anyhow!("connection timed out");
         assert!(is_retryable_error(&e));
@@ -357,30 +319,6 @@ mod tests {
     fn retryable_timeout_keyword() {
         let e = anyhow::anyhow!("request timeout reached");
         assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn not_retryable_400() {
-        let e = anyhow::anyhow!("400 Bad Request: invalid model");
-        assert!(!is_retryable_error(&e));
-    }
-
-    #[test]
-    fn not_retryable_401() {
-        let e = anyhow::anyhow!("401 Unauthorized");
-        assert!(!is_retryable_error(&e));
-    }
-
-    #[test]
-    fn not_retryable_403() {
-        let e = anyhow::anyhow!("403 Forbidden");
-        assert!(!is_retryable_error(&e));
-    }
-
-    #[test]
-    fn not_retryable_404() {
-        let e = anyhow::anyhow!("404 Not Found");
-        assert!(!is_retryable_error(&e));
     }
 
     #[test]
@@ -460,11 +398,11 @@ mod tests {
         let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cc = call_count.clone();
         let provider = MockProvider {
-            complete_result: Arc::new(|| Err(anyhow::anyhow!("503 Service Unavailable"))),
+            complete_result: Arc::new(|| Err(http_error(503))),
             stream_result: Arc::new(move || {
                 let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if n == 0 {
-                    Err(anyhow::anyhow!("503 Service Unavailable"))
+                    Err(http_error(503))
                 } else {
                     let (tx, rx) = mpsc::channel(8);
                     tokio::spawn(async move {
@@ -483,36 +421,6 @@ mod tests {
         assert_eq!(model, "model-a");
         let first = rx.recv().await.unwrap();
         assert!(matches!(first, StreamEvent::TextDelta(t) if t == "ok"));
-    }
-
-    #[test]
-    fn retryable_internal_server_error() {
-        let e = anyhow::anyhow!("Internal Server Error");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_bad_gateway() {
-        let e = anyhow::anyhow!("Bad Gateway");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_service_unavailable() {
-        let e = anyhow::anyhow!("Service Unavailable");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_gateway_timeout() {
-        let e = anyhow::anyhow!("Gateway Timeout");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn retryable_too_many_requests_phrase() {
-        let e = anyhow::anyhow!("Too Many Requests");
-        assert!(is_retryable_error(&e));
     }
 
     #[tokio::test]
@@ -650,12 +558,12 @@ mod tests {
         let provider = MockProvider {
             complete_result: Arc::new(move || {
                 cc2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(anyhow::anyhow!("429 Too Many Requests"))
+                Err(http_error(429))
             }),
             stream_result: Arc::new(move || {
                 let n = sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if n == 0 {
-                    Err(anyhow::anyhow!("429 Too Many Requests"))
+                    Err(http_error(429))
                 } else {
                     let (tx, rx) = mpsc::channel(8);
                     tokio::spawn(async move {
@@ -732,11 +640,11 @@ mod tests {
         let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cc = call_count.clone();
         let provider = MockProvider {
-            complete_result: Arc::new(|| Err(anyhow::anyhow!("429 Too Many Requests"))),
+            complete_result: Arc::new(|| Err(http_error(429))),
             stream_result: Arc::new(move || {
                 let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if n < 2 {
-                    Err(anyhow::anyhow!("429 Too Many Requests"))
+                    Err(http_error(429))
                 } else {
                     let (tx, rx) = mpsc::channel(8);
                     tokio::spawn(async move {
@@ -829,30 +737,6 @@ mod tests {
         assert!(!is_retryable_error(&e));
     }
 
-    #[test]
-    fn is_retryable_error_bad_gateway() {
-        let e = anyhow::anyhow!("502 Bad Gateway");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn is_retryable_error_gateway_timeout() {
-        let e = anyhow::anyhow!("504 Gateway Timeout");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn is_retryable_error_internal_server_error() {
-        let e = anyhow::anyhow!("500 Internal Server Error");
-        assert!(is_retryable_error(&e));
-    }
-
-    #[test]
-    fn is_retryable_error_service_unavailable() {
-        let e = anyhow::anyhow!("Service Unavailable");
-        assert!(is_retryable_error(&e));
-    }
-
     #[tokio::test]
     async fn stream_with_complete_fallback_complete_also_fails() {
         let provider = MockProvider {
@@ -862,5 +746,76 @@ mod tests {
         let result = stream_with_complete_fallback(&provider, dummy_request()).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("complete broken"));
+    }
+
+    fn http_error(status: u16) -> anyhow::Error {
+        ProviderError {
+            status: Some(status),
+            message: format!("API error {status}"),
+        }
+        .into()
+    }
+
+    #[test]
+    fn the_status_decides_whether_to_retry() {
+        for status in [429, 500, 502, 503, 504, 529] {
+            assert!(is_retryable_error(&http_error(status)), "{status}");
+        }
+        for status in [400, 401, 403, 404] {
+            assert!(!is_retryable_error(&http_error(status)), "{status}");
+        }
+    }
+
+    /// Sends a request through the chain to a server that always gives this answer.
+    async fn ask_failing_server(status: u16, text: &str) -> (anyhow::Error, usize) {
+        use crate::provider::openai_compat::{OpenAICompatProvider, OpenAICompatProviderConfig};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(status).set_body_string(text))
+            .mount(&server)
+            .await;
+        let provider = OpenAICompatProvider::new(OpenAICompatProviderConfig {
+            api_key: zeroize::Zeroizing::new("key".into()),
+            base_url: server.uri(),
+            strip_provider_prefix: false,
+            fallback_model: None,
+            extra_headers: vec![],
+            timeout_seconds: 10,
+            debug_provider_name: "test".into(),
+        })
+        .unwrap();
+        let chain = ["model-a".to_string()];
+        let error = call_chain_with_fallback_think(&provider, dummy_request(), &chain, false)
+            .await
+            .unwrap_err();
+        (error, server.received_requests().await.unwrap().len())
+    }
+
+    #[tokio::test]
+    async fn digits_in_the_text_do_not_make_an_error_retryable() {
+        let (error, requests) =
+            ask_failing_server(400, "maximum context length is 150000 tokens").await;
+        assert!(!is_retryable_error(&error), "{error}");
+        // One with streaming and one without.
+        assert_eq!(requests, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_chain_keeps_the_status() {
+        let (error, requests) = ask_failing_server(500, "boom").await;
+        assert_eq!(error_status(&error), Some(500));
+        assert!(error.to_string().contains("boom"), "{error}");
+        // Both ways again after a pause.
+        assert_eq!(requests, 4);
+    }
+
+    #[test]
+    fn one_passing_failure_makes_the_chain_retryable() {
+        let chain = ["a".to_string(), "b".to_string()];
+        let failures = [("a attempt 1", 429), ("b attempt 1", 404)]
+            .map(|(at, status)| (at.to_string(), http_error(status)));
+        let error = exhausted_chain_error(&chain, failures.into());
+        assert_eq!(error_status(&error), Some(429));
     }
 }

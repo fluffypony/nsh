@@ -119,6 +119,16 @@ impl AnthropicProvider {
     }
 }
 
+async fn error_response(response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    ProviderError {
+        status: Some(status.as_u16()),
+        message: format!("Anthropic API error ({status}): {text}"),
+    }
+    .into()
+}
+
 #[async_trait::async_trait]
 impl LlmProvider for AnthropicProvider {
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<Message> {
@@ -138,10 +148,8 @@ impl LlmProvider for AnthropicProvider {
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Anthropic API error ({status}): {text}");
+        if !resp.status().is_success() {
+            return Err(error_response(resp).await);
         }
         let json: serde_json::Value = resp.json().await?;
         let mut content = Vec::new();
@@ -191,10 +199,8 @@ impl LlmProvider for AnthropicProvider {
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Anthropic API error ({status}): {text}");
+        if !resp.status().is_success() {
+            return Err(error_response(resp).await);
         }
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);

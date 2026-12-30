@@ -204,7 +204,11 @@ impl OpenAICompatProvider {
                 &format!("status={status}\n{text}"),
             );
         }
-        anyhow::anyhow!("API error ({label} {status}): {text}")
+        ProviderError {
+            status: Some(status.as_u16()),
+            message: format!("API error ({label} {status}): {text}"),
+        }
+        .into()
     }
 
     async fn send_transport_request(

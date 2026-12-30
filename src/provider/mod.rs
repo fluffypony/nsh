@@ -109,6 +109,25 @@ pub struct Usage {
     pub output_tokens: u32,
 }
 
+/// What went wrong at the provider, with the HTTP status if it sent one.
+#[derive(Debug, Clone)]
+pub struct ProviderError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+pub fn error_status(error: &anyhow::Error) -> Option<u16> {
+    error.downcast_ref::<ProviderError>()?.status
+}
+
 #[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<Message>;
