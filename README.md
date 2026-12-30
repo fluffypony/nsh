@@ -38,10 +38,10 @@ nsh: [searches history] -> [checks brew availability] -> [prefills command]
 Three aliases, each a single character:
 
 - **`? ...`** - standard query
-- **`?? ...`** - reasoning/thinking mode (extended thinking for complex problems)
+- **`?? ...`** - reasoning/thinking mode (more reasoning effort, for models that have that setting)
 - **`?! ...`** - private mode (query and response are not saved to history)
 
-Append `!!` to any query to auto-execute the suggested command without confirmation.
+Append `!!` to a question to autorun the proposed command. Commands assessed as `elevated` (e.g., using `sudo`) will still require confirmation unless `execution.allow_unsafe_autorun = true`. Commands assessed as `dangerous` will always require you to confirm with `yes`.
 
 ### Command prefill
 
@@ -54,7 +54,7 @@ Two alternative modes are available via configuration: `confirm` (approve/reject
 Every query includes context assembled automatically:
 
 - **Terminal scrollback** - recent output from your PTY session, including SSH sessions
-- **Command history** - past commands with exit codes, durations, and AI-generated summaries
+- **Command history** - a record of previous commands, exit codes, durations, and AI summaries (obtained from the fast model by the daemon, in batches of up to three, with commands and output redacted). These are not obtained for incognito mode, ignored directories, or when memory is disabled.
 - **Project detection** - recognizes Rust, Node.js, Python, Go, Ruby, Java, C/C++, Nix, Docker, and Make projects
 - **Git state** - current branch, status, and recent commits
 - **Cross-TTY context** - optionally includes activity from other open terminal sessions
@@ -64,11 +64,11 @@ Every query includes context assembled automatically:
 
 nsh can chain multiple tool calls per query (50 by default, configurable). It investigates before acting - searching history, reading files, running safe commands, querying the web, and asking clarifying questions when needed - then executes and verifies results.
 
-The `pending` flag on command suggestions enables autonomous multi-step sequences. Safe `pending=true` commands auto-execute by default and feed their output back into the same tool loop, so nsh can continue investigating, fixing, and verifying without stopping. If you prefer explicit approval for each intermediate step, set `execution.confirm_intermediate_steps = true`.
+nsh can run commands as part of the process of answering a question, feeding the outputs back to the model to continue. These are marked as `pending`. `pending` commands will be run without confirmation if they are in `tools.run_command_allowlist` (by default, these are read-only commands). In `autorun` mode, `pending` commands assessed as `safe` will be run without confirmation. Otherwise, nsh will ask for confirmation, showing the command to be run. Outside `autorun` mode, `execution.confirm_intermediate_steps = true` can be used to always require confirmation.
 
 ### Coding agent
 
-The `code` tool delegates programming tasks to a working-directory-constrained sub-agent that uses a more capable model. The sub-agent can read and write files, search the codebase with grep and glob, and run shell commands (build, test, lint) to verify its work. It shares the same iteration limit as the main agent (50 by default).
+The `code` tool delegates programming tasks to a working-directory-constrained sub-agent that uses a more capable model. The sub-agent can read and write files, search the codebase with grep and glob, and run shell commands (build, test, lint) to verify its work. It shares the same iteration limit as the main agent (50 by default). nsh will ask for confirmation before launching the coding sub-agent, showing the task. If the sub-agent hits its iteration limit or the model declines to answer, nsh will report an error.
 
 Use it for writing new code, refactoring, fixing bugs, running tests and fixing failures, debugging, or code reviews. The sub-agent gets the same project context and memory as the main agent.
 
@@ -91,7 +91,7 @@ nsh: [launches coding agent] -> [reads existing code] -> [writes changes]
 | `list_directory` | List directory contents with metadata |
 | `glob` | Find files by glob pattern |
 | `web_search` | Search the web via Perplexity Sonar, or via Parallel without an API key |
-| `github` | Fetch READMEs, file trees, or specific files from GitHub repos |
+| `github` | Fetch READMEs, file trees, or specific files from GitHub repos, at the branch or tag in the URL |
 | `run_command` | Execute safe, allowlisted commands silently |
 | `ask_user` | Ask a clarifying question while keeping the loop active |
 | `code` | Launch a working-directory-constrained coding sub-agent for multi-step file editing |
@@ -101,13 +101,13 @@ nsh: [launches coding agent] -> [reads existing code] -> [writes changes]
 | `manage_config` | Modify nsh settings (with confirmation) |
 | `install_skill` | Create reusable custom tool templates or clone skill repos |
 | `uninstall_skill` | Remove installed skills |
-| `install_mcp_server` | Add MCP tool servers to configuration |
+| `install_mcp_server` | Add or replace MCP tool servers in the configuration, after showing you the command and its environment |
 | `skill_exists` | Check if a skill is already installed |
 | `search_memory` | Search across all memory tiers |
 | `core_memory_append` | Append to core memory blocks |
 | `core_memory_rewrite` | Rewrite core memory blocks |
 | `store_memory` | Store entries in semantic, procedural, resource, or knowledge memory |
-| `retrieve_secret` | Retrieve encrypted secrets from the knowledge vault |
+| `retrieve_secret` | Show you a secret from the knowledge vault in your terminal (the model does not see it) |
 
 ### Entity-aware history search
 
@@ -123,11 +123,11 @@ nsh: Recent machine targets for `ssh` (most recent first):
 ### Security
 
 - **Secret redaction** - over 100 built-in patterns detect and redact API keys, tokens, private keys, JWTs, database URLs, and more before sending context to the LLM. Custom patterns can be added.
-- **Command risk assessment** - every suggested command is classified as `safe`, `elevated`, or `dangerous`. Dangerous commands (recursive deletion of system paths, disk formatting, fork bombs, piping remote scripts to shell) always require explicit `yes` confirmation.
-- **Sensitive directory blocking** - reads and writes to `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, and similar directories are blocked by default.
+- **Command risk assessment** - every suggested command is classified as `safe`, `elevated`, or `dangerous`. Dangerous commands (recursive deletion of system paths, disk formatting, fork bombs, piping remote scripts to shell) always require explicit `yes` confirmation. Commands assessed as `elevated` (e.g., using `sudo`, using `rm`, killing processes, or referencing sensitive directories) will never be run without confirmation unless `execution.allow_unsafe_autorun = true`.
+- **Sensitive directory blocking** - reads and writes to `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, and similar directories are blocked by default. If `tools.sensitive_file_access = "ask"`, then accessing (reading or writing) files in sensitive directories requires confirmation.
 - **Tool output sandboxing** - tool results are delimited by random boundary tokens and treated as untrusted data. Prompt injection attempts in tool output are filtered.
 - **Protected settings** - security-critical configuration keys (API keys, allowlists, redaction settings) cannot be modified by the AI.
-- **Audit logging** - all tool calls are logged to `~/.nsh/audit.log` with automatic rotation.
+- **Audit logging** - nsh records all tool calls and whether they were successful in `~/.nsh/audit.log`, including those made by the coding agent or by applications connecting via `nsh mcp-serve`. Tool call arguments are redacted and truncated; file contents and secret values are replaced with their size. Old records are removed as the log is rotated. Private queries are not recorded, apart from when accessing stored secrets.
 
 ### Persistent memory
 
@@ -142,7 +142,9 @@ The six tiers:
 - **Resource** - digests of important files and documentation, with content hashing to avoid re-ingestion.
 - **Knowledge Vault** - encrypted storage for secrets (AES-256-GCM). The LLM only ever sees captions, never the actual values.
 
-The system runs an automatic lifecycle: ingestion buffers shell events, a classifier filters low-signal commands, a router categorizes what remains, and a consolidator deduplicates with Jaro-Winkler similarity. Periodically, episodic memories are promoted to semantic facts via LLM reflection, and old entries decay.
+The system runs an automatic lifecycle: ingestion buffers shell events, a classifier filters low-signal commands, a router categorizes what remains, and a consolidator deduplicates. Multiple invocations of the same command in the same directory with the same result are consolidated. Periodically, episodic memories are promoted to semantic facts via LLM reflection, and old entries decay.
+
+On first run, the daemon will also obtain descriptions of your shell, Git and Cargo configuration from the fast model. For `.zshrc`, `.bashrc`, `.bash_profile` and `.profile`, only the names of aliases, variables, functions, sourced files and the like are sent (not their values). Secrets in `.gitconfig` and `.cargo/config.toml` are redacted before being sent.
 
 ```bash
 nsh memory search "cargo build"             # search all tiers
@@ -150,7 +152,7 @@ nsh memory search --type semantic "build"   # search a specific tier
 nsh memory stats                            # counts per tier
 nsh memory core                             # view core memory blocks
 nsh memory maintain                         # run decay + reflection now
-nsh memory bootstrap                        # initial scan of existing history
+nsh memory bootstrap                        # scan your shell, Git and Cargo config files
 nsh memory clear                            # wipe all memories
 nsh memory clear --type episodic            # wipe a specific tier
 nsh memory export                           # export all memories as JSON
@@ -158,24 +160,19 @@ nsh memory decay                            # run decay only
 nsh memory reflect                          # run reflection only
 ```
 
-Control memory behavior in config:
-
-```bash
-# Pause recording (incognito mode)
-nsh config edit   # set memory.incognito = true
-```
+Memory can be paused by setting `memory.incognito = true` in the configuration (edit with `nsh config edit`) or disabled with `memory.enabled = false`. This takes effect immediately (without restarting) and pending memories are discarded. Command history will continue to be recorded.
 
 ### Remote access and mobile companion
 
 nsh supports P2P remote access using [iroh](https://iroh.computer), allowing you to connect to your shell sessions from a mobile device or another machine.
 
-**Pairing (mobile).** Run `nsh remote pair` on your desktop. This generates a keypair (stored in `~/.nsh/remote_key`) and displays a QR code containing your endpoint ID and relay URL. Enter the endpoint ID in the mobile app (or use LAN discovery). The desktop shows a connection request; confirm it, and the device is added to your allowed keys list.
+**Pairing (mobile).** Run `nsh remote pair` on your desktop. This generates a keypair (stored in `~/.nsh/remote_key`) and displays a QR code containing your endpoint ID and relay URL. Enter the endpoint ID in the mobile app (or use LAN discovery). The desktop shows a connection request; confirm it, and the device is added to your allowed keys list. nsh will restart its daemon; wait a few seconds then hit Connect in the app.
 
 **Connecting from another computer.** You don't need a full nsh install on the client side. Download the binary and run `nsh remote connect <endpoint-id>`. It connects to your node, lists active sessions, and drops you into the terminal. Press Ctrl-] to detach.
 
-**LAN discovery.** `nsh remote discover` advertises your instance via mDNS on the local network, so nearby devices can find it without exchanging endpoint IDs manually. A 6-digit SAS verification code confirms both sides are talking to each other.
+**LAN discovery.** `nsh remote discover` advertises your instance via mDNS on the local network, so nearby devices can find it without exchanging endpoint IDs manually.
 
-**Security model.** Connections are end-to-end encrypted over QUIC via iroh. Unknown peers are rejected at the QUIC layer before any protocol handling begins. Each connection is also verified against the allowed keys list at the handler level. Device revocation is immediate via `nsh remote revoke`.
+**Security model.** Connections are end-to-end encrypted over QUIC via iroh. Unknown peers are rejected at the QUIC layer before any protocol handling begins. Each connection is also verified against the allowed keys list at the handler level. `nsh remote revoke` will immediately disconnect a device and remove it from the list of authorized devices.
 
 ```bash
 nsh remote pair              # show QR code for mobile pairing
@@ -202,7 +199,7 @@ The app has four views: pairing (manual ID entry), sessions (list with inline hi
 
 nsh works with MCP (Model Context Protocol) in both directions.
 
-**As a client:** nsh can connect to external MCP servers to gain new tools. Both stdio (local process) and HTTP (remote endpoint) transports are supported. Tool filtering and renaming are available.
+**As a client:** nsh can connect to external MCP servers to gain new tools. Both stdio (local process) and HTTP (remote endpoint) transports are supported. Tool filtering and renaming are available. If an MCP server fails to start, a message will be printed to stderr and nsh will continue (without the tools provided by that server). Any servers started will be stopped after the query is complete.
 
 ```toml
 [mcp.servers.filesystem]
@@ -223,18 +220,16 @@ transport = "http"
 url = "https://mcp.cloudflare.com/jsonrpc"
 bearer_token = "$CF_API_TOKEN"     # expands from env
 timeout_seconds = 30
+disable_tools = ["legacy_", "danger_"]  # tool filtering
 
 [mcp.servers.cloudflare.headers]
 X-Client = "nsh"
-
-# Tool filtering
-disable_tools = ["legacy_", "danger_"]
 
 [mcp.servers.cloudflare.rename_tools]
 inject_data = "cf_inject_data"
 ```
 
-**As a server:** `nsh mcp-serve` runs nsh as a JSON-RPC 2.0 MCP server over stdio, exposing a restricted subset of tools to external clients like Claude Desktop, Cursor, VS Code Copilot, or Windsurf. The exposed tools are: `search_history`, `search_memory`, `read_file`, `grep_file`, `list_directory`, `glob`, `man_page`, `skill_exists`, and `run_command`.
+**As a server:** `nsh mcp-serve` runs nsh as a JSON-RPC 2.0 MCP server over stdio, exposing a restricted subset of tools to external clients like Claude Desktop, Cursor, VS Code Copilot, or Windsurf. The exposed tools are: `search_history`, `search_memory`, `read_file`, `grep_file`, `list_directory`, `glob`, `man_page`, `skill_exists`, and `run_command`. Results will be redacted according to the `[redaction]` configuration before being sent. The MCP server will not ask for confirmations, so `run_command` will only run commands in the allowlist. If the `config.toml` cannot be read, the server will not be started.
 
 ### Custom skills
 
@@ -282,7 +277,8 @@ nsh: [calls skill_deploy with environment=staging]
 ```
 
 Notes:
-- Project-local skills live in `./.nsh/skills/` and require a one-time approval per run.
+- Project-local skills live in `./.nsh/skills/` and require a one-time approval per run. nsh will show the command to be run for such a skill, or the runtime and first 40 lines of a script, and ask for confirmation.
+- Skills (and any processes they start) will be stopped after `timeout_seconds` (default: 30). This timeout starts running after confirmation.
 - Either `command` or both `runtime`+`script` must be present.
 - Parameters are validated for safe characters in command-template mode.
 - Markdown-based skills (`SKILL.md`, `skill.md`, or `README.md` in subdirectories) are also supported.
@@ -322,7 +318,9 @@ fast = ["google/gemini-3.5-flash-lite", "anthropic/claude-haiku-4.5"]
 
 ### CLIProxyAPI sidecar
 
-nsh can route queries through subscription-based providers (Copilot, Kiro, Claude, Codex, and others) via a local OpenAI-compatible sidecar proxy. The daemon manages the sidecar lifecycle: downloading the binary, starting it on a random port, running health checks, and auto-updating from GitHub releases.
+nsh can route queries through subscription-based providers (Copilot, Kiro, Claude, Codex, and others) via a local OpenAI-compatible sidecar proxy. The sidecar will be started by the daemon on a random port, both on daemon startup and before a query if required, unless `auto_start = false` is set in the `[cliproxyapi]` section of the configuration.
+
+The sidecar can no longer be downloaded as the upstream project (`router-for-me/CLIProxyAPIPlus`) is no longer available on GitHub. If it is already installed in `~/.nsh/bin/`, it will continue to be usable; for new installations, an API key is required.
 
 ```bash
 nsh cli-proxy ensure        # start the sidecar if not running
@@ -331,21 +329,19 @@ nsh cli-proxy restart       # restart the sidecar
 nsh cli-proxy check-updates # trigger an immediate update check
 ```
 
-The daemon also checks for sidecar updates hourly and restarts it when one is applied.
-
 ### Additional features
 
 - **Interactive chat mode** - `nsh chat` for a REPL-style conversation
-- **Auto-configure wizard** - `nsh autoconfigure` scans for API keys in your environment and configures nsh automatically. `nsh autoconfigure --interactive` walks you through provider selection, OAuth login for subscription providers, and execution mode choice.
+- **Auto-configure wizard** - nsh can detect API keys and configure itself to use one of them with `nsh autoconfigure`. The provider and execution mode can be selected with `nsh autoconfigure --interactive`; if the sidecar is available, this can also authenticate with a subscription.
 - **Shell history import** - automatically imports existing bash, zsh, fish, and PowerShell history on first run
-- **Cost tracking** - `nsh cost` shows token usage and estimated costs by model
-- **JSON output mode** - `nsh query --json` for structured event stream output
+- **Cost tracking** - token usage by model and cost (where reported by the provider, e.g., OpenRouter) can be viewed with `nsh cost`
+- **JSON output mode** - `nsh query --json` will emit a stream of JSON events on stdout, one per line, terminated by a `done` event. If an error occurs, an `error` event will be emitted and the exit code will be 1
 - **Conversation export** - `nsh export` in markdown or JSON format
 - **Self-update** - `nsh update` downloads and verifies new releases via DNS TXT records and SHA256
 - **Shell completions** - `nsh completions zsh|bash|fish` generates completion scripts
-- **Project-local config** - `.nsh.toml` or `.nsh/config.toml` for per-project overrides (restricted to `context` and `display` sections)
+- **Project-local config** - `.nsh.toml` or `.nsh/config.toml` for per-project overrides (restricted to `context` and `display` sections). Project configuration cannot be used to modify what data is recorded or its retention
 - **Custom instructions** - per-project via `.nsh/instructions.md` (and many other conventions like `CLAUDE.md`, `AGENTS.md`, etc.), or globally via `context.custom_instructions` in config.toml
-- **Hot-reloading config** - changes to `config.toml` take effect on the next query
+- **Hot-reloading config** - changes to `config.toml` take effect on the next query. If `[remote] enabled` is modified manually, `nsh restart` should be run
 - **Session labels** - `nsh session label "my project work"` to tag sessions
 - **Redact next** - `nsh redact-next` skips capturing the next command's output
 
@@ -353,8 +349,8 @@ The daemon also checks for sidecar updates hourly and restarts it when one is ap
 
 ## Requirements
 
-- **Rust 1.85+** (edition 2024) - for building from source
-- **macOS, Linux, FreeBSD, or Windows**
+- **Rust 1.89+** (edition 2024) - for building from source
+- **macOS or Linux, or Windows through WSL** (FreeBSD builds from source, but is untested)
 - **zsh, bash, fish, or PowerShell**
 - At least one LLM provider API key (OpenRouter is the default)
 
@@ -362,23 +358,17 @@ The daemon also checks for sidecar updates hourly and restarts it when one is ap
 
 ## Installation
 
-### Option 1: Unix / WSL / MSYS installer
+### Option 1: Installer (macOS, Linux, WSL)
 
 ```bash
 curl -fsSL https://nsh.tools/install.sh | bash
 ```
 
-Use this on macOS, Linux, FreeBSD, WSL, and MSYS/Git Bash environments.
+Installation involves downloading a prebuilt version (or compiling from source if no build is available for your platform).
 
-### Option 2: Native Windows PowerShell installer
+nsh cannot currently be installed natively on Windows (including MSYS and Git Bash). Use WSL (`wsl --install`) and install within that.
 
-```powershell
-iwr -useb https://nsh.tools/install.ps1 | iex
-```
-
-Use this on native Windows PowerShell (not WSL/MSYS).
-
-### Option 3: Build from source
+### Option 2: Build from source
 
 ```bash
 git clone https://github.com/fluffypony/nsh.git
@@ -387,7 +377,7 @@ cd nsh
 cargo install --path . --locked
 ```
 
-### Option 4: Local release binary
+### Option 3: Local release binary
 
 ```bash
 cargo build --release
@@ -403,7 +393,7 @@ nsh ships as two binaries:
 
 Installers place the shim once into your cargo bin if it's missing, and always update `~/.nsh/bin/nsh-core`. During an update, existing terminals do not need to restart. The next `nsh` invocation transparently runs the new core.
 
-Daemon restarts are graceful: `nsh` signals SIGHUP to the daemon, which drains existing connections with a short timeout and re-execs itself using the latest core.
+When the daemon is restarted, this is done gracefully: `nsh` sends SIGHUP to the daemon, which immediately makes space for the new daemon, waits for any outstanding requests to complete (for up to 10 seconds), stores any pending memories, then restarts using the latest version of the core.
 
 ---
 
@@ -490,7 +480,7 @@ eval "$(nsh init bash)"
 nsh init fish | source
 
 # PowerShell profile ($PROFILE)
-Invoke-Expression (nsh init powershell)
+Invoke-Expression ((nsh init powershell) | Out-String)
 ```
 
 `nsh init` handles everything: PTY wrapping for scrollback capture, shell hooks, session management, and the `?`/`??`/`?!` aliases. The PTY wrapper lives in the stable `nsh` shim, so it never needs to be restarted for updates.
@@ -513,7 +503,7 @@ Invoke-Expression (nsh init powershell)
 | Alias | Mode | Description |
 |---|---|---|
 | `? ...` | Normal | Standard query |
-| `?? ...` | Reasoning | Extended thinking (`--think`) |
+| `?? ...` | Reasoning | High reasoning effort, for models that have that setting (`--think`) |
 | `?! ...` | Private | No query/response history writes |
 | `? ignore [code]` | Suppress | Disable failure hints for an exit code |
 
@@ -527,14 +517,14 @@ Invoke-Expression (nsh init powershell)
 |---|---|
 | `nsh init <shell>` | Print shell integration script |
 | `nsh wrap [--shell <path>]` | Run shell inside PTY wrapper |
-| `nsh query [--think] [--private] [--json] <words...>` | Ask the assistant |
+| `nsh query [--think] [--private] [--json] <words...>` | Ask the assistant (exit code 1 if there is no answer) |
 | `nsh chat` | Interactive REPL chat mode |
 | `nsh history search <query> [--limit N]` | Full-text search command history |
 | `nsh status` | Show runtime state, sidecar status, and last update check |
-| `nsh doctor [capture] [--no-prune] [--no-vacuum] [--prune-days D]` | DB integrity check or capture-health diagnostic |
+| `nsh doctor [capture] [--no-prune] [--no-vacuum] [--prune-days D]` | Check and repair the database, delete history older than `retention_days`, and report (exit code 1 if a check fails). `capture` checks output capture instead |
 | `nsh config [path\|show\|edit]` | View or edit configuration |
 | `nsh reset` | Clear session conversation context |
-| `nsh cost [today\|week\|month\|all]` | Usage and cost summary |
+| `nsh cost [today\|week\|month\|all]` | Tokens and reported cost by model for the last 24 hours, 7 days or 30 days, or for all time |
 | `nsh export [--format markdown\|json] [--session ID]` | Export conversation history |
 | `nsh provider list-local` | List local Ollama models |
 | `nsh autoconfigure [--interactive]` | Auto-detect API keys and configure |
@@ -551,7 +541,7 @@ Invoke-Expression (nsh init powershell)
 | `nsh memory stats` | Show counts per tier |
 | `nsh memory core` | View core memory blocks |
 | `nsh memory maintain` | Run decay + reflection |
-| `nsh memory bootstrap` | Initial scan of existing history |
+| `nsh memory bootstrap` | Scan your shell, Git and Cargo config files |
 | `nsh memory decay` | Run decay only |
 | `nsh memory reflect` | Run reflection only |
 | `nsh memory clear [--type T]` | Clear memories (all or by type) |
@@ -592,9 +582,9 @@ Invoke-Expression (nsh init powershell)
 
 ## Configuration
 
-Main config: `~/.nsh/config.toml` (on native Windows, `%LOCALAPPDATA%\nsh\config.toml`)
+Main config: `~/.nsh/config.toml`
 
-Project-local overrides: `.nsh.toml` or `.nsh/config.toml` (restricted to `context` and `display` sections).
+Project-local overrides: `.nsh.toml` or `.nsh/config.toml` (restricted to `context` and `display` sections). Project configuration cannot be used to modify what data is recorded or its retention.
 
 ### Default configuration reference
 
@@ -603,8 +593,7 @@ Project-local overrides: `.nsh.toml` or `.nsh/config.toml` (restricted to `conte
 default = "openrouter"
 model = "google/gemini-3-flash-preview"
 fallback_model = "anthropic/claude-sonnet-4.6"
-web_search_model = "perplexity/sonar"
-timeout_seconds = 120
+timeout_seconds = 120  # longest silence in a reply; total time for other requests
 
 [provider.openrouter]
 # api_key = "..."
@@ -633,7 +622,7 @@ timeout_seconds = 120
 # api_key = "..."
 
 [provider.ollama]
-# base_url = "http://localhost:11434"
+# base_url = "http://localhost:11434/v1"
 
 [provider.gemini]
 # api_key = "..."
@@ -647,7 +636,7 @@ other_tty_summaries = 5
 max_other_ttys = 20
 project_files_limit = 100
 git_commits = 10
-retention_days = 1095
+retention_days = 1095  # nsh doctor deletes commands and conversations older than this
 max_output_storage_bytes = 65536
 max_output_context_chars = 5000
 scrollback_rate_limit_bps = 10485760
@@ -678,7 +667,11 @@ coding = [
 run_command_allowlist = [
   "uname", "which", "wc", "file", "stat", "ls", "echo",
   "whoami", "hostname", "date", "env", "printenv", "id",
-  "df", "free", "python3 --version", "node --version",
+  "pwd", "cd", "true", "cat", "head", "tail", "grep", "sort",
+  "uniq", "cut", "tr", "diff", "find", "du", "ps", "lsof", "jq",
+  "basename", "dirname", "realpath", "readlink", "command -v",
+  "launchctl list", "systemctl status", "brew services list",
+  "docker ps", "docker images", "df", "free", "python3 --version", "node --version",
   "git status", "git branch", "git log", "git diff",
   "pip list", "cargo --version",
   "npm --version", "npm list -g --depth=0", "npm prefix -g",
@@ -690,7 +683,7 @@ run_command_allowlist = [
   "gem --version", "go version", "sw_vers", "type",
   "explorer.exe", "wslview", "clip.exe", "cmd.exe /c ver",
 ]
-sensitive_file_access = "block"  # block | ask | allow
+sensitive_file_access = "block"  # block | ask (before each read or write) | allow
 
 [web_search]
 provider = "openrouter"  # or "parallel": no API key, rate limited, ignores model
@@ -762,7 +755,7 @@ All data is stored in `~/.nsh/`:
 |---|---|
 | `config.toml` | User configuration |
 | `nsh.db` | SQLite database (sessions, commands, conversations, usage, memory) |
-| `audit.log` | JSON-line audit log of tool calls |
+| `audit.log` | JSON-line audit log of tool calls (time, session, query, tool, arguments, outcome) |
 | `skills/*.toml` | Custom skill definitions |
 | `remote_key` | iroh P2P keypair for remote access |
 | `vault.key` | AES-256-GCM key for the knowledge vault |
@@ -783,7 +776,7 @@ nsh runs as two processes plus an optional background daemon:
 
 - **`nsh-core`** - the full implementation. Handles queries, tools, memory, configuration, and everything else. Updated frequently.
 
-- **`nshd` (daemon)** - a background process that manages the SQLite database, memory processing, sidecar lifecycle, and the iroh P2P endpoint for remote access. It uses separate reader/writer threads for SQLite, a dedicated thread for LLM-driven memory operations, and Unix socket IPC with UID verification. The daemon starts automatically and shuts down after an idle timeout.
+- **`nshd` (daemon)** - a background process that manages the SQLite database, memory processing, sidecar lifecycle, and the iroh P2P endpoint for remote access. It uses separate reader/writer threads for SQLite, a dedicated thread for LLM-driven memory operations, and Unix socket IPC with UID verification. The daemon will be started when the next command or query is run, and will terminate if inactive for 5 minutes, unless remote access is enabled.
 
 ---
 
@@ -851,7 +844,7 @@ scripts/release-builds.sh --targets x86_64-apple-darwin,aarch64-apple-darwin
 scripts/release-builds.sh --backend zigbuild
 ```
 
-Supported targets: macOS (x64/arm64), Linux (x64/arm64/i686/riscv64), FreeBSD (x86/x64), Windows (x64/aarch64).
+Supported targets: macOS (x64/arm64) and Linux (x64/arm64/i686/riscv64).
 
 ### Release publishing
 
@@ -894,7 +887,7 @@ Use one TXT record per target line.
 
 ```bash
 nsh status                    # inspect session/provider/db state
-nsh doctor                    # integrity check + cleanup
+nsh doctor                    # check the database, delete old history
 nsh doctor capture            # verify whether per-command output capture is active
 nsh config show               # verify config
 RUST_LOG=debug nsh query ...  # debug logging
