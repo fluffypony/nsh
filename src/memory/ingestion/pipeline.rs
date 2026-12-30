@@ -46,7 +46,8 @@ impl<'a> MemoryIngestionPipeline<'a> {
         }
 
         if let Some(cwd) = event.working_dir.as_deref()
-            && crate::memory::privacy::is_ignored_path(cwd, self.ignore_patterns)
+            && (crate::memory::privacy::is_ignored_path(cwd, self.ignore_patterns)
+                || crate::memory::privacy::is_ignored_path(cwd, &self.config.ignore_paths))
         {
             return false;
         }

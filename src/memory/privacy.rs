@@ -1,12 +1,15 @@
+/// A pattern that names a folder also covers everything below that folder.
 pub fn is_ignored_path(path: &str, patterns: &[String]) -> bool {
-    for pattern in patterns {
-        if let Ok(glob_pattern) = glob::Pattern::new(pattern)
-            && glob_pattern.matches(path)
-        {
-            return true;
-        }
-    }
-    false
+    patterns.iter().any(|pattern| {
+        let pattern = crate::tools::write_file::expand_tilde(pattern);
+        // components() drops the slash that may end a folder name.
+        let pattern = pattern.components().as_path().to_string_lossy();
+        glob::Pattern::new(&pattern).is_ok_and(|pattern| {
+            std::path::Path::new(path)
+                .ancestors()
+                .any(|folder| pattern.matches_path(folder))
+        })
+    })
 }
 
 pub fn load_ignore_patterns() -> Vec<String> {
@@ -108,6 +111,41 @@ mod tests {
         assert!(is_ignored_path("/home/user/secret/file.txt", &patterns));
         assert!(is_ignored_path("vault.key", &patterns));
         assert!(!is_ignored_path("/home/user/project/main.rs", &patterns));
+    }
+
+    #[test]
+    fn ignore_paths_setting_keeps_folders_out_of_memory() {
+        let config = crate::config::MemoryConfig {
+            ignore_paths: vec![
+                "/work/client-x".into(),
+                "/work/client-y/".into(),
+                "/srv/*/private".into(),
+                "~/diary".into(),
+            ],
+            ..Default::default()
+        };
+        let memory = crate::memory::MemorySystem::open(config, ":memory:".into()).unwrap();
+        let record_in = |dir: &str| {
+            let mut event = crate::memory::ingestion::make_test_event("ls", 0);
+            event.working_dir = Some(dir.into());
+            memory.record_event(event);
+            memory.ingestion_buffer.lock().unwrap().flush().len()
+        };
+
+        let diary = dirs::home_dir().unwrap().join("diary/2026");
+        for ignored in [
+            "/work/client-x",
+            "/work/client-x/src/api",
+            "/work/client-y",
+            "/work/client-y/src",
+            "/srv/web/private/keys",
+            diary.to_str().unwrap(),
+        ] {
+            assert_eq!(record_in(ignored), 0, "{ignored}");
+        }
+        for recorded in ["/work", "/work/client-xyz", "/srv/web"] {
+            assert_eq!(record_in(recorded), 1, "{recorded}");
+        }
     }
 
     #[test]
