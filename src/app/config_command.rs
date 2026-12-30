@@ -38,7 +38,7 @@ pub(super) fn handle_config_command(action: Option<ConfigAction>) -> anyhow::Res
 }
 
 fn redacted_config(content: &str) -> anyhow::Result<String> {
-    let mut value: toml::Value = toml::from_str(content)
+    let mut value: toml::Value = crate::config::parse_config_text(content)
         .map_err(|e| anyhow::anyhow!("{e}\nUse --raw to see the file, with its keys, as it is."))?;
     redact_config_keys(&mut value);
     Ok(toml::to_string_pretty(&value)?)
@@ -114,7 +114,8 @@ Authorization = "Bearer FAKE-TOKEN-abcdef"
 
     #[test]
     fn broken_config_is_not_shown_unredacted() {
-        let error = redacted_config("api_key = \"sk-FAKE\"\nbroken").unwrap_err();
+        let error = redacted_config("api_key = \"sk-FAKE").unwrap_err();
         assert!(error.to_string().contains("--raw"));
+        assert!(!error.to_string().contains("FAKE"), "{error}");
     }
 }

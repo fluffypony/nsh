@@ -224,7 +224,7 @@ fn load_config() -> anyhow::Result<Config> {
     // Config::load() only warns about a syntax error, and takes a file it cannot see as missing.
     match std::fs::read_to_string(&path) {
         Ok(content) => {
-            if let Err(e) = toml::from_str::<toml::Value>(&content) {
+            if let Err(e) = crate::config::parse_config_text::<toml::Value>(&content) {
                 anyhow::bail!("cannot read {}: {e}", path.display());
             }
         }

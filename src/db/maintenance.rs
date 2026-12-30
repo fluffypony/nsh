@@ -128,13 +128,11 @@ impl Db {
         let config_path = crate::config::Config::path();
         if config_path.exists() {
             match std::fs::read_to_string(&config_path) {
-                Ok(content) => match toml::from_str::<toml::Value>(&content) {
+                Ok(content) => match crate::config::parse_config_text::<toml::Value>(&content) {
                     Ok(_) => writeln!(out, "OK ({})", config_path.display())?,
                     Err(e) => {
                         failed = true;
-                        // The error quotes the bad line, which can hold an API key.
-                        let error = crate::redact::redact_secrets(&e.to_string(), &config.redaction);
-                        writeln!(out, "PARSE ERROR: {error}")?;
+                        writeln!(out, "PARSE ERROR: {e}")?;
                     }
                 },
                 Err(e) => {

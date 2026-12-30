@@ -17,11 +17,7 @@ pub(crate) fn save_config_routing(
     } else {
         String::new()
     };
-    let mut doc: toml_edit::DocumentMut = if content.is_empty() {
-        toml_edit::DocumentMut::new()
-    } else {
-        content.parse::<toml_edit::DocumentMut>()?
-    };
+    let mut doc = crate::config::parse_config_document(&content)?;
 
     ensure_table(&mut doc, "provider");
     doc["provider"]["default"] = toml_edit::value(chosen_provider);

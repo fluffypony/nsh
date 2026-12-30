@@ -37,11 +37,7 @@ pub fn execute(
         String::new()
     };
 
-    let mut doc: toml_edit::DocumentMut = if content.is_empty() {
-        toml_edit::DocumentMut::new()
-    } else {
-        content.parse::<toml_edit::DocumentMut>()?
-    };
+    let mut doc = crate::config::parse_config_document(&content)?;
 
     // Build server config table
     let mut server = toml_edit::Table::new();
@@ -90,7 +86,7 @@ pub fn execute(
 
     let new_content = doc.to_string();
 
-    if let Err(e) = toml::from_str::<crate::config::Config>(&new_content) {
+    if let Err(e) = crate::config::parse_config_text::<crate::config::Config>(&new_content) {
         anyhow::bail!("resulting config would be invalid: {e}");
     }
 

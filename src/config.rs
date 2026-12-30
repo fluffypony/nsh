@@ -807,6 +807,31 @@ pub fn is_setting_protected(key: &str) -> bool {
     false
 }
 
+/// Says what is wrong in which line, but does not quote the line, which can hold an API key.
+fn config_mistake(
+    text: &str,
+    message: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> anyhow::Error {
+    // The message can quote a value.
+    let message = crate::redact::redact_secrets(message, &RedactionConfig::default());
+    match span.and_then(|span| text.get(..span.start)) {
+        Some(before) => anyhow::anyhow!("line {}: {message}", before.matches('\n').count() + 1),
+        None => anyhow::anyhow!("{message}"),
+    }
+}
+
+pub(crate) fn parse_config_text<T: serde::de::DeserializeOwned>(text: &str) -> anyhow::Result<T> {
+    toml::from_str(text).map_err(|e| config_mistake(text, e.message(), e.span()))
+}
+
+pub(crate) fn parse_config_document(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        config_mistake(text, e.message(), e.span())
+            .context(format!("cannot read {}", Config::path().display()))
+    })
+}
+
 /// Add a remote peer's public key to the allowed_keys list in config.toml.
 /// Also sets remote.enabled = true.
 pub fn add_remote_allowed_key(node_id: &str) -> anyhow::Result<()> {
@@ -816,11 +841,7 @@ pub fn add_remote_allowed_key(node_id: &str) -> anyhow::Result<()> {
     } else {
         String::new()
     };
-    let mut doc: toml_edit::DocumentMut = if content.is_empty() {
-        toml_edit::DocumentMut::new()
-    } else {
-        content.parse::<toml_edit::DocumentMut>()?
-    };
+    let mut doc = parse_config_document(&content)?;
 
     if doc.get("remote").is_none() {
         doc["remote"] = toml_edit::Item::Table(toml_edit::Table::new());
@@ -849,7 +870,7 @@ pub fn remove_remote_allowed_key(node_id: &str) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let content = std::fs::read_to_string(&config_path)?;
-    let mut doc: toml_edit::DocumentMut = content.parse()?;
+    let mut doc = parse_config_document(&content)?;
     let mut found = false;
     if let Some(remote) = doc.get_mut("remote")
         && let Some(keys) = remote.get_mut("allowed_keys")
@@ -1415,7 +1436,7 @@ impl Config {
                 }
             }
             content = std::fs::read_to_string(&path)?;
-            match toml::from_str(&content) {
+            match parse_config_text(&content) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!(
@@ -1433,7 +1454,9 @@ impl Config {
 
         let mut config: Config = value.clone().try_into().map_err(|e: toml::de::Error| {
             // The text also gives the line of the mistake.
-            let e = toml::from_str::<Config>(&content).err().unwrap_or(e);
+            let e = parse_config_text::<Config>(&content)
+                .err()
+                .unwrap_or_else(|| config_mistake("", e.message(), None));
             anyhow::anyhow!("invalid setting in {}: {e}", path.display())
         })?;
 
@@ -1511,11 +1534,7 @@ pub fn add_suppressed_exit_code(code: i32) -> anyhow::Result<SuppressedExitCodes
         String::new()
     };
 
-    let mut doc: toml_edit::DocumentMut = if content.is_empty() {
-        toml_edit::DocumentMut::new()
-    } else {
-        content.parse::<toml_edit::DocumentMut>()?
-    };
+    let mut doc = parse_config_document(&content)?;
 
     let had_hints_table = matches!(doc.get("hints"), Some(item) if item.is_table());
     if !had_hints_table {
@@ -1558,7 +1577,7 @@ pub fn add_suppressed_exit_code(code: i32) -> anyhow::Result<SuppressedExitCodes
     hints["suppressed_exit_codes"] = toml_edit::value(arr);
 
     let new_content = doc.to_string();
-    toml::from_str::<Config>(&new_content)?;
+    parse_config_text::<Config>(&new_content)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -2099,7 +2118,7 @@ mod tests {
     use super::{
         apply_model_defaults, build_config_xml, deep_merge_toml, default_mcp_timeout,
         find_project_config, is_project_config_candidate_allowed, is_setting_protected, opt,
-        merge_project_config, sanitize_project_config,
+        merge_project_config, parse_config_document, parse_config_text, sanitize_project_config,
         CaptureConfig, Config, ContextConfig, DbConfig, DisplayConfig, ExecutionConfig,
         HintsConfig, McpConfig, McpServerConfig, ModelsConfig, ProviderAuth, ProviderConfig,
         RedactionConfig, ToolsConfig, WebSearchConfig, TOOL_BLOCKED_KEYS,
@@ -3021,6 +3040,23 @@ mode = "autorun"
         let error = Config::load().unwrap_err().to_string();
         assert!(error.contains(".nsh/config.toml"), "{error}");
         assert!(error.contains("line 2"), "{error}");
+    }
+
+    #[test]
+    fn mistake_in_the_config_is_explained_without_the_line_that_can_hold_a_key() {
+        let explain = |text: &str| {
+            let error = parse_config_text::<Config>(text).unwrap_err().to_string();
+            assert!(!error.contains("FAKE"), "{error}");
+            error
+        };
+        let key = "sk-FAKE0123456789012345678901";
+        let error = explain(&format!("[provider.openrouter]\napi_key = \"{key}\n"));
+        assert!(error.starts_with("line 2: "), "{error}");
+        let error = explain(&format!("[provider]\n\nopenrouter = \"{key}\"\n"));
+        assert!(error.starts_with("line 3: invalid type: string"), "{error}");
+        let error = parse_config_document(&format!("api_key = {key}\n")).unwrap_err();
+        assert!(!format!("{error:#} {error:?}").contains("FAKE"), "{error:?}");
+        assert!(format!("{error:#}").contains("config.toml: line 1: "), "{error:#}");
     }
 
     #[test]

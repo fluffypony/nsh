@@ -25,11 +25,7 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
         String::new()
     };
 
-    let mut doc: toml_edit::DocumentMut = if content.is_empty() {
-        toml_edit::DocumentMut::new()
-    } else {
-        content.parse::<toml_edit::DocumentMut>()?
-    };
+    let mut doc = crate::config::parse_config_document(&content)?;
 
     let new_value = match &request {
         ManageConfigRequest::Set { value, .. } => Some(value),
@@ -67,7 +63,9 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
                     .is_some_and(|model| lead_main_chain_with(&mut doc, model));
             let new_content = doc.to_string();
 
-            if let Err(e) = toml::from_str::<crate::config::Config>(&new_content) {
+            if let Err(e) =
+                crate::config::parse_config_text::<crate::config::Config>(&new_content)
+            {
                 eprintln!("{red}✗ Invalid configuration: {e}{reset}");
                 eprintln!("{dim}The change was not applied.{reset}");
                 return Ok(ConfigOutcome::Declined("Config change declined".to_string()));
@@ -107,7 +105,9 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
 
             let new_content = doc.to_string();
 
-            if let Err(e) = toml::from_str::<crate::config::Config>(&new_content) {
+            if let Err(e) =
+                crate::config::parse_config_text::<crate::config::Config>(&new_content)
+            {
                 eprintln!("{red}✗ Invalid configuration: {e}{reset}");
                 eprintln!("{dim}The change was not applied.{reset}");
                 return Ok(ConfigOutcome::Declined("Config change declined".to_string()));
