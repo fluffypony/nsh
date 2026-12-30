@@ -50,7 +50,8 @@ struct Mark {
     time: SystemTime,
     /// How many lines the history had.
     history: usize,
-    /// What the screen showed.
+    /// What the screen showed, without the lines from before the last mark: those belong to
+    /// other commands. In the alternate screen it is everything.
     visible: Vec<String>,
     /// The first lines since then that the history has forgotten, and how many more it forgot.
     first: Vec<String>,
@@ -519,12 +520,18 @@ impl CaptureEngine {
     }
 
     pub fn mark(&mut self) {
+        self.save_scrolled();
+        let visible = if self.parser.screen().alternate_screen() {
+            let visible = self.parser.screen().contents();
+            visible.lines().map(|l| l.to_string()).collect()
+        } else {
+            self.lines_from(self.history_lines.len())
+        };
         self.save_screen();
-        let visible = self.parser.screen().contents();
         self.mark_state = Some(Mark {
             time: SystemTime::now(),
             history: self.history_lines.len(),
-            visible: visible.lines().map(|l| l.to_string()).collect(),
+            visible,
             first: Vec::new(),
             forgotten: 0,
         });
@@ -2171,6 +2178,27 @@ mod tests {
             eng.process(format!("{output}\r\n").as_bytes());
         }
         for (command, output) in commands.into_iter().rev() {
+            let stored = eng.output_of(command, &started, 65536).unwrap();
+            assert_eq!(stored.lines().next(), Some(output), "{command}");
+        }
+    }
+
+    // At the first mark there can be more lines typed ahead below the command than there are between
+    // its second run and the next command.
+    #[test]
+    fn a_command_that_was_typed_twice_does_not_take_the_output_of_another() {
+        let mut eng = engine_with_earlier_output(5);
+        let started = started(0);
+        enter(&mut eng, "make\r\nls\r\nmake\r\npwd\r\nid");
+        eng.process(b"built\r\n");
+        for (command, output) in [("ls", "Cargo.toml"), ("make", "built"), ("pwd", "/tmp")] {
+            enter(&mut eng, command);
+            eng.process(format!("{output}\r\n").as_bytes());
+        }
+        enter(&mut eng, "id");
+        for (command, output) in
+            [("make", "built"), ("make", "built"), ("pwd", "/tmp"), ("ls", "Cargo.toml")]
+        {
             let stored = eng.output_of(command, &started, 65536).unwrap();
             assert_eq!(stored.lines().next(), Some(output), "{command}");
         }
