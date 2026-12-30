@@ -688,6 +688,34 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn import_after_an_interrupted_one_adds_no_duplicates() {
+        let home = temp_home();
+        let bash_history = home.path().join(".bash_history");
+        fs::write(&bash_history, "ls\npwd\n").unwrap();
+        fs::write(home.path().join(".zsh_history"), "whoami\n").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let _histfile = EnvVarGuard::remove("HISTFILE");
+        let _xdg_data = EnvVarGuard::remove("XDG_DATA_HOME");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        import_if_needed(&db);
+
+        // The state after a stop between the two files. The shell has saved more since then.
+        db.conn_execute_batch(
+            "DELETE FROM meta WHERE key LIKE 'shell_history_imported%';
+             DELETE FROM commands WHERE session_id = 'imported_zsh_history';",
+        )
+        .unwrap();
+        fs::write(&bash_history, "ls\npwd\nuptime\n").unwrap();
+        import_if_needed(&db);
+
+        for (command, rows) in [("ls", 1), ("pwd", 1), ("whoami", 1)] {
+            assert_eq!(db.search_history(command, 10).unwrap().len(), rows, "{command}");
+        }
+        assert!(db.get_meta("shell_history_imported").unwrap().is_some());
+    }
+
+    #[test]
     fn detect_fish_content() {
         let f = write_temp("- cmd: git log\n  when: 12345\n");
         assert_eq!(detect_shell_from_content(f.path()), Shell::Fish);

@@ -50,6 +50,16 @@ impl Db {
         entries_json: &str,
     ) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        // A session gets all its commands in this one transaction. If it has some, an import that
+        // was interrupted later has already done it.
+        let is_done: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE session_id = ?)",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if is_done {
+            return Ok(());
+        }
         let entries: serde_json::Value = serde_json::from_str(entries_json).unwrap_or_default();
         if let Some(array) = entries.as_array() {
             let mut cmd_stmt = tx.prepare(
