@@ -343,8 +343,10 @@ impl CaptureEngine {
         let screen = self.parser.screen();
         let alternate = screen.alternate_screen();
         let (save, clear) = match (self.sequence.as_slice(), byte) {
+            // This leaves the alternate screen as well
+            (b"\x1b", b'c') => (true, true),
             _ if alternate => (false, false),
-            (b"\x1b", b'c') | (b"\x1b[2", b'J') => (true, true),
+            (b"\x1b[2", b'J') => (true, true),
             // This clears the screen too, but a progress bar in the top row is redrawn with
             // it as well. Only "go to the top and clear" is a clear command
             (b"\x1b[" | b"\x1b[0", b'J') => (self.at_top, screen.cursor_position() == (0, 0)),
@@ -1885,6 +1887,18 @@ mod tests {
                 assert_eq!(stored(&mut eng), expected(&numbered(1..=9)), "{clear:?} {cut}");
             }
         }
+    }
+
+    // An editor that crashed leaves its screen on, and `reset` goes back to an empty one.
+    #[test]
+    fn output_is_complete_after_a_reset_of_the_alternate_screen() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        eng.process(numbered(1..=5).as_bytes());
+        eng.mark();
+        eng.process(b"\x1b[?1049h\x1b[2J\x1b[Han editor");
+        eng.mark();
+        eng.process(format!("\x1bc{}", numbered(1..=5)).as_bytes());
+        assert_eq!(stored(&mut eng), expected(&numbered(1..=5)));
     }
 
     // Such a display starts over at the top of the screen, with or without clearing it.
