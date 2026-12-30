@@ -513,7 +513,10 @@ fn schedule_startup_memory_maintenance(
     memory_queue_guards: &MemoryQueueGuards,
     memory_task_tracker: &MemoryTaskTracker,
 ) {
-    if !memory.has_bootstrapped()
+    // The first scan and the reflection send data to the model.
+    let recording = memory.is_recording();
+    if recording
+        && !memory.has_bootstrapped()
         && let Err(error) = queue_memory_task(
             memory_tx,
             memory_queue_guards,
@@ -533,7 +536,8 @@ fn schedule_startup_memory_maintenance(
     {
         tracing::debug!("decay task enqueue failed at startup: {error}");
     }
-    if memory.should_run_reflection()
+    if recording
+        && memory.should_run_reflection()
         && let Err(error) = queue_memory_task(
             memory_tx,
             memory_queue_guards,
@@ -2955,6 +2959,56 @@ pub(crate) mod tests_lifecycle {
         assert!(matches!(failed, Ok(DaemonResponse::Error { .. })), "{failed:?}");
         let next = ask(DaemonRequest::CommandCount);
         assert!(matches!(next, Ok(DaemonResponse::Ok { .. })), "{next:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn panic_in_one_write_request_does_not_stop_the_writer() {
+        let _home = temp_home();
+        let db = crate::db::Db::open_in_memory().expect("open db");
+        let memory = Arc::new(crate::memory::MemorySystem::open_in_memory().expect("open memory"));
+        memory.poison_db();
+        let (write_tx, write_rx) = mpsc::channel();
+        let (memory_tx, _memory_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let guards = MemoryQueueGuards::new();
+            run_write_thread(db, write_rx, memory, Default::default(), memory_tx, guards);
+        });
+        let ask = |request| {
+            let (reply, answer) = mpsc::channel();
+            let _ = write_tx.send(WriteCommand { request, reply });
+            answer.recv_timeout(Duration::from_secs(5))
+        };
+
+        let failed = ask(DaemonRequest::MemoryDelete {
+            memory_type: crate::memory::types::MemoryType::Semantic,
+            id: "x".into(),
+            confirmed: true,
+            caller: Default::default(),
+        });
+        assert!(matches!(failed, Ok(DaemonResponse::Error { .. })), "{failed:?}");
+        let next = ask(DaemonRequest::MarkUnsummarizedForLlm);
+        assert!(matches!(next, Ok(DaemonResponse::Ok { .. })), "{next:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn the_model_gets_nothing_at_start_while_memory_is_off() {
+        let _home = temp_home();
+        let tasks_at_start = |change: fn(&mut crate::config::MemoryConfig)| {
+            let mut config = crate::config::MemoryConfig::default();
+            change(&mut config);
+            let memory = crate::memory::MemorySystem::open(config, ":memory:".into()).unwrap();
+            let (memory_tx, memory_rx) = mpsc::channel();
+            let guards = MemoryQueueGuards::new();
+            schedule_startup_memory_maintenance(&memory, &memory_tx, &guards, &Default::default());
+            drop(memory_tx);
+            let names = memory_rx.iter().map(|task| MemoryTaskKind::from_task(&task).status_key());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(tasks_at_start(|_| ()), ["bootstrap_scan", "run_decay"]);
+        assert_eq!(tasks_at_start(|config| config.enabled = false), ["run_decay"]);
+        assert_eq!(tasks_at_start(|config| config.incognito = true), ["run_decay"]);
     }
 
     /// A model that finds nothing to remember and has one summary for every command.
