@@ -8,15 +8,24 @@ impl Db {
     pub fn prune(&self, retention_days: u32) -> rusqlite::Result<usize> {
         let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
         let cutoff_str = cutoff.to_rfc3339();
-        let deleted = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM conversations WHERE created_at < ?",
+            params![cutoff_str],
+        )?;
+        let deleted = tx.execute(
             "DELETE FROM commands WHERE started_at < ?",
             params![cutoff_str],
         )?;
-        self.conn.execute(
+        // Commands and conversations refer to their session, so keep it while it has any.
+        tx.execute(
             "DELETE FROM sessions \
-             WHERE ended_at IS NOT NULL AND ended_at < ?",
+             WHERE ended_at IS NOT NULL AND ended_at < ? \
+               AND NOT EXISTS (SELECT 1 FROM commands WHERE session_id = sessions.id) \
+               AND NOT EXISTS (SELECT 1 FROM conversations WHERE session_id = sessions.id)",
             params![cutoff_str],
         )?;
+        tx.commit()?;
         self.conn.execute_batch(
             "INSERT INTO commands_fts(commands_fts) VALUES('optimize');
              PRAGMA incremental_vacuum;",

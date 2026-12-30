@@ -1798,6 +1798,56 @@ use rusqlite::params;
         assert_eq!(count, 0);
     }
 
+    /// A session that ended in 2020, with one command and one conversation of the given time.
+    fn insert_ended_session(db: &Db, id: &str, row_time: &str) {
+        db.insert_command(id, "make", "/tmp", Some(0), row_time, None, None, "", "", 0)
+            .unwrap();
+        let conversation = db
+            .insert_conversation(id, "why?", "chat", "so", None, false, false)
+            .unwrap();
+        set_conversation_created_at(db, conversation, row_time);
+        db.conn
+            .execute(
+                "UPDATE sessions SET ended_at = '2020-01-01T00:00:00+00:00' WHERE id = ?",
+                params![id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_prune_removes_an_old_session_with_a_conversation() {
+        let db = test_db();
+        insert_ended_session(&db, "s1", "2020-01-01T00:00:00+00:00");
+
+        assert_eq!(db.prune(30).unwrap(), 1);
+
+        for table in ["commands", "conversations", "sessions"] {
+            assert_eq!(count(&db.conn, &format!("SELECT COUNT(*) FROM {table}")), 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn test_prune_keeps_a_session_that_still_has_rows() {
+        let db = test_db();
+        let now = chrono::Utc::now().to_rfc3339();
+        insert_ended_session(&db, "asked", &now);
+        insert_ended_session(&db, "ran", &now);
+        insert_ended_session(&db, "old", "2020-01-01T00:00:00+00:00");
+        db.conn
+            .execute_batch(
+                "DELETE FROM commands WHERE session_id = 'asked';
+                 DELETE FROM conversations WHERE session_id = 'ran';",
+            )
+            .unwrap();
+
+        assert_eq!(db.prune(30).unwrap(), 1);
+
+        assert_eq!(count(&db.conn, "SELECT COUNT(*) FROM sessions WHERE id IN ('asked', 'ran')"), 2);
+        assert_eq!(count(&db.conn, "SELECT COUNT(*) FROM sessions"), 2);
+        assert_eq!(count(&db.conn, "SELECT COUNT(*) FROM commands"), 1);
+        assert_eq!(count(&db.conn, "SELECT COUNT(*) FROM conversations"), 1);
+    }
+
     #[test]
     fn test_search_history_advanced_fts_with_regex_filter() {
         let db = test_db();
