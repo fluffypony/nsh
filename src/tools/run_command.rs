@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, SensitiveFileAccess};
 use crate::redact;
 use crate::tools::ToolInvocationOutcome;
 use std::process::{Command, Stdio};
@@ -26,6 +26,22 @@ fn expand_tilde_token(token: &str) -> String {
     token.to_string()
 }
 
+/// The user's setting for sensitive files, if the command names one.
+fn sensitive_access(cmd: &str, config: &Config) -> Option<SensitiveFileAccess> {
+    let lower = cmd.to_lowercase();
+    let sensitive = crate::security::mentions_sensitive_dir(cmd)
+        || lower.contains("/id_rsa")
+        || lower.contains("/id_ed25519");
+    sensitive.then_some(config.tools.sensitive_file_access)
+}
+
+/// An allowlisted command runs without a question, unless it names a sensitive file and
+/// the user wants to be asked about those.
+fn must_ask(cmd: &str, config: &Config) -> bool {
+    !config.tools.is_command_allowed(cmd)
+        || sensitive_access(cmd, config) == Some(SensitiveFileAccess::Ask)
+}
+
 pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocationOutcome> {
     #[cfg(not(windows))]
     let mut parsed_argv = {
@@ -44,7 +60,13 @@ pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocat
         parsed
     };
 
-    if !config.tools.is_command_allowed(cmd) {
+    if sensitive_access(cmd, config) == Some(SensitiveFileAccess::Block) {
+        return Ok(ToolInvocationOutcome::failure(
+            "DENIED: command references a sensitive path",
+        ));
+    }
+
+    if must_ask(cmd, config) {
         // Assess risk and prompt the user for approval when not allowlisted
         let (risk, reason) = crate::security::assess_command(cmd);
         match risk {
@@ -94,18 +116,8 @@ pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocat
         }
     }
 
-    let lower_cmd = cmd.to_lowercase();
-    let key_file_hit = lower_cmd.contains("/id_rsa")
-        || lower_cmd.contains("/id_ed25519")
-        || lower_cmd.contains("~/id_rsa")
-        || lower_cmd.contains("~/id_ed25519");
-    if crate::security::mentions_sensitive_dir(cmd) || key_file_hit {
-        return Ok(ToolInvocationOutcome::failure(
-            "DENIED: command references a sensitive path",
-        ));
-    }
-
     // Guard: reject known-interactive commands that should use the `command` tool
+    let lower_cmd = cmd.to_lowercase();
     let interactive_prefixes = [
         "sudo ",
         "doas ",
@@ -249,6 +261,24 @@ mod tests {
         let result = execute_content("cat ~/.ssh/id_rsa", &config);
         assert!(result.contains("DENIED"));
         assert!(result.contains("sensitive path"));
+    }
+
+    #[test]
+    fn test_run_command_follows_the_sensitive_file_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let key = home.path().join(".ssh/id_rsa");
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(&key, "a line of the key").unwrap();
+        let mut config = test_config_with_allowlist(vec!["cat".into()]);
+        let cmd = format!("cat {}", key.display());
+
+        assert!(execute_content(&cmd, &config).contains("DENIED: command references a sensitive"));
+        config.tools.sensitive_file_access = SensitiveFileAccess::Ask;
+        assert!(must_ask(&cmd, &config));
+        assert!(!must_ask("cat README.md", &config));
+        config.tools.sensitive_file_access = SensitiveFileAccess::Allow;
+        assert!(!must_ask(&cmd, &config));
+        assert!(execute_content(&cmd, &config).contains("a line of the key"));
     }
 
     #[test]

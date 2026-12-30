@@ -231,8 +231,11 @@ fn execute_run_command(input: &serde_json::Value, config: &Config) -> Result<Str
     if cmd.is_empty() {
         return Err("command is required".to_string());
     }
+    // Another program asks, so the user's own setting for nsh does not count.
+    let mut config = config.clone();
+    config.tools.sensitive_file_access = SensitiveFileAccess::Block;
     let outcome =
-        crate::tools::run_command::execute_outcome(cmd, config).map_err(|e| e.to_string())?;
+        crate::tools::run_command::execute_outcome(cmd, &config).map_err(|e| e.to_string())?;
     Ok(outcome.into_content())
 }
 
