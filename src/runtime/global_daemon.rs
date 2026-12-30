@@ -679,7 +679,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(300);
 
 /// The settings as they are in the file now, because the daemon runs for days. None while
 /// the file has a mistake: `Config::load` then gives the defaults, which can name another
-/// provider and lack the user's redaction patterns.
+/// provider, lack the user's redaction patterns and have remote access off.
 fn reload_config() -> Option<crate::config::Config> {
     let text = std::fs::read_to_string(crate::config::Config::path()).unwrap_or_default();
     toml::from_str::<toml::Table>(&text).ok()?;
@@ -689,8 +689,7 @@ fn reload_config() -> Option<crate::config::Config> {
 /// Remote access keeps an idle daemon up, because nothing on this machine would start
 /// it again for a remote device. The user can switch it off while the daemon runs.
 fn remote_access_is_on() -> bool {
-    cfg!(feature = "remote")
-        && crate::config::Config::load().is_ok_and(|config| config.remote.enabled)
+    cfg!(feature = "remote") && reload_config().is_none_or(|config| config.remote.enabled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2697,6 +2696,9 @@ pub(crate) mod tests_lifecycle {
         std::fs::write(&config, "[remote]\nenabled = true\n").unwrap();
 
         let running = start_accept_loop(Duration::from_millis(200));
+        assert!(running.ended.recv_timeout(Duration::from_millis(800)).is_err());
+        // Somebody edits the file and makes a mistake.
+        std::fs::write(&config, "[remote]\nenabled = tru\n").unwrap();
         assert!(running.ended.recv_timeout(Duration::from_millis(800)).is_err());
 
         std::fs::write(&config, "[remote]\nenabled = false\n").unwrap();
