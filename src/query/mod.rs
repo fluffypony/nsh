@@ -54,6 +54,30 @@ fn push_wrapped_tool_result(
     });
 }
 
+fn build_relevant_history_xml(hits: &[crate::db::HistoryMatch], config: &Config) -> String {
+    let mut xml = String::new();
+    if hits.is_empty() {
+        return xml;
+    }
+    let clean = |text: &str| {
+        crate::util::xml_escape(&crate::redact::redact_secrets(text, &config.redaction))
+    };
+    xml.push_str("<relevant_history_from_db>\n");
+    for hit in hits {
+        xml.push_str("  <entry>\n");
+        xml.push_str(&format!(
+            "    <historical_command>{}</historical_command>\n",
+            clean(&hit.command)
+        ));
+        if let Some(summary) = &hit.summary {
+            xml.push_str(&format!("    <summary>{}</summary>\n", clean(summary)));
+        }
+        xml.push_str("  </entry>\n");
+    }
+    xml.push_str("</relevant_history_from_db>\n");
+    xml
+}
+
 /// Apply the standard redact → sanitize pipeline to tool output content.
 fn finalize_tool_content(content: &str, config: &Config) -> String {
     let redacted = crate::redact::redact_secrets(content, &config.redaction);
@@ -416,24 +440,7 @@ async fn initialize_query_session<'a>(
     if should_search_history {
         let search_term = crate::util::truncate_bytes(&original_query, 200);
         let history_hits = db.search_history(search_term, 5).unwrap_or_default();
-        if !history_hits.is_empty() {
-            relevant_history_xml.push_str("<relevant_history_from_db>\n");
-            for hit in &history_hits {
-                relevant_history_xml.push_str("  <entry>\n");
-                relevant_history_xml.push_str(&format!(
-                    "    <historical_command>{}</historical_command>\n",
-                    crate::util::xml_escape(&hit.command)
-                ));
-                if let Some(summary) = &hit.summary {
-                    relevant_history_xml.push_str(&format!(
-                        "    <summary>{}</summary>\n",
-                        crate::util::xml_escape(summary)
-                    ));
-                }
-                relevant_history_xml.push_str("  </entry>\n");
-            }
-            relevant_history_xml.push_str("</relevant_history_from_db>\n");
-        }
+        relevant_history_xml = build_relevant_history_xml(&history_hits, config);
     }
 
     // ── Active Memory Retrieval ──────────────────────
@@ -2070,6 +2077,32 @@ mod query_loop_tests {
             requests.try_recv(),
             Ok(crate::daemon::DaemonRequest::EnsureCLIProxyApi)
         ));
+    }
+
+    #[test]
+    fn history_in_the_system_prompt_has_no_secrets() {
+        let hit = |command: &str, summary: Option<&str>| crate::db::HistoryMatch {
+            id: 1,
+            session_id: "s".into(),
+            command: command.into(),
+            cwd: None,
+            exit_code: Some(0),
+            started_at: String::new(),
+            output: None,
+            summary: summary.map(str::to_string),
+            cmd_highlight: command.into(),
+            output_highlight: None,
+        };
+        let hits = [
+            hit("mysql --password=pw123 shop > shop.sql", None),
+            hit("psql", Some("Logged in to postgres://app:s3cretPw@db/app")),
+        ];
+        let xml = super::build_relevant_history_xml(&hits, &crate::config::Config::default());
+        assert!(xml.contains("mysql --"), "{xml}");
+        assert!(xml.contains("Logged in to"), "{xml}");
+        assert!(!xml.contains("pw123") && !xml.contains("s3cretPw"), "{xml}");
+
+        assert_eq!(super::build_relevant_history_xml(&[], &crate::config::Config::default()), "");
     }
 
     #[tokio::test]
