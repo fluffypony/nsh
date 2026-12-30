@@ -173,6 +173,7 @@ fn execute(
                 original_query,
                 &request,
                 config,
+                true,
                 Some(&result),
             );
         }
@@ -214,6 +215,9 @@ fn execute(
             original_query,
             &request,
             config,
+            // The prompt runs it at once, and no hook reports how it ended. As executed, it does
+            // not get the result of the next command that the user types.
+            plan.execute_via_shell_autorun && !json_output,
             None,
         );
     }
@@ -606,6 +610,7 @@ fn record_command_execution(
     original_query: &str,
     request: &CommandRequest,
     config: &crate::config::Config,
+    executed: bool,
     result: Option<&ImmediateCommandResult>,
 ) {
     let risk = request.risk.to_string();
@@ -619,7 +624,7 @@ fn record_command_execution(
             response_type: "command",
             response: &request.command,
             explanation: Some(&request.explanation),
-            executed: result.is_some(),
+            executed,
             pending: request.pending && result.is_none(),
             audit_risk: Some(risk.as_str()),
         },
@@ -1392,6 +1397,11 @@ mod tests {
         assert_eq!(payload["command"].as_str().unwrap(), "cd /tmp");
         assert!(payload["autorun"].as_bool().unwrap());
         let _ = std::fs::remove_file(&json_file);
+
+        // The result of the next command is not its result. A suggestion waits for one.
+        assert_eq!(db.find_pending_conversation(session).unwrap(), None);
+        execute(&input, "cd /tmp", &db, session, false, &config, false, false).unwrap();
+        assert!(db.find_pending_conversation(session).unwrap().is_some());
     }
 
     #[test]
