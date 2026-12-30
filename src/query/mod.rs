@@ -1451,13 +1451,14 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                         .as_str()
                                         .filter(|s| *s != "all")
                                         .map(crate::memory::types::MemoryType::parse)
-                                        .transpose()?;
+                                        .transpose()
+                                        .map_err(anyhow::Error::from);
                                     let q = input["query"].as_str().unwrap_or("");
                                     let lim =
                                         (input["limit"].as_u64().unwrap_or(10) as usize).min(50);
-                                    match crate::tools::memory::execute_search_memory(
-                                        db, mt, q, lim,
-                                    ) {
+                                    match mt.and_then(|mt| {
+                                        crate::tools::memory::execute_search_memory(db, mt, q, lim)
+                                    }) {
                                         Ok(results) => (results, false),
                                         Err(e) => (format!("Error: {e}"), true),
                                     }
@@ -1485,14 +1486,17 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 "store_memory" => {
                                     let memory_type = crate::memory::types::MemoryType::parse(
                                         input["memory_type"].as_str().unwrap_or(""),
-                                    )?;
+                                    )
+                                    .map_err(anyhow::Error::from);
                                     let data =
                                         input.get("data").cloned().unwrap_or(serde_json::json!({}));
-                                    match crate::tools::memory::execute_store_memory(
-                                        db,
-                                        memory_type,
-                                        &data,
-                                    ) {
+                                    match memory_type.and_then(|memory_type| {
+                                        crate::tools::memory::execute_store_memory(
+                                            db,
+                                            memory_type,
+                                            &data,
+                                        )
+                                    }) {
                                         Ok(msg) => (msg, false),
                                         Err(e) => (format!("Error: {e}"), true),
                                     }
@@ -2117,6 +2121,61 @@ mod query_loop_tests {
         run_agent_tool_loop(&mut session)
             .await
             .expect("query loop should finish");
+    }
+
+    fn tool_events(calls: &[(&str, serde_json::Value)]) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        for (index, (name, input)) in calls.iter().enumerate() {
+            events.push(StreamEvent::ToolUseStart {
+                id: format!("{name}-{index}"),
+                name: name.to_string(),
+            });
+            events.push(StreamEvent::ToolUseDelta(input.to_string()));
+            events.push(StreamEvent::ToolUseEnd);
+        }
+        events.push(StreamEvent::Done { usage: None });
+        events
+    }
+
+    /// Runs the calls in one round, then `done`. Returns the text and the error flag of each result.
+    async fn tool_results(
+        config: &Config,
+        session_id: &str,
+        calls: &[(&str, serde_json::Value)],
+    ) -> anyhow::Result<Vec<(String, bool)>> {
+        let db = crate::db::Db::open_in_memory()?;
+        db.create_session(session_id, "tty0", "zsh", 1234)?;
+        let streams = vec![tool_events(calls), done_tool_events("finished")];
+        let mut session = build_test_session(config, &db, session_id, streams);
+        run_agent_tool_loop(&mut session).await?;
+        let results = session.prompt.messages.iter().flat_map(|m| &m.content);
+        Ok(results
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn an_unknown_memory_type_is_a_tool_error() {
+        let results = tool_results(
+            &Config::default(),
+            "memory_type",
+            &[
+                ("search_memory", serde_json::json!({"query": "x", "memory_type": "facts"})),
+                ("store_memory", serde_json::json!({"memory_type": "facts", "data": {}})),
+            ],
+        )
+        .await
+        .expect("the query goes on");
+
+        assert_eq!(results.len(), 2, "{results:?}");
+        for (content, is_error) in results {
+            assert!(is_error && content.contains("unknown memory type: 'facts'"), "{content}");
+        }
     }
 
     #[tokio::test]
