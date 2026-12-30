@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
 use crate::config::{Config, SensitiveFileAccess};
-use crate::tools::{ToolDefinition, ToolInvocationContext};
+use crate::tools::{ToolDefinition, ToolInvocationContext, ToolInvocationOutcome};
 
 // ── JSON-RPC Types ─────────────────────────────────────────────────
 
@@ -111,13 +111,12 @@ fn execute_tool(
         "man_page" => execute_man_page(input),
         "skill_exists" => execute_skill_exists(input),
         "run_command" => execute_run_command(input, config),
-        _ => Err(format!("Unknown tool: {name}")),
+        _ => Err(anyhow::anyhow!("Unknown tool: {name}")),
     };
 
-    let (text, is_error) = match result {
-        Ok(text) => (text, false),
-        Err(e) => (format!("Error: {e}"), true),
-    };
+    let (text, is_error) = result
+        .unwrap_or_else(|e| ToolInvocationOutcome::failure(format!("Error: {e}")))
+        .into_parts();
     // Every result leaves nsh here, so no tool can forget to redact.
     let text = crate::redact::redact_secrets(&text, &config.redaction);
     serde_json::json!({
@@ -130,98 +129,91 @@ fn execute_search_history(
     input: &serde_json::Value,
     db: &crate::db::Db,
     config: &Config,
-) -> Result<String, String> {
+) -> anyhow::Result<ToolInvocationOutcome> {
     let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());
     let ctx = ToolInvocationContext::query("", db, &session_id, false, config, false);
-    let result = crate::tools::search_history::invoke(input, &ctx).map_err(|e| e.to_string())?;
-    Ok(result
-        .into_outcome_or_failure("search_history")
-        .into_content())
+    let result = crate::tools::search_history::invoke(input, &ctx)?;
+    Ok(result.into_outcome_or_failure("search_history"))
 }
 
-fn execute_search_memory(input: &serde_json::Value, db: &crate::db::Db) -> Result<String, String> {
+fn execute_search_memory(
+    input: &serde_json::Value,
+    db: &crate::db::Db,
+) -> anyhow::Result<ToolInvocationOutcome> {
     let query = input["query"].as_str().unwrap_or("");
     let memory_type_str = input["memory_type"].as_str().unwrap_or("all");
     let limit = input["limit"].as_u64().unwrap_or(10) as usize;
     let memory_type = if memory_type_str == "all" {
         None
     } else {
-        Some(
-            crate::memory::types::MemoryType::parse(memory_type_str)
-                .map_err(|e| e.to_string())?,
-        )
+        Some(crate::memory::types::MemoryType::parse(memory_type_str)?)
     };
     let conn = &db.conn;
-    let results =
-        crate::memory::search::search_all(conn, query, memory_type, limit)
-            .map_err(|e| e.to_string())?;
+    let results = crate::memory::search::search_all(conn, query, memory_type, limit)?;
     if results.is_empty() {
-        return Ok("No matching memories found.".to_string());
+        return Ok(ToolInvocationOutcome::success(
+            "No matching memories found.",
+        ));
     }
     let mut out = String::new();
     for r in &results {
         out.push_str(&format!("[{}] {}: {}\n", r.memory_type, r.id, r.summary));
     }
-    Ok(out)
+    Ok(ToolInvocationOutcome::success(out))
 }
 
-fn execute_read_file(input: &serde_json::Value, config: &Config) -> Result<String, String> {
-    let outcome = crate::tools::read_file::execute_outcome_with_access(
+fn execute_read_file(
+    input: &serde_json::Value,
+    config: &Config,
+) -> anyhow::Result<ToolInvocationOutcome> {
+    crate::tools::read_file::execute_outcome_with_access(
         input,
         SensitiveFileAccess::Block,
         &config.redaction,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(outcome.into_content())
 }
 
-fn execute_grep_file(input: &serde_json::Value, config: &Config) -> Result<String, String> {
-    let outcome = crate::tools::grep_file::execute_outcome_with_access(
+fn execute_grep_file(
+    input: &serde_json::Value,
+    config: &Config,
+) -> anyhow::Result<ToolInvocationOutcome> {
+    crate::tools::grep_file::execute_outcome_with_access(
         input,
         SensitiveFileAccess::Block,
         &config.redaction,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(outcome.into_content())
 }
 
-fn execute_list_directory(input: &serde_json::Value) -> Result<String, String> {
-    let outcome = crate::tools::list_directory::execute_outcome_with_access(
-        input,
-        SensitiveFileAccess::Block,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(outcome.into_content())
+fn execute_list_directory(input: &serde_json::Value) -> anyhow::Result<ToolInvocationOutcome> {
+    crate::tools::list_directory::execute_outcome_with_access(input, SensitiveFileAccess::Block)
 }
 
-fn execute_glob(input: &serde_json::Value) -> Result<String, String> {
-    let outcome =
-        crate::tools::glob::execute_outcome_with_access(input, SensitiveFileAccess::Block)
-            .map_err(|e| e.to_string())?;
-    Ok(outcome.into_content())
+fn execute_glob(input: &serde_json::Value) -> anyhow::Result<ToolInvocationOutcome> {
+    crate::tools::glob::execute_outcome_with_access(input, SensitiveFileAccess::Block)
 }
 
-fn execute_man_page(input: &serde_json::Value) -> Result<String, String> {
+fn execute_man_page(input: &serde_json::Value) -> anyhow::Result<ToolInvocationOutcome> {
     let cmd = input["command"].as_str().unwrap_or("");
     let section = input["section"].as_u64().map(|s| s as u8);
-    crate::tools::man_page::execute(cmd, section).map_err(|e| e.to_string())
+    crate::tools::man_page::execute(cmd, section).map(ToolInvocationOutcome::success)
 }
 
-fn execute_skill_exists(input: &serde_json::Value) -> Result<String, String> {
-    crate::tools::skill_exists::execute(input).map_err(|e| e.to_string())
+fn execute_skill_exists(input: &serde_json::Value) -> anyhow::Result<ToolInvocationOutcome> {
+    crate::tools::skill_exists::execute(input).map(ToolInvocationOutcome::success)
 }
 
-fn execute_run_command(input: &serde_json::Value, config: &Config) -> Result<String, String> {
+fn execute_run_command(
+    input: &serde_json::Value,
+    config: &Config,
+) -> anyhow::Result<ToolInvocationOutcome> {
     let cmd = input["command"].as_str().unwrap_or("");
     if cmd.is_empty() {
-        return Err("command is required".to_string());
+        anyhow::bail!("command is required");
     }
     // Another program asks, so the user's own setting for nsh does not count.
     let mut config = config.clone();
     config.tools.sensitive_file_access = SensitiveFileAccess::Block;
-    let outcome =
-        crate::tools::run_command::execute_outcome(cmd, &config).map_err(|e| e.to_string())?;
-    Ok(outcome.into_content())
+    crate::tools::run_command::execute_outcome(cmd, &config)
 }
 
 // ── Server Main Loop ───────────────────────────────────────────────
@@ -349,6 +341,26 @@ mod tests {
         let result = execute_tool(name, &arguments, config, db);
         let text = result["content"][0]["text"].as_str().unwrap().to_string();
         (text, result["isError"] == true)
+    }
+
+    #[test]
+    fn failed_calls_are_marked_as_errors() {
+        let mut config = Config::default();
+        config.tools.run_command_allowlist = vec!["echo".into()];
+        for (tool, arguments, expected_error) in [
+            ("read_file", json!({"path": "/no/such/file"}), true),
+            (
+                "grep_file",
+                json!({"path": "/no/such/file", "pattern": "x"}),
+                true,
+            ),
+            ("run_command", json!({"command": "echo a && echo b"}), true),
+            ("run_command", json!({}), true),
+            ("run_command", json!({"command": "echo hello"}), false),
+        ] {
+            let (text, is_error) = call(tool, arguments, &config, &test_db());
+            assert_eq!(is_error, expected_error, "{tool}: {text}");
+        }
     }
 
     #[test]
