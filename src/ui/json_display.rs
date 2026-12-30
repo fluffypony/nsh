@@ -9,6 +9,9 @@ thread_local! {
     /// What `emit` got on this thread.
     pub(crate) static TEST_EVENTS: std::cell::RefCell<Vec<serde_json::Value>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// What `print_to_stderr` got on this thread.
+    pub(crate) static TEST_STDERR: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
 }
 
 /// From now on stdout is for events, and stderr gets text without terminal codes.
@@ -29,6 +32,8 @@ pub fn emit(event: &serde_json::Value) {
 }
 
 pub fn print_to_stderr(text: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    TEST_STDERR.with_borrow_mut(|shown| shown.push_str(&text.to_string()));
     if is_on() {
         std::eprint!("{}", crate::ansi::strip(text.to_string().as_bytes()));
     } else {

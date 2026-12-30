@@ -38,7 +38,7 @@ impl CommandRequest {
 }
 
 struct CommandExecutionPlan {
-    auto_execute_pending: bool,
+    runs_unasked: bool,
     should_execute_immediately: bool,
     execute_via_shell_autorun: bool,
     declined: bool,
@@ -149,7 +149,8 @@ fn execute(
         eprintln!("\x1b[2m    (To autorun elevated commands, set `execution.allow_unsafe_autorun = true`)\x1b[0m");
     }
 
-    if matches!(request.risk, RiskLevel::Safe) && plan.auto_execute_pending && !json_output {
+    // The questions and the other ratings show the command themselves
+    if request.risk == RiskLevel::Safe && plan.runs_unasked && !json_output {
         eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
     }
 
@@ -190,10 +191,10 @@ fn execute(
             request.pending,
             plan.execute_via_shell_autorun,
         )?;
-        // The other ratings and the questions have shown the command already
         if NO_PROMPT.load(std::sync::atomic::Ordering::SeqCst)
             && request.risk == RiskLevel::Safe
             && !request.pending
+            && !plan.runs_unasked
             && !json_output
             && config.execution.mode != "confirm"
         {
@@ -378,7 +379,7 @@ fn plan_command_execution(
 
     let should_execute_immediately = runs_unasked || approved;
     CommandExecutionPlan {
-        auto_execute_pending,
+        runs_unasked,
         should_execute_immediately,
         execute_via_shell_autorun: should_execute_immediately && !request.pending,
         // In the other modes a "no" leaves the command on the prompt, to edit
@@ -1285,6 +1286,26 @@ mod tests {
                 assert!(content.contains("[exit code: 0]"));
             }
             CommandExecutionOutcome::Terminal => panic!("expected ContinueWithResult"),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_command_that_runs_unasked_is_shown_once() {
+        let _home = setup_temp_home();
+        let session = "test_autorun_shown";
+        let db = test_db_with_session(session);
+        let default = crate::config::Config::default();
+        let mut autorun = crate::config::Config::default();
+        autorun.execution.mode = "autorun".into();
+        for (config, force_autorun) in [(&default, true), (&autorun, false)] {
+            for pending in [true, false] {
+                let input = serde_json::json!({"command": "echo 4711", "pending": pending});
+                crate::json_display::TEST_STDERR.take();
+                execute(&input, "q", &db, session, false, config, force_autorun, false).unwrap();
+                let shown = crate::json_display::TEST_STDERR.take();
+                assert_eq!(shown.matches("$ echo 4711").count(), 1, "{shown}");
+            }
         }
     }
 
