@@ -9,13 +9,15 @@ if (-not (Get-Module PSReadLine) -or [Console]::IsInputRedirected -or [Console]:
 
 # Auto-wrap once on non-Windows platforms so init and daemon share
 # the same session identity. Native Windows currently has no PTY wrap.
-if (-not $IsWindows -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WRAP) {
+# A saved copy of this script can outlive nsh.
+if (-not $IsWindows -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WRAP -and (Get-Command nsh -ErrorAction Ignore)) {
     if (-not $env:NSH_WRAP_SESSION_ID) {
         $env:NSH_WRAP_SESSION_ID = "__SESSION_ID__"
     }
     # Wrap this shell, not $SHELL
     & nsh wrap --shell (Get-Process -Id $PID).Path
-    return
+    # `exit` would end only the profile
+    [Environment]::Exit($LASTEXITCODE)
 }
 
 # ── Always-run: exports, functions, prompt ──────────────

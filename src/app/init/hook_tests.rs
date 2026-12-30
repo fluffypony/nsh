@@ -32,6 +32,7 @@ case "$1 $2 $3" in
     "session last-cwd "*) echo "$HOME/last" ;;
     "parse-pending-json "*) cat "$HOME/$2" ;;
     "redact-next "*) : > "$HOME/.nsh/redact_next_test" ;;
+    "wrap "*) exit 7 ;;
     "query -- fail") echo "no answer"; exit 5 ;;
     "query "*) echo "an answer" ;;
 esac
@@ -363,7 +364,23 @@ fn every_shell_wraps_itself() {
                 );
                 assert_eq!(wrap[3..], ["--no-login"], "{name}");
             }
+            // Behind the wrapped shell there is no second one without hooks
+            assert_eq!(shell.wait_for_end(), Some(7), "{name}:\n{}", shell.screen());
         }
+    }
+}
+
+/// A saved copy of the hooks can outlive nsh. It must not end every new shell.
+#[test]
+fn powershell_starts_when_nsh_is_gone() {
+    for program in installed("pwsh") {
+        let (home, mut command) = prepare(&program, "", "");
+        let profile = home.path().join(".config/powershell/profile.ps1");
+        std::fs::rename(home.path().join("hooks"), profile).unwrap();
+        std::fs::remove_file(home.path().join("bin/nsh")).unwrap();
+        command.env_remove("NSH_NO_WRAP").env("PATH", "/usr/bin:/bin");
+        let mut shell = Shell::spawn((home, command));
+        shell.wait_for_prompt(0);
     }
 }
 
