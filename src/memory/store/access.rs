@@ -94,6 +94,8 @@ impl<'a> MemoryStoreAccess<'a> {
         })
     }
 
+    /// The mark of the first scan stays. Without it, the next start of the daemon would fill the
+    /// memory from the user's config files again.
     pub fn clear_all(&self) -> anyhow::Result<()> {
         self.conn.execute_batch(
             "DELETE FROM episodic_memory;
@@ -102,7 +104,7 @@ impl<'a> MemoryStoreAccess<'a> {
              DELETE FROM resource_memory;
              DELETE FROM knowledge_vault;
              UPDATE core_memory SET value = '', updated_at = datetime('now');
-             DELETE FROM memory_config WHERE key IN ('last_decay_at', 'last_reflection_at', 'last_bootstrap_at');",
+             DELETE FROM memory_config WHERE key IN ('last_decay_at', 'last_reflection_at');",
         )?;
         Ok(())
     }

@@ -401,7 +401,10 @@ mod tests {
         mem.update_core_block(CoreLabel::Human, CoreOp::Append, "test")
             .unwrap();
         mem.record_event(ingestion::make_test_event("vim diary.txt", 0));
+        let scanned = "UPDATE memory_config SET value = datetime('now') WHERE key = 'last_bootstrap_at'";
+        mem.db.lock().unwrap().execute(scanned, []).unwrap();
         mem.clear_all().unwrap();
+        assert!(mem.has_bootstrapped(), "the scan of the config files would start again");
         assert!(mem.ingestion_buffer.lock().unwrap().is_empty());
         let blocks = mem.core_memory().unwrap();
         let human = blocks.iter().find(|b| b.label == CoreLabel::Human).unwrap();
