@@ -277,6 +277,8 @@ pub fn start_sidecar(port: u16) -> Result<Child> {
     // The port is in the config. The sidecar has no option for it, and it ends
     // when it gets an option that it does not know.
     let child = Command::new(&exe)
+        // The sidecar loads the .env file of its folder. A project must not control it.
+        .current_dir(nsh_dir())
         .arg("--config")
         .arg(&cfg)
         .stdout(std::process::Stdio::from(out))
@@ -462,6 +464,7 @@ pub fn run_oauth_login(provider: &str) -> Result<bool> {
         _ => generate_config(8317)?,
     };
     let mut child = Command::new(&exe)
+        .current_dir(nsh_dir())
         .arg(flag)
         .arg("--no-browser")
         .arg("--config")
@@ -757,6 +760,21 @@ close($server->accept) while 1;
         assert!(!running, "another program must not count as the sidecar");
         assert!(started, "the sidecar should be started on port {port}");
         assert_eq!(other_ended, None, "the other program must be left alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn the_sidecar_does_not_run_in_the_folder_of_the_user() {
+        let (home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
+        install_sidecar("#!/bin/sh\npwd -P >> \"$HOME/folders\"\n");
+
+        start_sidecar(8317).unwrap().wait().unwrap();
+        run_oauth_login("claude_sub").unwrap();
+
+        let folder = nsh_dir().canonicalize().unwrap();
+        let folders = std::fs::read_to_string(home.path().join("folders")).unwrap();
+        assert_eq!(folders, format!("{0}\n{0}\n", folder.display()));
     }
 
     #[cfg(unix)]
