@@ -635,8 +635,8 @@ fn update_time_budget(session: &mut QuerySession<'_>, loop_state: &mut QueryLoop
     });
 }
 
-fn ensure_query_not_cancelled(session: &QuerySession<'_>) -> anyhow::Result<()> {
-    if session.llm.cancelled.load(Ordering::SeqCst) {
+fn ensure_query_not_cancelled(cancelled: &AtomicBool) -> anyhow::Result<()> {
+    if cancelled.load(Ordering::SeqCst) {
         eprint!("\x1b[0m");
         eprintln!("\nnsh: interrupted");
         anyhow::bail!("interrupted");
@@ -876,7 +876,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
 
         update_time_budget(session, &mut loop_state);
-        if let Err(error) = ensure_query_not_cancelled(session) {
+        if let Err(error) = ensure_query_not_cancelled(&cancelled) {
             mcp_client.lock().await.shutdown().await;
             return Err(error);
         }
@@ -1567,11 +1567,18 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 let extension_timeout =
                                     config.execution.tool_timeout_extension_seconds;
                                 futs.push(Box::pin(async move {
+                                    let abandoned = Arc::new(AtomicBool::new(false));
+                                    // Dropping this future does not stop a blocking task,
+                                    // so tell it
+                                    let _guard = scopeguard::guard(Arc::clone(&abandoned), |flag| {
+                                        flag.store(true, Ordering::Relaxed);
+                                    });
                                     let task = tokio::task::spawn_blocking(move || {
                                         execute_sync_tool_outcome(
                                             &name_for_exec,
                                             &input,
                                             &cfg_clone,
+                                            &abandoned,
                                         )
                                     });
                                     let result = match execute_with_timeout(
@@ -1589,7 +1596,25 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 }
             }
 
-            let results = futures::future::join_all(futs).await;
+            let interrupted = async {
+                while !cancelled.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            };
+            // An interrupt drops the calls, and that stops them
+            let results = tokio::select! {
+                results = futures::future::join_all(futs) => results,
+                () = interrupted => {
+                    for id in input_map.keys() {
+                        tool_results.log(id, true);
+                    }
+                    Vec::new()
+                }
+            };
+            if let Err(error) = ensure_query_not_cancelled(&cancelled) {
+                mcp_client.lock().await.shutdown().await;
+                return Err(error);
+            }
             for (id, name, result) in results {
                 let (content, is_error) = match result {
                     Ok(outcome) => {
@@ -1765,6 +1790,7 @@ fn execute_sync_tool_outcome(
     name: &str,
     input: &serde_json::Value,
     config: &Config,
+    abandoned: &AtomicBool,
 ) -> anyhow::Result<tools::ToolInvocationOutcome> {
     let sfa_read = config.tools.sensitive_file_access;
     match name {
@@ -1778,7 +1804,7 @@ fn execute_sync_tool_outcome(
         "glob" => tools::glob::execute_outcome_with_access(input, sfa_read),
         "run_command" => {
             let cmd = input["command"].as_str().unwrap_or("");
-            tools::run_command::execute_outcome(cmd, config, true)
+            tools::run_command::execute_outcome(cmd, config, true, abandoned)
         }
         "man_page" => {
             let cmd = input["command"].as_str().unwrap_or("");

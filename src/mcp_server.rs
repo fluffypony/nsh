@@ -212,7 +212,7 @@ fn execute_run_command(
     // Another program asks, so the user's own setting for nsh does not count.
     let mut config = config.clone();
     config.tools.sensitive_file_access = SensitiveFileAccess::Block;
-    crate::tools::run_command::execute_outcome(cmd, &config, false)
+    crate::tools::run_command::execute_outcome(cmd, &config, false, &Default::default())
 }
 
 // ── Server Main Loop ───────────────────────────────────────────────

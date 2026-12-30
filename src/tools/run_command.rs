@@ -2,6 +2,8 @@ use crate::config::{Config, SensitiveFileAccess};
 use crate::redact;
 use crate::tools::ToolInvocationOutcome;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 fn is_shell_operator_token(token: &str) -> bool {
     matches!(
@@ -43,11 +45,13 @@ fn must_ask(cmd: &str, config: &Config) -> bool {
 }
 
 /// `can_ask` is false in the MCP server. Its terminal belongs to the client, so a question would
-/// stop the server and take the next line typed there as the answer.
+/// stop the server and take the next line typed there as the answer. `abandoned` is set when
+/// nobody waits for the result any more.
 pub fn execute_outcome(
     cmd: &str,
     config: &Config,
     can_ask: bool,
+    abandoned: &AtomicBool,
 ) -> anyhow::Result<ToolInvocationOutcome> {
     #[cfg(not(windows))]
     let mut parsed_argv = {
@@ -172,39 +176,22 @@ pub fn execute_outcome(
             !crate::json_display::is_on(),
         );
 
-        let timeout_secs = config.execution.tool_timeout_seconds.max(30);
-        let mut start = std::time::Instant::now();
+        // The query has a time limit of its own, and asks the user about it
+        let limit = Duration::from_secs(config.execution.tool_timeout_seconds.max(30));
+        let start = Instant::now();
         let status = loop {
-            match pumped.child.try_wait()? {
-                Some(status) => break status,
-                None => {
-                    if start.elapsed().as_secs() >= timeout_secs {
-                        if !can_ask {
-                            let _ = pumped.child.kill();
-                            let _ = pumped.child.wait();
-                            return Ok(ToolInvocationOutcome::failure(format!(
-                                "Command timed out after {timeout_secs}s and was stopped."
-                            )));
-                        }
-                        eprint!(
-                            "\x1b[1;33mCommand running > {}s. Continue waiting? [Y/n]\x1b[0m ",
-                            timeout_secs
-                        );
-                        let _ = std::io::Write::flush(&mut std::io::stderr());
-                        if !crate::tools::read_tty_confirmation_default_yes() {
-                            let _ = pumped.child.kill();
-                            let _ = pumped.child.wait();
-                            return Ok(ToolInvocationOutcome::failure(format!(
-                                "Command timed out after {}s. User cancelled.",
-                                timeout_secs
-                            )));
-                        } else {
-                            start = std::time::Instant::now();
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
+            if let Some(status) = pumped.child.try_wait()? {
+                break status;
             }
+            let is_late = !can_ask && start.elapsed() >= limit;
+            if is_late || abandoned.load(Ordering::Relaxed) {
+                pumped.kill_tree();
+                return Ok(ToolInvocationOutcome::failure(format!(
+                    "Command timed out after {}s and was stopped.",
+                    start.elapsed().as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         };
 
         let (stdout_str, stderr_str) = pumped.finish();
@@ -240,7 +227,7 @@ mod tests {
     }
 
     fn execute_content(cmd: &str, config: &Config) -> String {
-        execute_outcome(cmd, config, true).unwrap().into_content()
+        execute_outcome(cmd, config, true, &AtomicBool::new(false)).unwrap().into_content()
     }
 
     #[test]

@@ -444,8 +444,7 @@ fn execute_pending_command(
                                 );
                                 let _ = std::io::Write::flush(&mut std::io::stderr());
                                 if !crate::tools::read_tty_confirmation_safe() {
-                                    let _ = pumped.child.kill();
-                                    let _ = pumped.child.wait();
+                                    pumped.kill_tree();
                                     return ImmediateCommandResult {
                                         output_content: format!(
                                             "Command timed out after {}s (user cancelled wait)",
