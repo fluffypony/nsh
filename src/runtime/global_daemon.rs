@@ -2632,11 +2632,10 @@ fn handle_sidecar_requests_inline(req: &DaemonRequest) -> Option<DaemonResponse>
         }
         #[cfg(feature = "remote")]
         DaemonRequest::RemoteRevoke { node_id } => {
-            match crate::config::remove_remote_allowed_key(node_id) {
-                Ok(true) => Some(DaemonResponse::ok()),
-                Ok(false) => Some(DaemonResponse::error("key not found")),
-                Err(e) => Some(DaemonResponse::error(e.to_string())),
-            }
+            Some(match crate::runtime::remote::revoke_key(node_id) {
+                Ok(()) => DaemonResponse::ok(),
+                Err(e) => DaemonResponse::error(e.to_string()),
+            })
         }
         _ => None,
     }

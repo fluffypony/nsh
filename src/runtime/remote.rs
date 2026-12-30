@@ -25,8 +25,35 @@ static HOME_RELAY_URL: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
 /// Send a best-effort state push to all connected peers via unreliable datagrams.
 pub fn broadcast_datagram(payload: &[u8]) {
     if let Ok(mut conns) = ACTIVE_CONNECTIONS.lock() {
-        conns.retain(|c| c.send_datagram(payload.to_vec().into()).is_ok());
+        // Keep a connection whose datagram failed: revoke_key must find it.
+        conns.retain(|c| c.close_reason().is_none());
+        for c in conns.iter() {
+            let _ = c.send_datagram(payload.to_vec().into());
+        }
     }
+}
+
+/// Remove a device's key from the config and close its open connections.
+/// `nsh remote revoke` removes the key before it asks the daemon, so a key
+/// that is already gone is not an error.
+pub fn revoke_key(node_id: &str) -> anyhow::Result<()> {
+    let removed = crate::config::remove_remote_allowed_key(node_id);
+    let revoked = [node_id.to_string()];
+    let conns = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    for c in conns.iter() {
+        if crate::runtime::remote_key::is_key_allowed(&c.remote_id(), &revoked) {
+            crate::runtime::global_daemon::log_daemon("iroh.revoked", node_id);
+            c.close(1u32.into(), b"unauthorized");
+        }
+    }
+    removed.map(|_| ())
+}
+
+fn is_allowed_now(remote_id: &iroh::EndpointId) -> bool {
+    let allowed_keys = crate::config::Config::load()
+        .map(|c| c.remote.allowed_keys)
+        .unwrap_or_default();
+    crate::runtime::remote_key::is_key_allowed(remote_id, &allowed_keys)
 }
 
 pub fn live_peer_counts() -> (u32, u32) {
@@ -80,10 +107,7 @@ impl iroh::endpoint::EndpointHooks for NshAuthHook {
     ) -> impl std::future::Future<Output = iroh::endpoint::AfterHandshakeOutcome> + Send + 'a {
         async move {
             let remote_id = info.remote_id();
-            let allowed_keys = crate::config::Config::load()
-                .map(|c| c.remote.allowed_keys)
-                .unwrap_or_default();
-            if crate::runtime::remote_key::is_key_allowed(&remote_id, &allowed_keys) {
+            if is_allowed_now(&remote_id) {
                 iroh::endpoint::AfterHandshakeOutcome::accept()
             } else {
                 crate::runtime::global_daemon::log_daemon(
@@ -197,13 +221,17 @@ impl iroh::protocol::ProtocolHandler for NshRemoteHandler {
         let remote_id = connection.remote_id();
         let remote_id_str = remote_id.to_string();
 
+        // List the connection before the check, so that a revoke that comes
+        // right after the check finds it.
+        if let Ok(mut conns) = ACTIVE_CONNECTIONS.lock() {
+            conns.retain(|c| c.close_reason().is_none());
+            conns.push(connection.clone());
+        }
+
         // Defense-in-depth: the QUIC-layer NshAuthHook should have already
         // rejected unauthorized peers. This check catches edge cases where
         // config was updated between hook check and protocol handling.
-        let allowed_keys = crate::config::Config::load()
-            .map(|c| c.remote.allowed_keys)
-            .unwrap_or_default();
-        if !crate::runtime::remote_key::is_key_allowed(&remote_id, &allowed_keys) {
+        if !is_allowed_now(&remote_id) {
             crate::runtime::global_daemon::log_daemon(
                 "iroh.rejected.defense_in_depth",
                 &remote_id_str,
@@ -215,10 +243,6 @@ impl iroh::protocol::ProtocolHandler for NshRemoteHandler {
         crate::runtime::global_daemon::log_daemon("iroh.accepted", &remote_id_str);
 
         CONNECTED_PEERS.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut conns) = ACTIVE_CONNECTIONS.lock() {
-            conns.retain(|c| c.close_reason().is_none());
-            conns.push(connection.clone());
-        }
 
         // Accept bidirectional streams in a loop
         loop {
@@ -226,6 +250,13 @@ impl iroh::protocol::ProtocolHandler for NshRemoteHandler {
                 Ok(streams) => streams,
                 Err(_) => break,
             };
+
+            // The key can be revoked while the connection is open.
+            if !is_allowed_now(&remote_id) {
+                crate::runtime::global_daemon::log_daemon("iroh.rejected_stream", &remote_id_str);
+                connection.close(1u32.into(), b"unauthorized");
+                break;
+            }
 
             let remote_id_str = remote_id_str.clone();
             tokio::spawn(async move {
@@ -795,9 +826,138 @@ pub struct RemoteStatusPayload {
     pub attached_sessions: u32,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::test_support::temp_home;
+    use serial_test::serial;
+    use std::time::Duration;
+
+    /// An endpoint on the loopback interface, without relay, lookup or port mapping.
+    async fn local_endpoint() -> iroh::Endpoint {
+        iroh::Endpoint::empty_builder()
+            .alpns(vec![ALPN.to_vec()])
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    async fn local_host() -> (iroh::protocol::Router, iroh::EndpointAddr) {
+        let endpoint = local_endpoint().await;
+        let addr = iroh::EndpointAddr::new(endpoint.id()).with_ip_addr(endpoint.bound_sockets()[0]);
+        let router = iroh::protocol::Router::builder(endpoint)
+            .accept(ALPN, NshRemoteHandler)
+            .spawn();
+        (router, addr)
+    }
+
+    /// Sends a request that every stream answers without a session.
+    async fn ask(connection: &iroh::endpoint::Connection) -> anyhow::Result<RemoteResponse> {
+        let (mut send, mut recv) = connection.open_bi().await?;
+        nsh_proto::framing::write_message(&mut send, &RemoteRequest::Detach)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        nsh_proto::framing::read_message(&mut recv)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    async fn wait_until_closed(connection: &iroh::endpoint::Connection) -> String {
+        tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("the connection should be closed")
+            .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn revoke_key_closes_the_open_connection_of_that_device_only() {
+        let _home = temp_home();
+        let (router, addr) = local_host().await;
+        let (phone, tablet) = (local_endpoint().await, local_endpoint().await);
+        let phone_id = phone.id().to_string();
+        crate::config::add_remote_allowed_key(&phone_id).unwrap();
+        crate::config::add_remote_allowed_key(&tablet.id().to_string()).unwrap();
+
+        let phone_connection = phone.connect(addr.clone(), ALPN).await.unwrap();
+        let tablet_connection = tablet.connect(addr, ALPN).await.unwrap();
+        ask(&phone_connection).await.unwrap();
+        ask(&tablet_connection).await.unwrap();
+
+        // A push that is too long to send must not hide the connection from a revoke.
+        broadcast_datagram(&[0; 100_000]);
+        // `nsh remote revoke` removes the key itself before it asks the daemon,
+        // and the daemon answers on a thread without a tokio runtime.
+        assert!(crate::config::remove_remote_allowed_key(&phone_id).unwrap());
+        std::thread::spawn(move || revoke_key(&phone_id))
+            .join()
+            .unwrap()
+            .unwrap();
+
+        let reason = wait_until_closed(&phone_connection).await;
+        assert!(reason.contains("unauthorized"), "{reason}");
+        ask(&tablet_connection).await.unwrap();
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn revoke_key_detaches_an_attached_terminal() {
+        use nsh_proto::framing::{read_message, write_message};
+        let _home = temp_home();
+        let shim = tokio::net::UnixListener::bind(crate::daemon::daemon_socket_path("s1")).unwrap();
+        let (router, addr) = local_host().await;
+        let phone = local_endpoint().await;
+        let phone_id = phone.id().to_string();
+        crate::config::add_remote_allowed_key(&phone_id).unwrap();
+
+        let connection = phone.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let attach = RemoteRequest::Attach {
+            session_id: "s1".into(),
+        };
+        write_message(&mut send, &attach).await.unwrap();
+        let (mut shell, _) = shim.accept().await.unwrap();
+        let _: crate::daemon::DaemonRequest = read_message(&mut shell).await.unwrap();
+        write_message(&mut shell, &crate::daemon::DaemonResponse::ok())
+            .await
+            .unwrap();
+        let attached: RemoteResponse = read_message(&mut recv).await.unwrap();
+        assert!(matches!(attached, RemoteResponse::AttachOk { .. }));
+
+        revoke_key(&phone_id).unwrap();
+
+        let request: crate::daemon::DaemonRequest =
+            tokio::time::timeout(Duration::from_secs(5), read_message(&mut shell))
+                .await
+                .expect("the shell should be told to detach")
+                .unwrap();
+        assert!(matches!(request, crate::daemon::DaemonRequest::StreamDetach));
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn a_new_stream_is_refused_after_the_key_is_removed_from_the_config() {
+        let _home = temp_home();
+        let (router, addr) = local_host().await;
+        let phone = local_endpoint().await;
+        let phone_id = phone.id().to_string();
+        crate::config::add_remote_allowed_key(&phone_id).unwrap();
+
+        let connection = phone.connect(addr, ALPN).await.unwrap();
+        ask(&connection).await.unwrap();
+        assert!(crate::config::remove_remote_allowed_key(&phone_id).unwrap());
+
+        assert!(ask(&connection).await.is_err());
+        let reason = wait_until_closed(&connection).await;
+        assert!(reason.contains("unauthorized"), "{reason}");
+        router.shutdown().await.unwrap();
+    }
 
     #[test]
     fn session_activity_cuts_long_fields_between_characters() {

@@ -160,12 +160,19 @@ fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
             let full_key = matching[0].clone();
             if crate::config::remove_remote_allowed_key(&full_key)? {
                 eprintln!("Revoked: {full_key}");
+                // The daemon closes the connections that are open now.
                 #[cfg(unix)]
+                if crate::daemon_client::is_global_daemon_running()
+                    && !matches!(
+                        crate::daemon_client::send_to_global(
+                            &crate::daemon::DaemonRequest::RemoteRevoke { node_id: full_key },
+                        ),
+                        Ok(crate::daemon::DaemonResponse::Ok { .. })
+                    )
                 {
-                    let _ = crate::daemon_client::send_to_global(
-                        &crate::daemon::DaemonRequest::RemoteRevoke {
-                            node_id: full_key,
-                        },
+                    anyhow::bail!(
+                        "the running daemon did not confirm that it disconnected the device. \
+                         Run `nsh restart` to disconnect it."
                     );
                 }
             }
@@ -559,5 +566,33 @@ fn render_qr_terminal(code: &qrcode::QrCode) {
         }
         eprint!(" "); // right quiet zone
         eprintln!();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::daemon::{DaemonRequest, DaemonResponse};
+
+    #[test]
+    #[serial_test::serial]
+    fn revoke_succeeds_only_if_the_running_daemon_confirms_it() {
+        for (reply, confirmed) in [
+            (DaemonResponse::ok(), true),
+            // The reply of a daemon that does not close connections yet.
+            (DaemonResponse::error("key not found"), false),
+        ] {
+            let _home = crate::test_support::temp_home();
+            let requests = crate::test_support::fake_global_daemon(reply);
+            crate::config::add_remote_allowed_key("abcdef").unwrap();
+
+            assert_eq!(super::handle_revoke("abc").is_ok(), confirmed);
+
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(DaemonRequest::RemoteRevoke { node_id }) if node_id == "abcdef"
+            ));
+            let config = crate::config::Config::load().unwrap();
+            assert!(config.remote.allowed_keys.is_empty());
+        }
     }
 }
