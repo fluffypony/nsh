@@ -5,6 +5,7 @@
 //!
 //! Changes here should be rare and backward-compatible.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,20 +15,37 @@ use signal_hook::iterator::Signals;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
 
+/// Output goes to the parser in pieces of this size. The parser remembers more rows than a
+/// piece has bytes, so no line can scroll off the screen unseen.
+const PIECE_BYTES: usize = 1024;
+
+/// When more rows than this scroll by in a second, only the last ones are read. The history
+/// would forget the others at once.
+const MAX_ROWS_PER_SECOND: usize = 100_000;
+
+/// A longer line is split in the history, because output without a line break has no end.
+const MAX_LINE_BYTES: usize = 16 * 1024;
+
 pub struct CaptureEngine {
     parser: vt100::Parser,
-    in_alternate_screen: bool,
+    /// The escape sequence that is being received.
+    sequence: Vec<u8>,
+    /// How many rows a program scrolls when it keeps a status line below them, as apt does.
+    region_rows: u16,
+    /// Rows that scrolled off the screen and are not in the history yet.
+    scrolled: usize,
     rate_window_start: Instant,
     rate_bytes: usize,
+    rate_rows: usize,
     rate_limit_bps: usize,
     paused_until: Option<Instant>,
     pause_seconds: u64,
     suppressed: bool,
-    history_lines: Vec<String>,
+    history_lines: VecDeque<String>,
     max_history_lines: usize,
-    prev_visible: Vec<String>,
+    /// The last line of the history goes on in the next row of the screen.
+    line_open: bool,
     mark_state: Option<(usize, Vec<String>)>,
-    alt_screen_mode: crate::config::AltScreenMode,
     /// True when we're inside an OSC 133;C..D boundary (command output region).
     osc133_in_command_output: bool,
     /// Accumulated command output lines for the current OSC 133 region.
@@ -44,7 +62,7 @@ impl CaptureEngine {
         pause_seconds: u64,
         max_scrollback_lines: usize,
         _capture_mode: String,
-        alt_screen_mode: String,
+        _alt_screen_mode: String,
     ) -> Self {
         Self::from_modes(
             rows,
@@ -52,7 +70,6 @@ impl CaptureEngine {
             rate_limit_bps,
             pause_seconds,
             max_scrollback_lines,
-            alt_screen_mode.into(),
         )
     }
 
@@ -62,23 +79,24 @@ impl CaptureEngine {
         rate_limit_bps: usize,
         pause_seconds: u64,
         max_scrollback_lines: usize,
-        alt_screen_mode: crate::config::AltScreenMode,
     ) -> Self {
         let (rows, cols) = usable_size(rows, cols);
         Self {
-            parser: vt100::Parser::new(rows, cols, max_scrollback_lines),
-            in_alternate_screen: false,
+            parser: vt100::Parser::new(rows, cols, PIECE_BYTES + 2),
+            sequence: Vec::new(),
+            region_rows: 0,
+            scrolled: 0,
             rate_window_start: Instant::now(),
             rate_bytes: 0,
+            rate_rows: 0,
             rate_limit_bps,
             paused_until: None,
             pause_seconds,
             suppressed: false,
-            history_lines: Vec::new(),
+            history_lines: VecDeque::new(),
             max_history_lines: max_scrollback_lines,
-            prev_visible: Vec::new(),
+            line_open: false,
             mark_state: None,
-            alt_screen_mode,
             osc133_in_command_output: false,
             osc133_command_output: Vec::new(),
             osc133_last_exit_code: None,
@@ -143,7 +161,7 @@ impl CaptureEngine {
             return;
         }
 
-        if let Some(last) = self.history_lines.last() {
+        if let Some(last) = self.history_lines.back() {
             let min_len = last.len().min(line.len());
             if min_len > 20 {
                 let common = last
@@ -153,16 +171,32 @@ impl CaptureEngine {
                     .take_while(|(a, b)| a == b)
                     .count();
                 if common > min_len * 4 / 5 {
-                    *self.history_lines.last_mut().unwrap() = line;
+                    *self.history_lines.back_mut().unwrap() = line;
                     return;
                 }
             }
         }
 
-        self.history_lines.push(line);
+        self.history_lines.push_back(line);
         if self.max_history_lines > 0 && self.history_lines.len() > self.max_history_lines {
             let excess = self.history_lines.len() - self.max_history_lines;
             self.history_lines.drain(0..excess);
+        }
+    }
+
+    /// Adds a row of the screen to the history. The rows of a line that was too long for
+    /// the screen become one line again.
+    fn save_row(&mut self, (text, wrapped): (String, bool)) {
+        let blank = text.trim().is_empty();
+        match self.history_lines.back_mut() {
+            Some(line) if self.line_open && line.len() < MAX_LINE_BYTES => {
+                line.push_str(&text);
+                self.line_open = wrapped;
+            }
+            _ => {
+                self.push_history_line(text);
+                self.line_open = wrapped && !blank;
+            }
         }
     }
 
@@ -173,12 +207,14 @@ impl CaptureEngine {
             }
             self.paused_until = None;
             self.rate_bytes = 0;
+            self.rate_rows = 0;
             self.rate_window_start = Instant::now();
         }
 
         let elapsed = self.rate_window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
             self.rate_bytes = 0;
+            self.rate_rows = 0;
             self.rate_window_start = Instant::now();
         }
         self.rate_bytes += bytes.len();
@@ -186,6 +222,8 @@ impl CaptureEngine {
             self.paused_until = Some(Instant::now() + Duration::from_secs(self.pause_seconds));
             if !self.suppressed {
                 self.suppressed = true;
+                self.save_scrolled();
+                self.line_open = false;
                 self.push_history_line(
                     "[nsh: output capture suppressed (high output rate)]".into(),
                 );
@@ -197,46 +235,148 @@ impl CaptureEngine {
         // These markers are emitted by nsh shell hooks to delimit command output.
         self.parse_osc133_markers(bytes);
 
-        let sanitized = sanitize_input(bytes);
-        self.parser.process(&sanitized);
-
-        let now_alt = self.parser.screen().alternate_screen();
-        if now_alt {
-            self.in_alternate_screen = true;
-            return;
-        } else if self.in_alternate_screen {
-            self.in_alternate_screen = false;
-            if self.alt_screen_mode != crate::config::AltScreenMode::Snapshot {
-                self.prev_visible.clear();
+        let bytes = sanitize_input(bytes);
+        let mut fed = 0;
+        for (at, &byte) in bytes.iter().enumerate() {
+            match self.sequence.len() {
+                _ if byte == 0x1b => {
+                    self.sequence.clear();
+                    self.sequence.push(byte);
+                }
+                0 => {}
+                1 if byte == b'[' => self.sequence.push(byte),
+                2..32 if !(0x40..=0x7e).contains(&byte) => self.sequence.push(byte),
+                _ => {
+                    // The last byte of a sequence
+                    if matches!(byte, b'c' | b'f' | b'h' | b'l' | b'r') {
+                        self.feed(&bytes[fed..at]);
+                        self.end_sequence(byte);
+                        fed = at + 1;
+                    }
+                    self.sequence.clear();
+                }
             }
         }
-
-        self.parser.screen_mut().set_scrollback(0);
-        let visible = self.parser.screen().contents();
-        let cur_lines: Vec<String> = visible.lines().map(|l| l.to_string()).collect();
-
-        if !self.prev_visible.is_empty() {
-            let scrolled = detect_scrolled_lines(&self.prev_visible, &cur_lines);
-            for line in scrolled {
-                self.push_history_line(line);
-            }
-        }
-
-        self.prev_visible = cur_lines;
+        self.feed(&bytes[fed..]);
     }
 
-    pub fn get_lines(&self, max_lines: usize) -> String {
+    /// Passes output to the parser and adds the rows that scroll off to the history.
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.region_rows > 0 && !self.parser.screen().alternate_screen() {
+            return self.feed_region(bytes);
+        }
+        for piece in bytes.chunks(PIECE_BYTES) {
+            // The parser moves this view along with every row that scrolls off
+            self.parser.screen_mut().set_scrollback(self.scrolled + 1);
+            let view = self.parser.screen().scrollback();
+            self.parser.process(piece);
+            if view == 0 {
+                self.parser.screen_mut().set_scrollback(usize::MAX);
+            }
+            let rows = self.parser.screen().scrollback().saturating_sub(view);
+            self.parser.screen_mut().set_scrollback(0);
+            self.scrolled += rows;
+            self.rate_rows += rows;
+            if self.rate_rows < MAX_ROWS_PER_SECOND {
+                self.save_scrolled();
+            }
+        }
+    }
+
+    /// Adds the rows that scrolled off the screen to the history. Everything that looks at
+    /// the history or at the screen does this first.
+    fn save_scrolled(&mut self) {
+        if self.scrolled > PIECE_BYTES {
+            // The parser may have forgotten the rows before these
+            self.line_open = false;
+        }
+        while self.scrolled > 0 {
+            self.parser.screen_mut().set_scrollback(self.scrolled);
+            for row in self.visible_rows(self.scrolled) {
+                self.scrolled -= 1;
+                self.save_row(row);
+            }
+        }
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
+    /// The parser does not remember rows that scroll in a part of the screen. So pass on
+    /// what scrolls by one row at most: a line break, or text that fits in one row.
+    fn feed_region(&mut self, bytes: &[u8]) {
+        let cols = usize::from(self.parser.screen().size().1);
+        let lines = bytes.chunk_by(|&a, &b| a != b'\n' && b != b'\n');
+        for piece in lines.flat_map(|line| line.chunks(cols)) {
+            let (row, col) = self.parser.screen().cursor_position();
+            let line_break = piece == b"\n";
+            // Text scrolls only when it passes the right margin
+            let may_scroll = line_break
+                || usize::from(col) + piece.len() > cols
+                || piece.contains(&b'\t');
+            if row + 1 != self.region_rows || !may_scroll {
+                self.parser.process(piece);
+                continue;
+            }
+            // Either all rows above this one move up or none does
+            let count = if line_break { 1 } else { row.into() };
+            let mut before = self.visible_rows(count);
+            self.parser.process(piece);
+            let after = self.visible_rows(count);
+            if line_break || after != before && after.first() == before.get(1) {
+                self.save_row(before.swap_remove(0));
+            }
+        }
+    }
+
+    /// Handles the last byte of a sequence that resets, switches or splits the screen.
+    fn end_sequence(&mut self, byte: u8) {
+        self.save_scrolled();
+        let alternate = self.parser.screen().alternate_screen();
+        // The parser knows only one of the two names of this sequence. apt uses the other
+        self.parser.process(&[if byte == b'f' { b'H' } else { byte }]);
+        if (self.sequence.as_slice(), byte) == (b"\x1b", b'c') {
+            self.region_rows = 0;
+            self.line_open = false;
+        }
+        if byte == b'r'
+            && !alternate
+            && let Some(limits) = self.sequence.strip_prefix(b"\x1b[")
+        {
+            let limits = String::from_utf8_lossy(limits);
+            let (top, bottom) = limits.split_once(';').unwrap_or((&limits, ""));
+            let below_top = top.parse().unwrap_or(0) > 1u16;
+            let rows = bottom.parse().unwrap_or(0);
+            let part = (2..self.parser.screen().size().0).contains(&rows);
+            self.region_rows = if part && !below_top { rows } else { 0 };
+        }
+    }
+
+    /// The first `count` rows of the parser's view, and whether the line of each goes on in
+    /// the next row.
+    fn visible_rows(&self, count: usize) -> Vec<(String, bool)> {
+        let screen = self.parser.screen();
+        screen
+            .rows(0, screen.size().1)
+            .take(count)
+            .zip(0..)
+            .map(|(text, row)| (text, screen.row_wrapped(row)))
+            .collect()
+    }
+
+    pub fn get_lines(&mut self, max_lines: usize) -> String {
         if self.parser.screen().alternate_screen() {
             return String::new();
         }
 
+        self.save_scrolled();
         let visible = self.parser.screen().contents();
         let vis_lines: Vec<&str> = visible.lines().collect();
 
         let history_needed = max_lines.saturating_sub(vis_lines.len());
         let history_start = self.history_lines.len().saturating_sub(history_needed);
-        let mut result: Vec<&str> = self.history_lines[history_start..]
+        let mut result: Vec<&str> = self
+            .history_lines
             .iter()
+            .skip(history_start)
             .map(|s| s.as_str())
             .collect();
         result.extend(vis_lines);
@@ -257,22 +397,24 @@ impl CaptureEngine {
     }
 
     pub fn mark(&mut self) {
-        self.parser.screen_mut().set_scrollback(0);
+        self.save_scrolled();
         let visible = self.parser.screen().contents();
         let cur_lines: Vec<String> = visible.lines().map(|l| l.to_string()).collect();
         self.mark_state = Some((self.history_lines.len(), cur_lines));
     }
 
     pub fn capture_since_mark(&mut self, max_bytes: usize) -> Option<String> {
+        self.save_scrolled();
         let (mark_hist_len, mark_visible) = self.mark_state.take()?;
 
-        self.parser.screen_mut().set_scrollback(0);
         let visible = self.parser.screen().contents();
         let cur_visible: Vec<&str> = visible.lines().collect();
 
         let clamped_mark = mark_hist_len.min(self.history_lines.len());
-        let new_history: Vec<&str> = self.history_lines[clamped_mark..]
+        let new_history: Vec<&str> = self
+            .history_lines
             .iter()
+            .skip(clamped_mark)
             .map(|s| s.as_str())
             .collect();
 
@@ -301,6 +443,10 @@ impl CaptureEngine {
     pub fn set_size(&mut self, rows: u16, cols: u16) {
         let (rows, cols) = usable_size(rows, cols);
         let alternate = self.parser.screen().alternate_screen();
+        self.save_scrolled();
+        if self.region_rows >= rows {
+            self.region_rows = 0;
+        }
         self.parser.process(b"\x1b[?47h");
         self.erase_cut_characters(cols);
         self.parser.process(b"\x1b[?47l");
@@ -309,7 +455,6 @@ impl CaptureEngine {
         if alternate {
             self.parser.process(b"\x1b[?47h");
         }
-        self.prev_visible.clear();
     }
 
     /// Erases the wide characters that a narrower screen would cut in half: vt100 panics
@@ -338,26 +483,6 @@ fn usable_size(rows: u16, cols: u16) -> (u16, u16) {
         _ => size.clamp(2, 1000),
     };
     (usable(rows, 24), usable(cols, 80))
-}
-
-fn detect_scrolled_lines(prev: &[String], cur: &[String]) -> Vec<String> {
-    let overlap = longest_suffix_prefix_overlap(
-        &prev.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        &cur.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-    );
-    if overlap == 0 && !prev.is_empty() && !cur.is_empty() {
-        let common_prefix_len = prev
-            .iter()
-            .zip(cur.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        if common_prefix_len > prev.len() / 2 {
-            return Vec::new();
-        }
-        return prev.to_vec();
-    }
-    let scrolled_count = prev.len().saturating_sub(overlap);
-    prev[..scrolled_count].to_vec()
 }
 
 fn longest_suffix_prefix_overlap(a: &[&str], b: &[&str]) -> usize {
@@ -1350,7 +1475,7 @@ fn handle_local_capture_request(
 ) -> crate::daemon::DaemonResponse {
     match request {
         crate::daemon::DaemonRequest::Scrollback { max_lines } => match capture.lock() {
-            Ok(eng) => {
+            Ok(mut eng) => {
                 let text = eng.get_lines(max_lines);
                 crate::daemon::DaemonResponse::ok_with_payload(serde_json::json!({"scrollback": text}))
             }
@@ -1458,9 +1583,91 @@ mod tests {
 
     #[test]
     fn test_capture_engine_empty() {
-        let eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         let lines = eng.get_lines(10);
         assert!(lines.trim().is_empty());
+    }
+
+    fn numbered(range: std::ops::RangeInclusive<u32>) -> String {
+        range.map(|i| format!("line {i}\r\n")).collect()
+    }
+
+    fn expected(output: &str) -> String {
+        output.replace("\r\n", "\n").trim_end().to_string()
+    }
+
+    /// What is stored for a command that prints `output`, all of it in one read.
+    fn captured(rows: u16, output: &str) -> String {
+        let mut eng = CaptureEngine::new(rows, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        eng.mark();
+        eng.process(output.as_bytes());
+        eng.capture_since_mark(65536).unwrap()
+    }
+
+    #[test]
+    fn every_line_of_a_burst_is_captured() {
+        for rows in [2, 24, 50] {
+            assert_eq!(captured(rows, &numbered(1..=120)), expected(&numbered(1..=120)));
+        }
+    }
+
+    #[test]
+    fn output_around_the_alternate_screen_is_captured_in_one_read() {
+        for (enter, leave) in [("\x1b[?1049h", "\x1b[?1049l"), ("\x1b[?47h", "\x1b[?47l")] {
+            let editor = format!("{enter}\x1b[2J\x1b[H{}{leave}", numbered(500..=600));
+            let output = format!("{}{editor}{}", numbered(1..=40), numbered(41..=80));
+            assert_eq!(captured(24, &output), expected(&numbered(1..=80)));
+        }
+    }
+
+    // apt keeps a progress bar in the last row and scrolls only the rows above it.
+    #[test]
+    fn lines_above_a_fixed_progress_bar_are_captured() {
+        let mut output = "Reading package lists...\r\n".to_string();
+        output += "\n\x1b7\x1b[0;23r\x1b8\x1b[1A";
+        let mut wanted = output.lines().next().unwrap().to_string();
+        for i in 1..=99 {
+            let bar = format!("Progress: [{i:>3}%] [{}]", "#".repeat(i / 2));
+            output += &format!("\x1b7\x1b[24;0f\x1b[42m\x1b[30m{bar}\x1b[49m\x1b[39m\x1b8");
+            let line = format!("{i} packages unpacked");
+            output += &format!("{line}\r\n");
+            wanted += &format!("\n{line}");
+        }
+        output += "\n\x1b7\x1b[0;24r\x1b8\x1b[1A\x1b[J";
+        assert_eq!(captured(24, &output), wanted);
+    }
+
+    // A history line can get as long as the output, so its length has a limit.
+    #[test]
+    fn output_without_a_line_break_does_not_become_one_endless_line() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        eng.process("x".repeat(100_000).as_bytes());
+        assert!(eng.history_lines.iter().all(|line| line.len() < 20_000));
+    }
+
+    #[test]
+    fn a_progress_bar_is_captured_once() {
+        let mut output = numbered(1..=30);
+        for i in 0..=100 {
+            output += &format!("\r\x1b[KBuilding crate number {i} of 100");
+        }
+        output += "\r\n";
+        output += &numbered(31..=60);
+        let wanted = format!(
+            "{}Building crate number 100 of 100\r\n{}",
+            numbered(1..=30),
+            numbered(31..=60)
+        );
+        assert_eq!(captured(24, &output), expected(&wanted));
+    }
+
+    // Only the last rows of a flood are read, and those have to be complete.
+    #[test]
+    fn the_end_of_a_flood_is_captured() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        eng.rate_rows = MAX_ROWS_PER_SECOND;
+        eng.process(numbered(1..=5000).as_bytes());
+        assert_eq!(eng.get_lines(1000), expected(&numbered(4001..=5000)));
     }
 
     // A client that writes late and reads slowly gets the whole reply, although the
@@ -1600,7 +1807,7 @@ mod tests {
 
     #[test]
     fn test_capture_engine_new_is_empty() {
-        let eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         assert_eq!(eng.total_line_count(), 0);
         assert!(eng.get_lines(100).trim().is_empty());
     }
@@ -1681,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn test_set_size_clears_prev_visible() {
+    fn test_set_size_then_new_output() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"hello\r\n");
         eng.set_size(40, 120);
@@ -1709,44 +1916,6 @@ mod tests {
         let input: Vec<u8> = (0x80..=0xFF).collect();
         let result = sanitize_input(&input);
         assert_eq!(result, input);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_partial_overlap() {
-        let prev: Vec<String> = vec!["a", "b", "c", "d"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let cur: Vec<String> = vec!["c", "d", "e", "f"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_no_overlap() {
-        let prev: Vec<String> = vec!["a", "b"].into_iter().map(String::from).collect();
-        let cur: Vec<String> = vec!["x", "y"].into_iter().map(String::from).collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_identical() {
-        let prev: Vec<String> = vec!["a", "b"].into_iter().map(String::from).collect();
-        let cur = prev.clone();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_empty_inputs() {
-        let empty: Vec<String> = vec![];
-        let non_empty: Vec<String> = vec!["a".into()];
-        assert!(detect_scrolled_lines(&empty, &non_empty).is_empty());
-        assert!(detect_scrolled_lines(&empty, &empty).is_empty());
     }
 
     #[test]
@@ -1931,31 +2100,6 @@ mod tests {
     }
 
     #[test]
-    fn test_alt_screen_drop_mode_clears_prev_visible() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        eng.process(b"line A\r\nline B\r\n");
-        assert!(!eng.prev_visible.is_empty());
-        eng.process(b"\x1b[?1049h");
-        eng.in_alternate_screen = true;
-        eng.prev_visible = vec!["something".into()];
-        eng.process(b"\x1b[?1049l");
-        let vis_after_leave = eng.prev_visible.clone();
-        assert!(
-            vis_after_leave.is_empty() || !vis_after_leave.iter().any(|l| l.contains("something")),
-        );
-    }
-
-    #[test]
-    fn test_alt_screen_snapshot_mode_preserves_prev_visible() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "snapshot".into());
-        eng.process(b"line A\r\nline B\r\n");
-        let before = eng.prev_visible.clone();
-        eng.process(b"\x1b[?1049h");
-        eng.process(b"\x1b[?1049l");
-        assert_eq!(eng.prev_visible, before);
-    }
-
-    #[test]
     fn test_alt_screen_enter_process_leave_cycle() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"before1\r\n");
@@ -1971,38 +2115,6 @@ mod tests {
         assert!(output.contains("after"));
         assert!(!output.contains("alt1"));
         assert!(!output.contains("alt2"));
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_empty_prev_nonempty_cur() {
-        let prev: Vec<String> = vec![];
-        let cur: Vec<String> = vec!["a".into(), "b".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_nonempty_prev_empty_cur() {
-        let prev: Vec<String> = vec!["a".into(), "b".into()];
-        let cur: Vec<String> = vec![];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_full_overlap() {
-        let prev: Vec<String> = vec!["a".into(), "b".into()];
-        let cur: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_single_line_scroll() {
-        let prev: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
-        let cur: Vec<String> = vec!["b".into(), "c".into(), "d".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a"]);
     }
 
     #[test]
@@ -2234,7 +2346,7 @@ mod tests {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"normal text\r\n");
         eng.history_lines
-            .push("line with \x1b[200~paste\x1b[201~ inside".into());
+            .push_back("line with \x1b[200~paste\x1b[201~ inside".into());
         let output = eng.get_lines(1000);
         assert!(!output.contains("\x1b[200~"));
         assert!(!output.contains("\x1b[201~"));
@@ -2247,13 +2359,6 @@ mod tests {
         eng.mark();
         let captured = eng.capture_since_mark(65536).unwrap();
         assert!(captured.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_both_empty() {
-        let empty: Vec<String> = vec![];
-        let scrolled = detect_scrolled_lines(&empty, &empty);
-        assert!(scrolled.is_empty());
     }
 
     #[test]
@@ -2276,19 +2381,6 @@ mod tests {
         eng.process(format!("{long_line}\r\n").as_bytes());
         let output = eng.get_lines(100);
         assert!(output.contains("AAAA"));
-    }
-
-    #[test]
-    fn test_set_size_clears_prev_visible_each_time() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        eng.process(b"content\r\n");
-        assert!(!eng.prev_visible.is_empty());
-        eng.set_size(30, 100);
-        assert!(eng.prev_visible.is_empty());
-        eng.process(b"more\r\n");
-        assert!(!eng.prev_visible.is_empty());
-        eng.set_size(20, 60);
-        assert!(eng.prev_visible.is_empty());
     }
 
     #[test]
@@ -2324,19 +2416,6 @@ mod tests {
         eng.process(b"data\r\n");
         eng.mark();
         assert!(eng.mark_state.is_some());
-    }
-
-    #[test]
-    fn test_in_alternate_screen_initially_false() {
-        let eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        assert!(!eng.in_alternate_screen);
-    }
-
-    #[test]
-    fn test_process_sets_in_alternate_screen() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        eng.process(b"\x1b[?1049h");
-        assert!(eng.in_alternate_screen);
     }
 
     #[test]
@@ -2470,25 +2549,6 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_scrolled_lines_prev_subset_of_cur() {
-        let prev: Vec<String> = vec!["a", "b", "c"].into_iter().map(String::from).collect();
-        let cur: Vec<String> = vec!["a", "b", "c", "d"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_completely_disjoint() {
-        let prev: Vec<String> = vec!["x", "y", "z"].into_iter().map(String::from).collect();
-        let cur: Vec<String> = vec!["a", "b", "c"].into_iter().map(String::from).collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["x", "y", "z"]);
-    }
-
-    #[test]
     fn test_push_history_line_evicts_oldest_when_at_capacity() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 5, "vt100".into(), "drop".into());
         for i in 0..10 {
@@ -2540,15 +2600,12 @@ mod tests {
     }
 
     #[test]
-    fn test_alt_screen_snapshot_mode_no_prev_visible_clear() {
+    fn test_alt_screen_snapshot_mode_keeps_later_output() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "snapshot".into());
         eng.process(b"line1\r\nline2\r\n");
-        let before = eng.prev_visible.clone();
-        assert!(!before.is_empty());
         eng.process(b"\x1b[?1049h");
         eng.process(b"tui stuff\r\n");
         eng.process(b"\x1b[?1049l");
-        assert_eq!(eng.prev_visible, before);
         eng.process(b"post alt\r\n");
         let output = eng.get_lines(100);
         assert!(output.contains("post alt"));
@@ -2687,23 +2744,14 @@ mod tests {
         assert!(eng.paused_until.is_none());
     }
 
-    #[test]
-    fn test_detect_scrolled_lines_single_element_overlap() {
-        let prev: Vec<String> = vec!["a".into(), "b".into()];
-        let cur: Vec<String> = vec!["b".into(), "c".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a"]);
-    }
-
     // --- set_size edge cases ---
 
     #[test]
     fn test_set_size_to_same_dimensions() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"data\r\n");
-        assert!(!eng.prev_visible.is_empty());
         eng.set_size(24, 80);
-        assert!(eng.prev_visible.is_empty());
+        assert_eq!(eng.get_lines(10), "data");
     }
 
     #[test]
@@ -2911,77 +2959,6 @@ mod tests {
         assert_eq!(result, vec![0x07, 0x08, 0x09, 0x0A, 0x0D, 0x1B]);
     }
 
-    // --- detect_scrolled_lines with various overlapping patterns ---
-
-    #[test]
-    fn test_detect_scrolled_lines_identical_full_overlap() {
-        let lines: Vec<String> = vec!["a", "b", "c"].into_iter().map(String::from).collect();
-        let scrolled = detect_scrolled_lines(&lines, &lines);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_one_line_scrolled() {
-        let prev: Vec<String> = vec!["a", "b", "c"].into_iter().map(String::from).collect();
-        let cur: Vec<String> = vec!["b", "c", "d"].into_iter().map(String::from).collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_two_lines_scrolled() {
-        let prev: Vec<String> = vec!["a", "b", "c"].into_iter().map(String::from).collect();
-        let cur: Vec<String> = vec!["c", "d", "e"].into_iter().map(String::from).collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_prev_empty() {
-        let prev: Vec<String> = vec![];
-        let cur: Vec<String> = vec!["a".into(), "b".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_cur_empty() {
-        let prev: Vec<String> = vec!["a".into(), "b".into()];
-        let cur: Vec<String> = vec![];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_partial_content_change() {
-        let prev: Vec<String> = vec!["a", "b", "c", "d"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let cur: Vec<String> = vec!["c", "d", "e", "f"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_single_element_lists() {
-        let prev: Vec<String> = vec!["x".into()];
-        let cur: Vec<String> = vec!["x".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_single_element_disjoint() {
-        let prev: Vec<String> = vec!["x".into()];
-        let cur: Vec<String> = vec!["y".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["x"]);
-    }
-
     // --- longest_suffix_prefix_overlap with more patterns ---
 
     #[test]
@@ -3069,23 +3046,12 @@ mod tests {
     }
 
     #[test]
-    fn test_set_size_clears_prev_visible_and_verifies() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        eng.process(b"line1\r\nline2\r\n");
-        assert!(!eng.prev_visible.is_empty());
-        eng.set_size(40, 120);
-        assert!(eng.prev_visible.is_empty());
-    }
-
-    #[test]
     fn test_set_size_multiple_calls() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"data\r\n");
         eng.set_size(10, 40);
         eng.process(b"more\r\n");
-        assert!(!eng.prev_visible.is_empty());
         eng.set_size(50, 200);
-        assert!(eng.prev_visible.is_empty());
         eng.process(b"final\r\n");
         let output = eng.get_lines(100);
         assert!(output.contains("final"));
@@ -3120,22 +3086,6 @@ mod tests {
         for i in 0..10 {
             assert!(output.contains(&format!("line{i}")));
         }
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_both_empty_vecs() {
-        let prev: Vec<String> = vec![];
-        let cur: Vec<String> = vec![];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_single_element_replaced() {
-        let prev: Vec<String> = vec!["a".into()];
-        let cur: Vec<String> = vec!["b".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a"]);
     }
 
     #[test]
@@ -3190,18 +3140,6 @@ mod tests {
     }
 
     #[test]
-    fn test_snapshot_mode_preserves_prev_visible_across_alt() {
-        let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "snapshot".into());
-        eng.process(b"before\r\n");
-        let saved = eng.prev_visible.clone();
-        assert!(!saved.is_empty());
-        eng.process(b"\x1b[?1049h");
-        assert!(eng.in_alternate_screen);
-        eng.process(b"\x1b[?1049l");
-        assert_eq!(eng.prev_visible, saved);
-    }
-
-    #[test]
     fn test_capture_since_mark_double_call_second_is_none() {
         let mut eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"initial\r\n");
@@ -3239,10 +3177,8 @@ mod tests {
     #[test]
     fn test_new_engine_defaults() {
         let eng = CaptureEngine::new(24, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        assert!(!eng.in_alternate_screen);
         assert!(eng.mark_state.is_none());
         assert!(eng.history_lines.is_empty());
-        assert!(eng.prev_visible.is_empty());
         assert!(!eng.suppressed);
         assert!(eng.paused_until.is_none());
         assert_eq!(eng.max_history_lines, 10_000);
@@ -3307,22 +3243,6 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_scrolled_lines_prev_empty_cur_nonempty() {
-        let prev: Vec<String> = vec![];
-        let cur: Vec<String> = vec!["a".into(), "b".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert!(scrolled.is_empty());
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_no_overlap_returns_all_prev() {
-        let prev: Vec<String> = vec!["x".into(), "y".into()];
-        let cur: Vec<String> = vec!["a".into(), "b".into()];
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["x".to_string(), "y".to_string()]);
-    }
-
-    #[test]
     fn test_get_lines_max_equals_visible_count() {
         let mut eng = CaptureEngine::new(4, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
         eng.process(b"a\r\nb\r\nc\r\nd\r\n");
@@ -3369,18 +3289,6 @@ mod tests {
         let captured = eng.capture_since_mark(65536).unwrap();
         // Should not panic despite mark > len; returns empty or visible-only
         assert!(!captured.contains("fill"));
-    }
-
-    #[test]
-    fn test_set_size_clears_prev_visible_no_scroll_detect() {
-        let mut eng = CaptureEngine::new(4, 80, 0, 2, 10_000, "vt100".into(), "drop".into());
-        eng.process(b"line1\r\nline2\r\n");
-        assert!(!eng.prev_visible.is_empty());
-        eng.set_size(10, 120);
-        assert!(eng.prev_visible.is_empty());
-        let hist_before = eng.total_line_count();
-        eng.process(b"after resize\r\n");
-        assert_eq!(eng.total_line_count(), hist_before);
     }
 
     #[test]
@@ -3520,14 +3428,6 @@ mod tests {
         for b in 0x80..=0xFFu8 {
             assert!(result.contains(&b), "byte {b:#04x} should be preserved");
         }
-    }
-
-    #[test]
-    fn test_detect_scrolled_lines_one_element_overlap() {
-        let prev: Vec<String> = vec!["a", "b", "c"].into_iter().map(String::from).collect();
-        let cur: Vec<String> = vec!["c", "d", "e"].into_iter().map(String::from).collect();
-        let scrolled = detect_scrolled_lines(&prev, &cur);
-        assert_eq!(scrolled, vec!["a", "b"]);
     }
 
     #[test]

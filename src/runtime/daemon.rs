@@ -730,7 +730,7 @@ pub fn handle_daemon_request(
         ),
 
         DaemonRequest::Scrollback { max_lines } => match capture.lock() {
-            Ok(eng) => {
+            Ok(mut eng) => {
                 let text = eng.get_lines(max_lines);
                 DaemonResponse::ok_with_payload(ScrollbackPayload { scrollback: text })
             }
