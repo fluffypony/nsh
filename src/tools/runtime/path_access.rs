@@ -76,15 +76,13 @@ pub fn validate_read_path_with_access(
                 if sensitive_file_access == SensitiveFileAccess::Ask {
                     let th = crate::tui::theme::current_theme();
                     // The real path, because a link can have any name
-                    eprintln!(
-                        "{}⚠ '{}' is in a sensitive directory{}",
+                    let question = format!(
+                        "{}⚠ '{}' is in a sensitive directory\nAllow access? [y/N]{} ",
                         th.warning,
                         crate::util::visible_line(canonical.display()),
                         th.reset
                     );
-                    eprint!("{}Allow access? [y/N]{} ", th.warning, th.reset);
-                    let _ = std::io::Write::flush(&mut std::io::stderr());
-                    if super::tty_prompts::read_tty_confirmation() {
+                    if crate::tools::prompt_tty_confirmation(&question).unwrap_or(false) {
                         break;
                     }
                     return Err(format!(

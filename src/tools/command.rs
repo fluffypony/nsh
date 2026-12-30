@@ -119,6 +119,14 @@ fn execute(
         },
     );
 
+    // Ctrl-C at the question: the user does not want the command on the prompt either
+    if crate::tools::runtime::tty_prompts::INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(CommandExecutionOutcome::ContinueWithResult {
+            content: "interrupted by the user".into(),
+            is_error: true,
+        });
+    }
+
     if plan.declined {
         eprintln!("Declined.");
         return Ok(CommandExecutionOutcome::ContinueWithResult {
@@ -242,31 +250,14 @@ fn confirm_command_request(
 ) -> anyhow::Result<Option<CommandExecutionOutcome>> {
     match &request.risk {
         RiskLevel::Dangerous => {
-            use std::io::IsTerminal;
-
             let reason_str = request
                 .risk_reason
                 .unwrap_or("potentially destructive command");
-            eprintln!("\x1b[1;31m⚠ DANGEROUS: {reason_str}\x1b[0m");
-            eprintln!("\x1b[1;31mCommand: {}\x1b[0m", request.shown());
-            eprint!("\x1b[1;31mType 'yes' to proceed: \x1b[0m");
-            let stdin_is_terminal = std::io::stdin().is_terminal();
-            let input_line = match crate::tools::read_terminal_line_with(stdin_is_terminal, || {
-                std::fs::File::open("/dev/tty")
-            }) {
-                Ok(line) => line,
-                Err(err) => {
-                    if stdin_is_terminal {
-                        return Err(err.into());
-                    }
-                    eprintln!("Cannot confirm — stdin is piped. Aborting dangerous command.");
-                    return Ok(Some(CommandExecutionOutcome::ContinueWithResult {
-                            content: "DENIED: dangerous command not approved by user. Try a different approach.".into(),
-                            is_error: true,
-                        }));
-                }
-            };
-            if input_line.trim() != "yes" {
+            let question = format!(
+                "\x1b[1;31m⚠ DANGEROUS: {reason_str}\nCommand: {}\nType 'yes' to proceed: \x1b[0m",
+                request.shown()
+            );
+            if !crate::tools::prompt_tty_yes_confirmation(&question)? {
                 eprintln!("Aborted.");
                 return Ok(Some(CommandExecutionOutcome::ContinueWithResult {
                     content:

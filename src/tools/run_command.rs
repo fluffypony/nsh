@@ -80,55 +80,32 @@ pub fn execute_outcome(
         }
         // Assess risk and prompt the user for approval when not allowlisted
         let (risk, reason) = crate::security::assess_command(cmd);
-        match risk {
+        let th = crate::tui::theme::current_theme();
+        let (warning, reset) = (th.warning, th.reset);
+        let shown = crate::util::visible(cmd);
+        let approved = match risk {
             crate::security::RiskLevel::Dangerous => {
-                let th = crate::tui::theme::current_theme();
-                eprintln!(
-                    "\n  {}⚠ DANGEROUS background command requested:{} {}",
+                crate::tools::prompt_tty_yes_confirmation(&format!(
+                    "\n  {}⚠ DANGEROUS background command requested:{reset} {}\n  $ {shown}\n  {}Type 'yes' to proceed: {reset}",
                     th.error,
-                    th.reset,
-                    reason.unwrap_or("")
-                );
-                eprintln!("  $ {}", crate::util::visible(cmd));
-                eprint!("  {}Type 'yes' to proceed: {}", th.error, th.reset);
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                if !crate::tools::read_tty_yes_confirmation() {
-                    return Ok(ToolInvocationOutcome::failure(
-                        "DENIED: dangerous command not approved",
-                    ));
-                }
+                    reason.unwrap_or(""),
+                    th.error,
+                ))
             }
             crate::security::RiskLevel::Elevated => {
-                let th = crate::tui::theme::current_theme();
-                eprintln!(
-                    "\n  {}⚡ Agent wants to run a background command:{}",
-                    th.warning, th.reset
-                );
-                eprintln!("  $ {}", crate::util::visible(cmd));
-                eprint!("  {}Allow? [y/N]{} ", th.warning, th.reset);
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                if !crate::tools::read_tty_confirmation() {
-                    return Ok(ToolInvocationOutcome::failure(
-                        "DENIED: command not approved",
-                    ));
-                }
+                crate::tools::prompt_tty_confirmation(&format!(
+                    "\n  {warning}⚡ Agent wants to run a background command:{reset}\n  $ {shown}\n  {warning}Allow? [y/N]{reset} "
+                ))
             }
             crate::security::RiskLevel::Safe => {
-                let th = crate::tui::theme::current_theme();
-                eprintln!(
-                    "\n  {}Agent wants to run:{} $ {}",
-                    th.dim,
-                    th.reset,
-                    crate::util::visible(cmd)
-                );
-                eprint!("  {}Allow? [Y/n]{} ", th.warning, th.reset);
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                if !crate::tools::read_tty_confirmation_default_yes() {
-                    return Ok(ToolInvocationOutcome::failure(
-                        "DENIED: command not approved",
-                    ));
-                }
+                crate::tools::prompt_tty_confirmation_default_yes(&format!(
+                    "\n  {}Agent wants to run:{reset} $ {shown}\n  {warning}Allow? [Y/n]{reset} ",
+                    th.dim
+                ))
             }
+        };
+        if !approved.unwrap_or(false) {
+            return Ok(ToolInvocationOutcome::failure("DENIED: command not approved"));
         }
     }
 

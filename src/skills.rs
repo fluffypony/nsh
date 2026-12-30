@@ -562,9 +562,8 @@ fn check_project_skill_approval(skill: &Skill) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    eprintln!("{}", approval_text(skill, &approval_key.source_scope));
-
-    if crate::tools::prompt_tty_confirmation("Allow? [y/N] ")? {
+    let text = approval_text(skill, &approval_key.source_scope);
+    if crate::tools::prompt_tty_confirmation(&format!("{text}\nAllow? [y/N] "))? {
         approved.insert(approval_key);
         Ok(())
     } else {

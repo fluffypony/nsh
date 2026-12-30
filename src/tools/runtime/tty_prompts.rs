@@ -1,4 +1,7 @@
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::fs::File;
+use std::io::{BufReader, IsTerminal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError};
 
 const INPUT_POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -85,6 +88,75 @@ fn read_line_from_reader<R: std::io::BufRead>(reader: &mut R) -> std::io::Result
     Ok(line)
 }
 
+/// Set by Ctrl-C in a query. There it does not end nsh by itself.
+pub(crate) static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+
+/// Waits until the user has entered a line, or has pressed Ctrl-C. Without this, a question
+/// would stay open after Ctrl-C, and a later Enter would mean yes.
+#[cfg(unix)]
+fn wait_for_line(tty: &impl std::os::fd::AsRawFd, interrupted: &AtomicBool) -> std::io::Result<()> {
+    let fd = tty.as_raw_fd();
+    if fd as usize >= libc::FD_SETSIZE {
+        return Ok(());
+    }
+    loop {
+        if interrupted.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        // Not `poll`, which does not work with /dev/tty on macOS
+        // SAFETY: the set and the time are local, and the descriptor is open and in range.
+        let ready = unsafe {
+            let mut lines: libc::fd_set = std::mem::zeroed();
+            libc::FD_SET(fd, &mut lines);
+            let mut slice = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 100_000,
+            };
+            let none = std::ptr::null_mut();
+            libc::select(fd + 1, &mut lines, none, none, &mut slice)
+        };
+        let error = std::io::Error::last_os_error();
+        // Reading reports any other error again
+        if ready > 0 || (ready < 0 && error.kind() != std::io::ErrorKind::Interrupted) {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_line<T>(_tty: &T, _interrupted: &AtomicBool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// An end of the input is an error, because an empty line can mean yes.
+fn read_answer(
+    stdin_is_terminal: bool,
+    tty_opener: impl FnOnce() -> std::io::Result<File>,
+) -> std::io::Result<String> {
+    let line = if stdin_is_terminal {
+        let stdin = std::io::stdin();
+        wait_for_line(&stdin, &INTERRUPTED)?;
+        read_line_from_reader(&mut stdin.lock())?
+    } else {
+        let tty = tty_opener()?;
+        wait_for_line(&tty, &INTERRUPTED)?;
+        read_line_from_reader(&mut BufReader::new(tty))?
+    };
+    if line.is_empty() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(line)
+}
+
+/// Prints a question and reads the answer. Tools run in parallel, so both happen under one
+/// lock: the answer must belong to the question that the user sees last.
+fn ask(prompt: &str, is_accepted: fn(&str) -> bool) -> std::io::Result<bool> {
+    let _question = open_question();
+    print_confirmation_prompt(prompt)?;
+    let answer = read_answer(std::io::stdin().is_terminal(), || File::open("/dev/tty"));
+    Ok(answer.is_ok_and(|line| is_accepted(&line)))
+}
+
 /// Held while a question waits for its answer.
 static QUESTION: Mutex<()> = Mutex::new(());
 
@@ -92,17 +164,12 @@ fn open_question() -> MutexGuard<'static, ()> {
     QUESTION.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// A second question at this time would get mixed up with the first.
 pub(crate) fn is_waiting_for_an_answer() -> bool {
     matches!(QUESTION.try_lock(), Err(TryLockError::WouldBlock))
 }
 
 pub(crate) fn read_terminal_line() -> std::io::Result<String> {
-    use std::io::IsTerminal;
-
-    read_terminal_line_with(std::io::stdin().is_terminal(), || {
-        std::fs::File::open("/dev/tty")
-    })
+    read_terminal_line_with(std::io::stdin().is_terminal(), || File::open("/dev/tty"))
 }
 
 pub(crate) fn read_terminal_line_with<F>(
@@ -110,25 +177,14 @@ pub(crate) fn read_terminal_line_with<F>(
     tty_opener: F,
 ) -> std::io::Result<String>
 where
-    F: FnOnce() -> std::io::Result<std::fs::File>,
+    F: FnOnce() -> std::io::Result<File>,
 {
     let _question = open_question();
-    if stdin_is_terminal {
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        Ok(line)
-    } else {
-        let tty = tty_opener()?;
-        let mut reader = std::io::BufReader::new(tty);
-        read_line_from_reader(&mut reader)
-    }
+    read_answer(stdin_is_terminal, tty_opener)
 }
 
 fn read_tty_line() -> std::io::Result<String> {
-    let _question = open_question();
-    let tty = std::fs::File::open("/dev/tty")?;
-    let mut reader = std::io::BufReader::new(tty);
-    read_line_from_reader(&mut reader)
+    read_terminal_line_with(false, || File::open("/dev/tty"))
 }
 
 pub fn read_tty_confirmation() -> bool {
@@ -138,16 +194,17 @@ pub fn read_tty_confirmation() -> bool {
 }
 
 pub fn prompt_tty_confirmation(prompt: &str) -> std::io::Result<bool> {
-    print_confirmation_prompt(prompt)?;
-    Ok(read_tty_confirmation())
+    ask(prompt, is_confirmation_accepted)
 }
 
 /// Strict confirmation that only accepts "yes".
 /// Used for dangerous actions requiring explicit typed acknowledgement.
-pub fn read_tty_yes_confirmation() -> bool {
-    read_terminal_line()
-        .map(|line| is_yes_confirmation_accepted(&line))
-        .unwrap_or(false)
+pub fn prompt_tty_yes_confirmation(prompt: &str) -> std::io::Result<bool> {
+    ask(prompt, is_yes_confirmation_accepted)
+}
+
+pub fn prompt_tty_confirmation_default_yes(prompt: &str) -> std::io::Result<bool> {
+    ask(prompt, is_default_yes_confirmation_accepted)
 }
 
 /// Like read_tty_confirmation but defaults to "No" when a read error occurs.
@@ -195,8 +252,8 @@ fn read_user_input_with_timeout_from(source: &mut impl TimedInputSource) -> Opti
 
     loop {
         match source.next_step(INPUT_POLL_SLICE) {
-            TimedInputStep::Pending => {}
-            TimedInputStep::Expired | TimedInputStep::Error => return None,
+            TimedInputStep::Pending if !INTERRUPTED.load(Ordering::SeqCst) => {}
+            TimedInputStep::Pending | TimedInputStep::Expired | TimedInputStep::Error => return None,
             TimedInputStep::Event(event) => match handle_user_input_event(&mut line, event) {
                 UserInputProgress::Continue => {}
                 UserInputProgress::Submit(result) => return result,
@@ -243,6 +300,31 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_ends_a_question() {
+        let terminal = crate::pty::create_pty().unwrap();
+        let not_yet = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait_for_line(&terminal.slave, &not_yet));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!waiting.is_finished());
+            not_yet.store(true, Ordering::SeqCst);
+            let error = waiting.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        });
+
+        rustix::io::write(&terminal.master, b"n\n").unwrap();
+        wait_for_line(&terminal.slave, &AtomicBool::new(false)).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_no_answer() {
+        let empty = tempfile::tempfile().unwrap();
+        let error = read_answer(false, || Ok(empty)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

@@ -167,6 +167,11 @@ where
             Err(_) => {
                 total_elapsed = total_elapsed.saturating_add(current_timeout);
 
+                // The user thinks about a question, so the tool is not slow
+                if tools::runtime::tty_prompts::is_waiting_for_an_answer() {
+                    continue;
+                }
+
                 if force_autorun {
                     // In autorun, auto-extend once, then fail fast with diagnostics.
                     if !used_auto_extension {
@@ -184,23 +189,16 @@ where
                     ));
                 }
 
-                // The user would answer this question, and the tool would take that as its answer
-                if tools::runtime::tty_prompts::is_waiting_for_an_answer() {
-                    continue;
-                }
-
                 // Interactive: ask user
-                eprintln!(
-                    "\n  \x1b[1;33m⏱ Tool '{}' has been running for {}s\x1b[0m",
-                    tool_name, total_elapsed
+                let question = format!(
+                    "\n  \x1b[1;33m⏱ Tool '{tool_name}' has been running for {total_elapsed}s\n  \
+                     Continue waiting? [Y/n] \x1b[0m"
                 );
-                eprint!("\x1b[1;33m  Continue waiting? [Y/n] \x1b[0m");
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                let keep_waiting =
-                    tokio::task::spawn_blocking(crate::tools::read_tty_confirmation_default_yes)
-                        .await
-                        .unwrap_or(false);
-                if !keep_waiting {
+                let keep_waiting = tokio::task::spawn_blocking(move || {
+                    crate::tools::prompt_tty_confirmation_default_yes(&question)
+                })
+                .await;
+                if !matches!(keep_waiting, Ok(Ok(true))) {
                     return Err(format!(
                         "Tool '{}' cancelled by user after {}s timeout. Try a different approach.",
                         tool_name, total_elapsed
@@ -377,15 +375,14 @@ async fn initialize_query_session<'a>(
     session_id: &'a str,
     opts: QueryOptions,
 ) -> anyhow::Result<QuerySession<'a>> {
-    // Use a single global AtomicBool for SIGINT to avoid registering a new
-    // signal handler on every query invocation (which leaks memory).
-    static SIGINT_FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
-    let cancelled = Arc::clone(SIGINT_FLAG.get_or_init(|| {
-        let flag = Arc::new(AtomicBool::new(false));
+    // One flag for all queries, so that the signal handler is registered only once
+    // (another one for every query would leak memory).
+    static SIGINT_HANDLER: std::sync::Once = std::sync::Once::new();
+    let cancelled = Arc::clone(&tools::runtime::tty_prompts::INTERRUPTED);
+    SIGINT_HANDLER.call_once(|| {
         #[cfg(unix)]
-        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag)).ok();
-        flag
-    }));
+        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&cancelled)).ok();
+    });
     // Reset the flag for this new query session
     cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
 
