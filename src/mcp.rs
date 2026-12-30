@@ -134,10 +134,15 @@ impl McpServer {
                     req = req.header(k.as_str(), v.as_str());
                 }
 
-                let resp = tokio::time::timeout(self.timeout, req.send())
-                    .await
-                    .map_err(|_| anyhow::anyhow!("MCP HTTP request '{method}' timed out"))??
-                    .error_for_status()?;
+                // The client's own timer covers the whole exchange, body included.
+                let explain = |e: reqwest::Error| {
+                    if e.is_timeout() {
+                        anyhow::anyhow!("MCP HTTP request '{method}' timed out")
+                    } else {
+                        e.into()
+                    }
+                };
+                let resp = req.send().await.map_err(explain)?.error_for_status()?;
 
                 // Capture session ID
                 if let Some(sid) = resp.headers().get("mcp-session-id")
@@ -155,58 +160,50 @@ impl McpServer {
 
                 if content_type.contains("text/event-stream") {
                     use futures::StreamExt;
-                    let sse_fut = async {
-                        let mut body_stream = resp.bytes_stream();
-                        let mut raw_buffer: Vec<u8> = Vec::new();
-                        while let Some(chunk) = body_stream.next().await {
-                            let chunk = chunk?;
-                            raw_buffer.extend_from_slice(&chunk);
-                            if raw_buffer.len() > MAX_MCP_BUFFER_SIZE {
-                                anyhow::bail!(
-                                    "MCP server sent event data exceeding {MAX_MCP_BUFFER_SIZE} byte limit"
-                                );
-                            }
+                    let mut body_stream = resp.bytes_stream();
+                    let mut raw_buffer: Vec<u8> = Vec::new();
+                    while let Some(chunk) = body_stream.next().await {
+                        let chunk = chunk.map_err(explain)?;
+                        raw_buffer.extend_from_slice(&chunk);
+                        if raw_buffer.len() > MAX_MCP_BUFFER_SIZE {
+                            anyhow::bail!(
+                                "MCP server sent event data exceeding {MAX_MCP_BUFFER_SIZE} byte limit"
+                            );
+                        }
 
-                            while let Some((pos, delim_len)) = find_event_boundary(&raw_buffer) {
-                                let event_bytes = raw_buffer[..pos].to_vec();
-                                raw_buffer = raw_buffer[pos + delim_len..].to_vec();
+                        while let Some((pos, delim_len)) = find_event_boundary(&raw_buffer) {
+                            let event_bytes = raw_buffer[..pos].to_vec();
+                            raw_buffer = raw_buffer[pos + delim_len..].to_vec();
 
-                                let event_block = String::from_utf8_lossy(&event_bytes);
-                                for line in event_block.lines() {
-                                    if let Some(data) = line
-                                        .strip_prefix("data:")
-                                        .map(|d| d.strip_prefix(' ').unwrap_or(d))
+                            let event_block = String::from_utf8_lossy(&event_bytes);
+                            for line in event_block.lines() {
+                                if let Some(data) = line
+                                    .strip_prefix("data:")
+                                    .map(|d| d.strip_prefix(' ').unwrap_or(d))
+                                {
+                                    let data = data.trim();
+                                    if data.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(data)
+                                        && resp.id.is_some()
                                     {
-                                        let data = data.trim();
-                                        if data.is_empty() {
-                                            continue;
+                                        if let Some(err) = resp.error {
+                                            anyhow::bail!(
+                                                "MCP error {}: {}",
+                                                err.code,
+                                                err.message
+                                            );
                                         }
-                                        if let Ok(resp) =
-                                            serde_json::from_str::<JsonRpcResponse>(data)
-                                            && resp.id.is_some()
-                                        {
-                                            if let Some(err) = resp.error {
-                                                anyhow::bail!(
-                                                    "MCP error {}: {}",
-                                                    err.code,
-                                                    err.message
-                                                );
-                                            }
-                                            return Ok(resp
-                                                .result
-                                                .unwrap_or(serde_json::Value::Null));
-                                        }
+                                        return Ok(resp.result.unwrap_or(serde_json::Value::Null));
                                     }
                                 }
                             }
                         }
-                        anyhow::bail!("No JSON-RPC response found in SSE stream")
-                    };
-                    tokio::time::timeout(self.timeout, sse_fut)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("MCP SSE response for '{method}' timed out"))?
+                    }
+                    anyhow::bail!("No JSON-RPC response found in SSE stream")
                 } else {
-                    let rpc_resp: JsonRpcResponse = resp.json().await?;
+                    let rpc_resp: JsonRpcResponse = resp.json().await.map_err(explain)?;
                     if let Some(err) = rpc_resp.error {
                         anyhow::bail!("MCP error {}: {}", err.code, err.message);
                     }
@@ -254,6 +251,35 @@ impl McpServer {
             }
         }
         Ok(())
+    }
+
+    async fn call_tool(
+        &mut self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let result = self
+            .send_request(
+                "tools/call",
+                Some(json!({ "name": tool, "arguments": arguments })),
+            )
+            .await?;
+
+        let texts: Vec<&str> = result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        let text = if texts.is_empty() {
+            serde_json::to_string_pretty(&result)?
+        } else {
+            texts.join("\n")
+        };
+        if result["isError"].as_bool() == Some(true) {
+            anyhow::bail!("{text}");
+        }
+        Ok(text)
     }
 }
 
@@ -541,27 +567,7 @@ impl McpClient {
             .get_mut(&server_name)
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name}' not found"))?;
 
-        let result = server
-            .send_request(
-                "tools/call",
-                Some(json!({
-                    "name": tool_name,
-                    "arguments": input
-                })),
-            )
-            .await?;
-
-        if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
-            let texts: Vec<&str> = content
-                .iter()
-                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
-                .collect();
-            if !texts.is_empty() {
-                return Ok(texts.join("\n"));
-            }
-        }
-
-        Ok(serde_json::to_string_pretty(&result)?)
+        server.call_tool(&tool_name, input).await
     }
 
     pub async fn shutdown(&mut self) {
@@ -596,8 +602,8 @@ impl Drop for McpClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_event_boundary, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpClient,
-        McpServer, McpToolInfo, McpTransport, MCP_PROTOCOL_VERSION,
+        find_event_boundary, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+        McpClient, McpServer, McpToolInfo, McpTransport, MCP_PROTOCOL_VERSION,
     };
     use serde_json::json;
     use std::time::Duration;
