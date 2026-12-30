@@ -97,7 +97,7 @@ impl AnthropicProvider {
             .collect();
 
         let mut body = json!({
-            "model": request.model,
+            "model": native_model_id(&request.model),
             "system": request.system,
             "messages": messages,
             "max_tokens": request.max_tokens,
@@ -117,6 +117,17 @@ impl AnthropicProvider {
             }
         }
         body
+    }
+}
+
+/// Configs can hold ids in the OpenRouter form, `anthropic/claude-sonnet-4.6`. The
+/// API knows that model as `claude-sonnet-4-6`.
+fn native_model_id(model: &str) -> String {
+    let id = model.strip_prefix("anthropic/").unwrap_or(model);
+    if id.starts_with("claude-") {
+        id.replace('.', "-")
+    } else {
+        model.to_string()
     }
 }
 
@@ -1604,5 +1615,19 @@ mod tests {
         let msgs = body["messages"].as_array().unwrap();
         let content = msgs[0]["content"].as_array().unwrap();
         assert_eq!(content[0]["id"], "toolu_01XYZ");
+    }
+
+    #[test]
+    fn model_ids_from_older_configs_are_sent_in_the_native_form() {
+        for (configured, sent) in [
+            ("claude-sonnet-4.6", "claude-sonnet-4-6"),
+            ("anthropic/claude-haiku-4.5", "claude-haiku-4-5"),
+            ("claude-opus-4-20250514", "claude-opus-4-20250514"),
+            ("my.proxy-model", "my.proxy-model"),
+        ] {
+            let mut request = make_request(vec![], vec![], ToolChoice::Auto);
+            request.model = configured.into();
+            assert_eq!(make_provider().build_body(&request)["model"], sent);
+        }
     }
 }
