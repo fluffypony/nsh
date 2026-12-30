@@ -1222,6 +1222,10 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         let approved = if opts.force_autorun {
                             true
                         } else {
+                            eprintln!("  {}", crate::util::visible(task));
+                            if !extra_context.trim().is_empty() {
+                                eprintln!("  {}", crate::util::visible(extra_context));
+                            }
                             eprint!("\x1b[1;33mAllow coding agent to work on this? [y/N]\x1b[0m ");
                             std::io::stderr().flush().ok();
                             crate::tools::read_tty_confirmation()
@@ -1329,7 +1333,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
             for (id, name, input) in parallel_calls {
                 input_map.insert(id.clone(), input.clone());
-                crate::tui::tool_status(&describe_tool_action(&name, &input));
+                let status = describe_tool_action(&name, &input);
+                crate::tui::tool_status(&crate::util::visible_line(status));
                 match name.as_str() {
                     "search_history" => {
                         let outcome = match tools::search_history::invoke(&input, &public_tool_ctx)
