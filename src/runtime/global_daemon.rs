@@ -666,6 +666,13 @@ fn update_sidecar() {
     }
 }
 
+/// How long the daemon runs without local clients. Remote access keeps it up,
+/// because nothing on this machine would start it again for a remote device.
+fn idle_limit(config: &crate::config::Config) -> Option<Duration> {
+    let remote = cfg!(feature = "remote") && config.remote.enabled;
+    (!remote).then_some(Duration::from_secs(300))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_global_accept_loop(
     listener: &std::os::unix::net::UnixListener,
@@ -676,6 +683,7 @@ fn run_global_accept_loop(
     last_activity: Arc<Mutex<Instant>>,
     restart_pending: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
+    idle_limit: Option<Duration>,
     drain_limit: Duration,
     state_bus: Arc<crate::runtime::state_bus::StateBus>,
 ) -> anyhow::Result<()> {
@@ -721,7 +729,7 @@ fn run_global_accept_loop(
             }
             Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let idle = last_activity.lock().unwrap().elapsed();
-                if idle > Duration::from_secs(300) {
+                if idle_limit.is_some_and(|limit| idle > limit) {
                     tracing::info!("nshd: idle timeout, shutting down");
                     log_daemon("server.lifecycle", "idle timeout reached; shutting down");
                     break;
@@ -948,6 +956,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Arc::clone(&last_activity),
         Arc::clone(&restart_pending),
         stop_requested,
+        idle_limit(&config),
         Duration::from_secs(10),
         Arc::clone(&state_bus),
     )?;
@@ -2478,15 +2487,24 @@ mod tests_lifecycle {
     struct RunningLoop {
         active_conns: Arc<AtomicUsize>,
         restart_pending: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
         ended: mpsc::Receiver<()>,
     }
 
-    fn start_accept_loop(drain_limit: Duration) -> RunningLoop {
+    impl Drop for RunningLoop {
+        fn drop(&mut self) {
+            self.stop_requested.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_accept_loop(idle_limit: Option<Duration>, drain_limit: Duration) -> RunningLoop {
         let (_, listener) = bind_global_listener().expect("bind");
         let active_conns = Arc::new(AtomicUsize::new(0));
         let restart_pending = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let (ended_tx, ended) = mpsc::channel();
         let (conns, restart) = (Arc::clone(&active_conns), Arc::clone(&restart_pending));
+        let stop = Arc::clone(&stop_requested);
         std::thread::spawn(move || {
             let (write_tx, _write_rx) = mpsc::channel();
             let (read_tx, _read_rx) = mpsc::channel();
@@ -2498,7 +2516,8 @@ mod tests_lifecycle {
                 ActiveSessions::default(),
                 Arc::new(Mutex::new(Instant::now())),
                 restart,
-                Arc::default(),
+                stop,
+                idle_limit,
                 drain_limit,
                 Arc::default(),
             )
@@ -2508,6 +2527,7 @@ mod tests_lifecycle {
         RunningLoop {
             active_conns,
             restart_pending,
+            stop_requested,
             ended,
         }
     }
@@ -2588,7 +2608,7 @@ mod tests_lifecycle {
     #[serial]
     fn restart_goes_ahead_although_a_connection_stays_open() {
         let _home = temp_home();
-        let running = start_accept_loop(Duration::from_secs(3));
+        let running = start_accept_loop(None, Duration::from_secs(3));
         let _open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
             running.active_conns.load(Ordering::Relaxed) == 1
@@ -2613,7 +2633,7 @@ mod tests_lifecycle {
         let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
         std::fs::write(&marker, "").unwrap();
 
-        let running = start_accept_loop(Duration::from_secs(3));
+        let running = start_accept_loop(None, Duration::from_secs(3));
 
         assert!(running.ended.recv_timeout(Duration::from_secs(10)).is_ok());
         assert!(running.restart_pending.load(Ordering::Relaxed));
@@ -2633,6 +2653,21 @@ mod tests_lifecycle {
 
         assert!(!marker.exists());
         assert!(!DaemonProcess::log().contains("restart marker detected"));
+    }
+
+    #[test]
+    #[serial]
+    fn remote_access_keeps_an_idle_daemon_running() {
+        let _home = temp_home();
+        let mut config = crate::config::Config::default();
+        assert!(idle_limit(&config).is_some());
+        config.remote.enabled = true;
+        assert_eq!(idle_limit(&config), None);
+
+        let running = start_accept_loop(Some(Duration::from_millis(200)), Duration::ZERO);
+        assert!(running.ended.recv_timeout(Duration::from_secs(5)).is_ok());
+        let running = start_accept_loop(None, Duration::ZERO);
+        assert!(running.ended.recv_timeout(Duration::from_millis(600)).is_err());
     }
 
     fn failed_command(command: &str) -> DaemonRequest {
