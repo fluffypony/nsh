@@ -49,6 +49,10 @@ fn execute(
 ) -> anyhow::Result<String> {
     use crate::tui::{self, BoxStyle, ContentLine};
 
+    if autorun_timeout.is_none() {
+        crate::tools::ensure_somebody_can_answer()?;
+    }
+
     // Build content lines for the TUI box
     let mut content = Vec::new();
     content.push(ContentLine {
@@ -80,10 +84,11 @@ fn execute(
     tui::render_box("Question", &content, BoxStyle::Question);
 
     let th = crate::tui::theme::current_theme();
-    eprint!("  {}❯{} ", th.accent, th.reset);
-    io::stderr().flush()?;
+    let prompt = format!("  {}❯{} ", th.accent, th.reset);
 
     if let Some(timeout_secs) = autorun_timeout {
+        eprint!("{prompt}");
+        io::stderr().flush()?;
         if let Some(input) = crate::tools::read_user_input_with_timeout(timeout_secs) {
             Ok(resolve_option_selection(input, options))
         } else {
@@ -95,23 +100,27 @@ fn execute(
             Ok(resolve_option_selection(response, options))
         }
     } else {
-        let input = read_user_input()?;
+        let input = read_user_input(&prompt)?;
         Ok(resolve_option_selection(input, options))
     }
 }
 
-fn read_user_input() -> anyhow::Result<String> {
+fn read_user_input(prompt: &str) -> anyhow::Result<String> {
     use std::io::IsTerminal;
-    read_user_input_inner(std::io::stdin().is_terminal(), || {
+    read_user_input_inner(prompt, std::io::stdin().is_terminal(), || {
         std::fs::File::open("/dev/tty")
     })
 }
 
-fn read_user_input_inner<F>(stdin_is_terminal: bool, tty_opener: F) -> anyhow::Result<String>
+fn read_user_input_inner<F>(
+    prompt: &str,
+    stdin_is_terminal: bool,
+    tty_opener: F,
+) -> anyhow::Result<String>
 where
     F: FnOnce() -> io::Result<std::fs::File>,
 {
-    crate::tools::read_terminal_line_with(stdin_is_terminal, tty_opener)
+    crate::tools::read_terminal_line_with(prompt, stdin_is_terminal, tty_opener)
         .map(|input| input.trim().to_string())
         .map_err(|err| {
             if stdin_is_terminal {
@@ -162,7 +171,7 @@ mod tests {
 
     #[test]
     fn read_user_input_inner_returns_fallback_when_tty_unavailable() {
-        let err = read_user_input_inner(false, || {
+        let err = read_user_input_inner("", false, || {
             Err(io::Error::new(io::ErrorKind::NotFound, "no tty"))
         })
         .unwrap_err();
@@ -178,7 +187,7 @@ mod tests {
         std::fs::write(tmp.path(), "picked option\n").expect("write temp input");
         let path = tmp.path().to_path_buf();
 
-        let out = read_user_input_inner(false, move || std::fs::File::open(path))
+        let out = read_user_input_inner("", false, move || std::fs::File::open(path))
             .expect("read from fake tty");
         assert_eq!(out, "picked option");
     }

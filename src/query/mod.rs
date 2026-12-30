@@ -2,7 +2,6 @@ mod coding_agent;
 mod prompt;
 mod tool_health;
 
-use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -142,14 +141,14 @@ fn push_outcome_tool_result(
 }
 
 /// Wraps a tool future with timeout handling.
-/// In autorun mode: auto-extends once, then returns timeout error.
+/// When nobody can answer: auto-extends once, then returns timeout error.
 /// In interactive mode: prompts user to continue waiting.
 async fn execute_with_timeout<F, T>(
     fut: F,
     tool_name: &str,
     timeout_secs: u64,
     extension_secs: u64,
-    force_autorun: bool,
+    unattended: bool,
 ) -> Result<T, String>
 where
     F: std::future::Future<Output = T>,
@@ -173,8 +172,8 @@ where
                     continue;
                 }
 
-                if force_autorun {
-                    // In autorun, auto-extend once, then fail fast with diagnostics.
+                if unattended {
+                    // Auto-extend once, then fail fast with diagnostics.
                     if !used_auto_extension {
                         used_auto_extension = true;
                         current_timeout = extension_timeout;
@@ -185,7 +184,7 @@ where
                         continue;
                     }
                     return Err(format!(
-                        "Tool '{}' timed out after {}s in autorun mode (including one extension). Try a different approach.",
+                        "Tool '{}' timed out after {}s (including one extension). Try a different approach.",
                         tool_name, total_elapsed
                     ));
                 }
@@ -221,6 +220,11 @@ pub struct QueryOptions {
 }
 
 impl QueryOptions {
+    /// Whether nsh must decide by itself when it would ask the user to wait or to try again.
+    fn unattended(&self) -> bool {
+        self.force_autorun || self.json_output
+    }
+
     fn max_reply_tokens(&self) -> u32 {
         if self.think {
             MAX_THINKING_REPLY_TOKENS
@@ -603,16 +607,16 @@ enum IterationDecision {
 /// Tells the model when little of the time limit is left, and asks the user once it is over.
 fn update_time_budget(session: &mut QuerySession<'_>, loop_state: &mut QueryLoopState) {
     let limit = loop_state.max_query_duration;
-    let unattended = session.opts.force_autorun || session.opts.json_output;
-    if limit.is_zero() || unattended {
+    if limit.is_zero() || session.opts.unattended() {
         return;
     }
     let left = limit.saturating_sub(loop_state.limit_start.elapsed());
     let note = if left.is_zero() {
-        eprintln!("\x1b[33mnsh: time budget of {}s reached\x1b[0m", limit.as_secs());
-        eprint!("\x1b[33mContinue? [Y/n] \x1b[0m");
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        if crate::tools::read_tty_confirmation_default_yes() {
+        let question = format!(
+            "\x1b[33mnsh: time budget of {}s reached\nContinue? [Y/n] \x1b[0m",
+            limit.as_secs()
+        );
+        if crate::tools::prompt_tty_confirmation_default_yes(&question).unwrap_or(false) {
             loop_state.limit_start = std::time::Instant::now();
             loop_state.warned_of_limit = false;
             return;
@@ -665,16 +669,9 @@ async fn retry_or_fail(
     }
     let backoff = std::time::Duration::from_secs(1 << loop_state.failures_in_a_row.min(4));
     loop_state.failures_in_a_row += 1;
-    if retryable && !session.opts.force_autorun {
-        eprintln!("\x1b[33mnsh: provider error: {text}\x1b[0m");
-        eprint!("\x1b[33mRetry? [Y/n] \x1b[0m");
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        if !crate::tools::read_tty_confirmation_default_yes() {
-            // The user has just read the reason, but a script has not.
-            anyhow::ensure!(
-                !session.opts.json_output,
-                "no answer from {provider}: {text}"
-            );
+    if retryable && !session.opts.unattended() {
+        let question = format!("\x1b[33mnsh: provider error: {text}\nRetry? [Y/n] \x1b[0m");
+        if !crate::tools::prompt_tty_confirmation_default_yes(&question).unwrap_or(false) {
             anyhow::bail!("no answer from {provider}");
         }
     } else if retryable && loop_state.failures_in_a_row <= 5 {
@@ -1242,20 +1239,24 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         let extra_context = input["context"].as_str().unwrap_or("");
 
                         let approved = if opts.force_autorun {
-                            true
+                            Ok(true)
                         } else {
                             eprintln!("  {}", crate::util::visible(task));
                             if !extra_context.trim().is_empty() {
                                 eprintln!("  {}", crate::util::visible(extra_context));
                             }
-                            eprint!("\x1b[1;33mAllow coding agent to work on this? [y/N]\x1b[0m ");
-                            std::io::stderr().flush().ok();
-                            crate::tools::read_tty_confirmation()
+                            crate::tools::prompt_tty_confirmation(
+                                "\x1b[1;33mAllow coding agent to work on this? [y/N]\x1b[0m ",
+                            )
+                        };
+                        let refusal = match approved {
+                            Ok(true) => None,
+                            Ok(false) => Some("User declined coding agent delegation.".to_string()),
+                            Err(error) => Some(error.to_string()),
                         };
 
-                        if !approved {
-                            let msg = "User declined coding agent delegation.";
-                            let wrapped = crate::security::wrap_tool_result(name, msg, boundary);
+                        if let Some(msg) = refusal {
+                            let wrapped = crate::security::wrap_tool_result(name, &msg, boundary);
                             tool_results.push(ContentBlock::ToolResult {
                                 tool_use_id: id.clone(),
                                 content: wrapped,
@@ -1387,17 +1388,26 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         let ws_input = input.clone();
                         let timeout = tool_timeout(&input, "web_search");
                         let extension_timeout = config.execution.tool_timeout_extension_seconds;
-                        let force_autorun = opts.force_autorun;
+                        let unattended = opts.unattended();
                         futs.push(Box::pin(async move {
-                            let ctx =
-                                tools::ToolInvocationContext::standalone(&ws_config, force_autorun);
+                            let ctx = tools::ToolInvocationContext::standalone(
+                                &ws_config,
+                                opts.force_autorun,
+                            );
                             let fut = async {
                                 tools::web_search::invoke(&ws_input, &ctx)
                                     .await
                                     .map(|result| result.into_outcome_or_failure("web_search"))
                             };
                             let result = flatten_timeout_result(
-                                execute_with_timeout(fut, "web_search", timeout, extension_timeout, force_autorun).await,
+                                execute_with_timeout(
+                                    fut,
+                                    "web_search",
+                                    timeout,
+                                    extension_timeout,
+                                    unattended,
+                                )
+                                .await,
                             );
                             (id, name, result)
                         }));
@@ -1407,7 +1417,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         let github_config = config.clone();
                         let timeout = tool_timeout(&input, "github");
                         let extension_timeout = config.execution.tool_timeout_extension_seconds;
-                        let force_autorun = opts.force_autorun;
+                        let unattended = opts.unattended();
                         futs.push(Box::pin(async move {
                             let fut = async {
                                 Ok::<crate::tools::ToolInvocationOutcome, anyhow::Error>(
@@ -1418,7 +1428,14 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 )
                             };
                             let result = flatten_timeout_result(
-                                execute_with_timeout(fut, "github", timeout, extension_timeout, force_autorun).await,
+                                execute_with_timeout(
+                                    fut,
+                                    "github",
+                                    timeout,
+                                    extension_timeout,
+                                    unattended,
+                                )
+                                .await,
                             );
                             (id, name, result)
                         }));
@@ -1545,15 +1562,22 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                             let name_ret = name;
                             let timeout = tool_timeout(&input, "mcp");
                             let extension_timeout = config.execution.tool_timeout_extension_seconds;
-                            let force_autorun = opts.force_autorun;
+                            let unattended = opts.unattended();
                             futs.push(Box::pin(async move {
                                 let fut_call = async {
                                     let mut mc = mcp.lock().await;
                                     mc.call_tool(&name_exec, input).await
                                 };
                                 let result = flatten_timeout_result(
-                                    execute_with_timeout(fut_call, &name_ret, timeout, extension_timeout, force_autorun).await
-                                        .map(|r| r.map(tools::ToolInvocationOutcome::success)),
+                                    execute_with_timeout(
+                                        fut_call,
+                                        &name_ret,
+                                        timeout,
+                                        extension_timeout,
+                                        unattended,
+                                    )
+                                    .await
+                                    .map(|r| r.map(tools::ToolInvocationOutcome::success)),
                                 );
                                 (id_ret, name_ret, result)
                             }));
@@ -1567,17 +1591,24 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 let timeout = tool_timeout(&input, "skill");
                                 let extension_timeout =
                                     config.execution.tool_timeout_extension_seconds;
-                                let force_autorun = opts.force_autorun;
+                                let unattended = opts.unattended();
                                 futs.push(Box::pin(async move {
                                     let fut = crate::skills::execute_skill_async(skill, input);
                                     let result = flatten_timeout_result(
-                                        execute_with_timeout(fut, &name_ret, timeout, extension_timeout, force_autorun).await
-                                            .map(|r| r.map(tools::ToolInvocationOutcome::success)),
+                                        execute_with_timeout(
+                                            fut,
+                                            &name_ret,
+                                            timeout,
+                                            extension_timeout,
+                                            unattended,
+                                        )
+                                        .await
+                                        .map(|r| r.map(tools::ToolInvocationOutcome::success)),
                                     );
                                     (id_ret, name_ret, result)
                                 }));
                             } else {
-                                let force_autorun = opts.force_autorun;
+                                let unattended = opts.unattended();
                                 let extension_timeout =
                                     config.execution.tool_timeout_extension_seconds;
                                 futs.push(Box::pin(async move {
@@ -1596,8 +1627,14 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                         )
                                     });
                                     let result = match execute_with_timeout(
-                                        task, &name_ret, timeout, extension_timeout, force_autorun,
-                                    ).await {
+                                        task,
+                                        &name_ret,
+                                        timeout,
+                                        extension_timeout,
+                                        unattended,
+                                    )
+                                    .await
+                                    {
                                         Ok(Ok(inner)) => inner.map_err(|e| format!("{e}")),
                                         Ok(Err(e)) => Err(format!("task panicked: {e}")),
                                         Err(msg) => Err(msg),
@@ -2309,7 +2346,7 @@ mod query_loop_tests {
     async fn the_time_limit_does_not_ask_while_the_tool_waits_for_an_answer() {
         let tool = tokio::task::spawn_blocking(|| {
             // This user needs longer than the limit
-            crate::tools::read_terminal_line_with(false, || {
+            crate::tools::read_terminal_line_with("", false, || {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 Err(std::io::Error::other("no answer"))
             })

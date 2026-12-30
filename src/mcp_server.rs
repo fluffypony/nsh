@@ -235,6 +235,7 @@ fn load_config() -> anyhow::Result<Config> {
 }
 
 pub fn run_mcp_server() -> anyhow::Result<()> {
+    crate::tools::runtime::tty_prompts::UNATTENDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let config = load_config()?;
     let tool_defs = get_exposed_tool_defs();
     let db = crate::db::Db::open()?;

@@ -77,7 +77,7 @@ pub fn execute_outcome(
     }
 
     if must_ask(cmd, config) {
-        if !can_ask {
+        if !can_ask || crate::tools::ensure_somebody_can_answer().is_err() {
             return Ok(ToolInvocationOutcome::failure(
                 "DENIED: only commands in tools.run_command_allowlist in config.toml run here. Nobody can be asked to approve this one.",
             ));

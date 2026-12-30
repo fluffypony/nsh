@@ -33,10 +33,9 @@ pub(crate) use runtime::process_pump;
 pub use runtime::registry::{ToolDefinition, all_tool_definitions};
 pub(crate) use runtime::side_effects::{ToolConversationRecord, record_tool_conversation};
 pub use runtime::timeout_policy::default_timeout_for_tool;
-pub(crate) use runtime::tty_prompts::read_terminal_line_with;
+pub(crate) use runtime::tty_prompts::{ensure_somebody_can_answer, read_terminal_line_with};
 pub use runtime::tty_prompts::{
     prompt_tty_confirmation, prompt_tty_confirmation_default_yes, prompt_tty_yes_confirmation,
-    read_tty_confirmation, read_tty_confirmation_default_yes, read_tty_confirmation_safe,
     read_user_input_with_timeout,
 };
 

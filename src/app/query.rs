@@ -74,6 +74,8 @@ async fn run_query(
     } else {
         (query_text, false)
     };
+    // The program that reads the events cannot answer a question on the terminal
+    crate::tools::runtime::tty_prompts::UNATTENDED.store(json, std::sync::atomic::Ordering::SeqCst);
     let config = crate::config::Config::load()?;
     let force_autorun = force_autorun || config.execution.mode == "autorun";
     let db = crate::daemon_db::DaemonDb::new();

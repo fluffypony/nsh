@@ -100,7 +100,10 @@ fn execute(
         });
     }
 
-    if let Some(outcome) = confirm_command_request(&request)? {
+    // The program that reads the events gets the risk with the command, and decides. The command
+    // then stays off the prompt, because the user has not typed "yes" for it.
+    let unapproved_danger = json_output && request.risk == RiskLevel::Dangerous;
+    if !json_output && let Some(outcome) = confirm_command_request(&request)? {
         return Ok(outcome);
     }
 
@@ -110,12 +113,13 @@ fn execute(
         config,
         force_autorun,
         json_output,
-        |default_yes| {
-            if default_yes {
-                crate::tools::read_tty_confirmation_default_yes()
+        |question, default_yes| {
+            let answer = if default_yes {
+                crate::tools::prompt_tty_confirmation_default_yes(question)
             } else {
-                crate::tools::read_tty_confirmation()
-            }
+                crate::tools::prompt_tty_confirmation(question)
+            };
+            answer.unwrap_or(false)
         },
     );
 
@@ -178,7 +182,8 @@ fn execute(
         });
     }
 
-    if config.execution.mode != "confirm" || plan.execute_via_shell_autorun {
+    let goes_to_prompt = config.execution.mode != "confirm" || plan.execute_via_shell_autorun;
+    if goes_to_prompt && !unapproved_danger {
         write_pending_shell_files(
             session_id,
             &request.command,
@@ -314,7 +319,7 @@ fn plan_command_execution(
     config: &crate::config::Config,
     force_autorun: bool,
     json_output: bool,
-    ask: impl FnOnce(bool) -> bool,
+    ask: impl FnOnce(&str, bool) -> bool,
 ) -> CommandExecutionPlan {
     let autorun_mode = config.execution.mode == "autorun";
     // The rating only knows what looks risky. Without autorun, a step skips the
@@ -352,9 +357,10 @@ fn plan_command_execution(
                 "command"
             };
             let choices = if safe { "[Y/n]" } else { "[y/N]" };
-            eprint!("\x1b[1;33mRun this {what}? {choices}\x1b[0m ");
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-            ask(safe)
+            ask(
+                &format!("\x1b[1;33mRun this {what}? {choices}\x1b[0m "),
+                safe,
+            )
         };
 
     let should_execute_immediately = runs_unasked || approved;
@@ -437,13 +443,14 @@ fn execute_pending_command(
                                 has_prompted_once = true;
                                 start = std::time::Instant::now();
                             } else {
-                                eprint!(
+                                let question = format!(
                                     "\n\x1b[1;33mNo output for {}s (total {}s). Continue waiting? [Y/n]\x1b[0m ",
                                     last_out_age.as_secs(),
                                     elapsed
                                 );
-                                let _ = std::io::Write::flush(&mut std::io::stderr());
-                                if !crate::tools::read_tty_confirmation_safe() {
+                                if !crate::tools::prompt_tty_confirmation_default_yes(&question)
+                                    .unwrap_or(false)
+                                {
                                     pumped.kill_tree();
                                     return ImmediateCommandResult {
                                         output_content: format!(
@@ -1297,6 +1304,34 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_json_caller_gets_a_dangerous_command_that_goes_nowhere_else() {
+        let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = setup_temp_home();
+        let session = "test_json_danger";
+        let db = test_db_with_session(session);
+        let config = crate::config::Config::default();
+        for (command, on_prompt) in [("rm -rf ~", false), ("brew install ripgrep", true)] {
+            for force_autorun in [false, true] {
+                let input = serde_json::json!({"command": command, "pending": false});
+                let outcome = execute(
+                    &input,
+                    "q",
+                    &db,
+                    session,
+                    false,
+                    &config,
+                    force_autorun,
+                    true,
+                )
+                .expect("no question");
+                assert!(matches!(outcome, CommandExecutionOutcome::Terminal));
+                let file = crate::config::Config::nsh_dir().join(format!("pending_{session}.json"));
+                assert_eq!(file.exists(), on_prompt, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_execute_pending_writes_flag() {
         let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = setup_temp_home();
         let session = "test_pending_flag";
@@ -1482,10 +1517,11 @@ mod tests {
                 build_command_request(&input, "q", &db, "s", config.tools.sensitive_file_access);
             let plan = |answer: bool| {
                 let mut asked = false;
-                let plan = plan_command_execution(&request, config, force_autorun, false, |_| {
-                    asked = true;
-                    answer
-                });
+                let plan =
+                    plan_command_execution(&request, config, force_autorun, false, |_, _| {
+                        asked = true;
+                        answer
+                    });
                 assert!(!plan.declined, "a refused step goes to the prompt");
                 (asked, plan.should_execute_immediately)
             };
@@ -1528,7 +1564,7 @@ mod tests {
             let request =
                 build_command_request(&input, "q", &db, "s", config.tools.sensitive_file_access);
             let mut asked = false;
-            let plan = plan_command_execution(&request, &config, false, json, |_| {
+            let plan = plan_command_execution(&request, &config, false, json, |_, _| {
                 asked = true;
                 answer
             });
