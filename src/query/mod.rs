@@ -955,7 +955,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut done_calls: Vec<(String, String)> = Vec::new();
-        // A command that failed without an error result
+        // A command or skill that failed without an error result
         let mut command_failed = false;
 
         for block in &response.content {
@@ -1326,7 +1326,10 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                     Ok(output) if output.is_empty() => {}
                                     Ok(output) if opts.json_output => emit_result(&output),
                                     Ok(output) => eprintln!("{output}"),
-                                    Err(e) => eprintln!("Skill error: {e}"),
+                                    Err(e) => {
+                                        command_failed = true;
+                                        eprintln!("Skill error: {e}");
+                                    }
                                 }
                             }
                         } else {
@@ -1629,11 +1632,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             }
         }
 
-        if has_terminal_tool {
-            loop_state.flush_deferred_chat_renders(session)?;
-            return Ok(());
-        }
-
         // The model must see an answer of the user or a failure before it is done.
         let more_to_do = command_failed
             || !ask_user_calls.is_empty()
@@ -1652,6 +1650,10 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 let th = crate::tui::theme::current_theme();
                 eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
             }
+            return Ok(());
+        }
+        if has_terminal_tool {
+            loop_state.flush_deferred_chat_renders(session)?;
             return Ok(());
         }
         for (id, _) in done_calls {

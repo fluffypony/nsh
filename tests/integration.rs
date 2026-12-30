@@ -673,22 +673,27 @@ fn cliproxy_status_includes_update_meta_fields() {
 async fn json_mode_writes_one_event_per_line() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
     let server = MockServer::start().await;
-    let chunk = serde_json::json!({"choices": [{
-        "delta": {"tool_calls": [
-            {"index": 0, "id": "a", "function": {"name": "chat", "arguments": "{\"response\":\"Paris\"}"}},
-            {"index": 1, "id": "b", "function": {"name": "done", "arguments": "{\"result\":\"ok\"}"}},
-        ]},
-        "finish_reason": "tool_calls",
-    }]});
-    // The second query gets the 404 that the server gives by default.
-    Mock::given(matchers::any())
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(format!("data: {chunk}\n\n"), "text/event-stream"),
-        )
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
+    // The last query gets the 404 that the server gives by default.
+    for (name, arguments) in [
+        ("chat", "{\"response\":\"Paris\"}"),
+        ("command", "{\"command\":\"ls\",\"explanation\":\"look\"}"),
+    ] {
+        let chunk = serde_json::json!({"choices": [{
+            "delta": {"tool_calls": [
+                {"index": 0, "id": "a", "function": {"name": name, "arguments": arguments}},
+                {"index": 1, "id": "b", "function": {"name": "done", "arguments": "{\"result\":\"ok\"}"}},
+            ]},
+            "finish_reason": "tool_calls",
+        }]});
+        Mock::given(matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(format!("data: {chunk}\n\n"), "text/event-stream"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
 
     let home = test_home();
     std::fs::create_dir(home.path().join(".nsh")).unwrap();
@@ -705,6 +710,10 @@ async fn json_mode_writes_one_event_per_line() {
         (
             0,
             "tool_start tool_end tool_start tool_end chat result done",
+        ),
+        (
+            0,
+            "tool_start tool_end tool_start tool_end command result done",
         ),
         (1, "error done"),
     ] {
