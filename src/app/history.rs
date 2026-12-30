@@ -72,7 +72,8 @@ pub(super) fn handle_export_command(
         session: session_id.clone(),
         limit: 1000,
         caller: crate::daemon::current_caller_context(),
-    };
+    }
+    .in_parts();
     let conversations =
         global_daemon_payload::<crate::daemon::ConversationsPayload>(&request)?.conversations;
     if conversations.is_empty() {

@@ -160,8 +160,12 @@ fn send_to_global_once(request: &DaemonRequest) -> anyhow::Result<DaemonResponse
     );
     nsh_proto::sync_framing::write_message(&mut stream, request)?;
 
-    let response: DaemonResponse = nsh_proto::sync_framing::read_message(&mut stream)
-        .map_err(|e| anyhow::anyhow!("daemon response parse failed: {e}"))?;
+    let response: DaemonResponse = if matches!(request, DaemonRequest::InParts(_)) {
+        read_parts(&mut stream)
+    } else {
+        nsh_proto::sync_framing::read_message(&mut stream)
+    }
+    .map_err(|e| anyhow::anyhow!("daemon response parse failed: {e}"))?;
 
     log_daemon_client(
         "client.send_to_global.response",
@@ -169,6 +173,21 @@ fn send_to_global_once(request: &DaemonRequest) -> anyhow::Result<DaemonResponse
     );
 
     Ok(response)
+}
+
+/// Joins the frames that arrive until the daemon closes the connection. If one is missing, the
+/// reply cannot be decoded, which is an error.
+#[cfg(unix)]
+fn read_parts(stream: &mut UnixStream) -> std::io::Result<DaemonResponse> {
+    let mut data = Vec::new();
+    loop {
+        match nsh_proto::sync_framing::read_frame(stream) {
+            Ok(part) => data.extend(part),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+    }
+    rmp_serde::from_slice(&data).map_err(std::io::Error::other)
 }
 
 #[cfg(not(unix))]

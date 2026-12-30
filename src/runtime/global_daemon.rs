@@ -3118,6 +3118,10 @@ fn handle_global_connection(
             return;
         }
     };
+    let (request, in_parts) = match request {
+        DaemonRequest::InParts(inner) => (*inner, true),
+        other => (other, false),
+    };
     log_daemon(
         "server.connection.request",
         &format!("{request:?}"),
@@ -3240,7 +3244,12 @@ fn handle_global_connection(
     match reply_rx.recv_timeout(reply_timeout) {
         Ok(resp) => {
             log_daemon("server.connection.response", &format!("{resp:?}"));
-            if let Err(e) = write_response(&stream, &resp) {
+            let written = if in_parts {
+                write_response_in_parts(&stream, &resp)
+            } else {
+                write_response(&stream, &resp)
+            };
+            if let Err(e) = written {
                 tracing::warn!("daemon: failed to write response: {e}");
             }
         }
@@ -3434,14 +3443,83 @@ fn write_response(
     resp: &DaemonResponse,
 ) -> std::io::Result<()> {
     let mut w = std::io::BufWriter::with_capacity(256 * 1024, stream);
-    nsh_proto::sync_framing::write_message(&mut w, resp)
+    let mut data = rmp_serde::to_vec_named(resp).map_err(std::io::Error::other)?;
+    // The client refuses a longer frame and would never see the reply.
+    if data.len() > nsh_proto::sync_framing::MAX_FRAME_SIZE {
+        let error = DaemonResponse::error(format!(
+            "the result is too large to send ({:.1} MB), ask for fewer results",
+            data.len() as f64 / 1_048_576.0
+        ));
+        data = rmp_serde::to_vec_named(&error).map_err(std::io::Error::other)?;
+    }
+    nsh_proto::sync_framing::write_frame(&mut w, &data)
+}
+
+/// Writes the reply to a request that came as `DaemonRequest::InParts`.
+#[cfg(unix)]
+fn write_response_in_parts(
+    stream: &std::os::unix::net::UnixStream,
+    resp: &DaemonResponse,
+) -> std::io::Result<()> {
+    let mut w = std::io::BufWriter::with_capacity(256 * 1024, stream);
+    let data = rmp_serde::to_vec_named(resp).map_err(std::io::Error::other)?;
+    data.chunks(nsh_proto::sync_framing::MAX_FRAME_SIZE)
+        .try_for_each(|part| nsh_proto::sync_framing::write_frame(&mut w, part))
 }
 
 #[cfg(all(test, unix))]
 mod tests_replies {
-    use super::{MemoryQueueGuards, MemoryTaskTracker, execute_write};
-    use crate::daemon::DaemonRequest;
+    use super::{
+        MemoryQueueGuards, MemoryTaskTracker, ReadCommand, execute_write, handle_global_connection,
+        write_response,
+    };
+    use crate::daemon::{DaemonRequest, DaemonResponse};
     use crate::test_support::EnvVarGuard;
+
+    #[test]
+    fn oversized_reply_arrives_as_an_error() {
+        let (server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let resp = DaemonResponse::ok_with_payload("x".repeat(2 * 1024 * 1024));
+            write_response(&server, &resp)
+        });
+        let received = nsh_proto::sync_framing::read_message(&mut client);
+        drop(client);
+        let _ = writer.join().unwrap();
+
+        match received.expect("a frame that the client can read") {
+            DaemonResponse::Error { message } => assert!(message.contains("too large"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn large_export_arrives_in_parts() {
+        let home = tempfile::Builder::new().prefix("nsh-").tempdir_in("/tmp").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let socket = crate::daemon::global_daemon_socket_path();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (write_tx, _write_rx) = std::sync::mpsc::channel();
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<ReadCommand>();
+        let export = "x".repeat(2_500_000);
+        let reply = export.clone();
+        std::thread::spawn(move || {
+            let command = read_rx.recv().unwrap();
+            assert!(matches!(command.request, DaemonRequest::MemoryExportAll));
+            command.reply.send(DaemonResponse::ok_with_payload(reply)).unwrap();
+        });
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_global_connection(stream, write_tx, read_tx, Default::default(), Default::default());
+        });
+
+        let request = DaemonRequest::MemoryExportAll.in_parts();
+        let response = crate::daemon_client::send_to_global(&request).unwrap();
+
+        assert!(response.into_payload::<String>().unwrap() == export);
+    }
 
     #[test]
     #[serial_test::serial]

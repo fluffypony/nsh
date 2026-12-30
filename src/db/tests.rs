@@ -2974,6 +2974,37 @@ use rusqlite::params;
     }
 
     #[test]
+    fn test_search_reply_with_long_outputs_fits_in_one_frame() {
+        let db = Db {
+            max_output_bytes: 65_536,
+            ..test_db()
+        };
+        let output = format!("{}needle {}", "lorem ipsum ".repeat(2_700), "dolor sit ".repeat(3_200));
+        for i in 0..25 {
+            db.insert_command("s1", &format!("make {i}"), "/", Some(0), "2025-06-01T00:00:00Z", None, Some(&output), "", "", 0)
+                .unwrap();
+        }
+
+        for results in [
+            db.search_history("needle", 25).unwrap(),
+            db.search_history_advanced(Some("needle"), None, None, None, None, false, None, None, 25)
+                .unwrap(),
+        ] {
+            assert_eq!(results.len(), 25);
+            // `nsh history search` shows the first 200 characters.
+            let preview: String =
+                results[0].output_highlight.as_deref().unwrap().chars().take(200).collect();
+            assert!(preview.contains(">>>needle<<<"), "{preview}");
+
+            let reply = crate::daemon::DaemonResponse::ok_with_payload(
+                crate::daemon::HistorySearchPayload { results },
+            );
+            let size = rmp_serde::to_vec_named(&reply).unwrap().len();
+            assert!(size < 1024 * 1024, "{size} bytes");
+        }
+    }
+
+    #[test]
     fn test_search_history_advanced_fts_with_since() {
         let db = test_db();
         db.insert_command(

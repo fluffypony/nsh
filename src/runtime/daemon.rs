@@ -37,6 +37,8 @@ pub fn current_caller_context_with_request(explicit_user_request: Option<&str>) 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", content = "c", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    /// The same request, from a client that reads a reply of more than one frame.
+    InParts(Box<DaemonRequest>),
     /// Request the daemon to gracefully restart itself
     Restart,
     /// Get the daemon's compiled version info
@@ -487,9 +489,14 @@ pub struct MemoryTelemetryPayload {
     pub last_reflection_at: String,
 }
 
-#[cfg(unix)]
 impl DaemonRequest {
+    /// For a request whose reply can be larger than a frame.
+    pub fn in_parts(self) -> Self {
+        Self::InParts(Box::new(self))
+    }
+
     /// How long the daemon and its client wait for the answer to this request.
+    #[cfg(unix)]
     pub fn reply_timeout(&self) -> std::time::Duration {
         let seconds = match self {
             // Reads all of a database that can hold gigabytes.
@@ -640,6 +647,7 @@ fn must_route_through_global_daemon(request: &DaemonRequest) -> bool {
             | DaemonRequest::MemoryExportAll
             | DaemonRequest::MemoryClearAll { .. }
             | DaemonRequest::MemoryClearByType { .. }
+            | DaemonRequest::InParts(_)
     )
 }
 

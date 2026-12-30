@@ -95,7 +95,7 @@ pub(super) fn handle_memory_command(action: MemoryAction) -> anyhow::Result<()> 
             eprintln!("Memory reflection queued.");
         }
         MemoryAction::Export { format: _ } => {
-            let request = crate::daemon::DaemonRequest::MemoryExportAll;
+            let request = crate::daemon::DaemonRequest::MemoryExportAll.in_parts();
             match ask_daemon(&request)? {
                 Some(data) => print_json(&data)?,
                 None => eprintln!("nsh: no memory data to export"),

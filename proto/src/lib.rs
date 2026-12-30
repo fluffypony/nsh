@@ -165,7 +165,7 @@ pub mod framing {
 pub mod sync_framing {
     use std::io::{self, Read, Write};
 
-    const MAX_FRAME_SIZE: usize = 1024 * 1024; // 1 MB
+    pub const MAX_FRAME_SIZE: usize = 1024 * 1024; // 1 MB
 
     pub fn write_frame<W: Write>(w: &mut W, data: &[u8]) -> io::Result<()> {
         let len = (data.len() as u32).to_be_bytes();

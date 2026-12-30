@@ -4,6 +4,19 @@ use super::Db;
 use super::schema::INCLUDE_IMPORTED_SQL;
 use super::types::{CommandWithSummary, HistoryMatch, OtherSessionSummary};
 
+/// The part of an output around its first match, because the whole outputs of a few dozen rows
+/// do not fit in one reply. The queries mark matches with control characters, because an output
+/// can have ">>>" in it already.
+fn around_first_match(marked_output: String) -> String {
+    let first = marked_output.find('\u{1}').unwrap_or(0);
+    let start = crate::util::truncate_bytes(&marked_output, first.saturating_sub(60)).len();
+    let excerpt = crate::util::truncate_bytes(&marked_output[start..], 2000);
+    let dots = if start > 0 { "..." } else { "" };
+    format!("{dots}{excerpt}")
+        .replace('\u{1}', ">>>")
+        .replace('\u{2}', "<<<")
+}
+
 impl Db {
     pub fn search_history(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<HistoryMatch>> {
         let fts_query = Self::to_fts_literal_query(query);
@@ -11,7 +24,7 @@ impl Db {
             "SELECT c.id, c.session_id, c.command, c.cwd,
                     c.exit_code, c.started_at, SUBSTR(c.output, 1, 2000), c.summary,
                     highlight(commands_fts, 0, '>>>', '<<<') as cmd_hl,
-                    highlight(commands_fts, 1, '>>>', '<<<') as out_hl
+                    highlight(commands_fts, 1, char(1), char(2)) as out_hl
              FROM commands_fts f
              JOIN commands c ON c.id = f.rowid
              WHERE commands_fts MATCH ?
@@ -29,7 +42,7 @@ impl Db {
                 output: row.get(6)?,
                 summary: row.get(7)?,
                 cmd_highlight: row.get(8)?,
-                output_highlight: row.get(9)?,
+                output_highlight: row.get::<_, Option<String>>(9)?.map(around_first_match),
             })
         })?;
         rows.collect()
@@ -175,7 +188,7 @@ impl Db {
                 "SELECT c.id, c.session_id, c.command, c.cwd,
                         c.exit_code, c.started_at, SUBSTR(c.output, 1, 2000), c.summary,
                         highlight(commands_fts, 0, '>>>', '<<<') as cmd_hl,
-                        highlight(commands_fts, 1, '>>>', '<<<') as out_hl
+                        highlight(commands_fts, 1, char(1), char(2)) as out_hl
                  FROM commands_fts f
                  JOIN commands c ON c.id = f.rowid
                  WHERE commands_fts MATCH ?1",
@@ -262,7 +275,7 @@ impl Db {
                     output: row.get(6)?,
                     summary: row.get(7)?,
                     cmd_highlight: row.get(8)?,
-                    output_highlight: row.get(9)?,
+                    output_highlight: row.get::<_, Option<String>>(9)?.map(around_first_match),
                 })
             })?;
             let mut results: Vec<HistoryMatch> = rows.collect::<Result<_, _>>()?;
