@@ -170,11 +170,16 @@ fn install_repo_skill(request: &RepoInstallRequest) -> anyhow::Result<String> {
     let clean_url = repo_url.split('?').next().unwrap_or(repo_url);
     let repo_name = clean_url
         .trim_end_matches('/')
-        .rsplit('/')
+        .rsplit(['/', ':'])
         .next()
-        .unwrap_or("skill");
+        .unwrap_or_default();
     let folder = repo_name.trim_end_matches(".git");
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if folder.is_empty() || folder.starts_with('.') || !folder.chars().all(is_name) {
+        anyhow::bail!("install_skill: the repository address does not end with a name");
+    }
     let dest = skills_dir.join(folder);
+    let shown_url = crate::util::visible_line(repo_url);
 
     let bold_yellow = "\x1b[1;33m";
     let green = "\x1b[32m";
@@ -183,8 +188,7 @@ fn install_repo_skill(request: &RepoInstallRequest) -> anyhow::Result<String> {
 
     let already_existed = dest.exists();
     eprintln!(
-        "{bold_yellow}Install skill from repo:{reset} {}",
-        crate::util::visible_line(&repo_url)
+        "{bold_yellow}Install skill from repo:{reset} {shown_url}"
     );
     eprintln!("{dim}Destination: {}{reset}", dest.display());
     if already_existed {
@@ -218,12 +222,13 @@ fn install_repo_skill(request: &RepoInstallRequest) -> anyhow::Result<String> {
             anyhow::bail!("git pull failed for {}", dest.display());
         }
     } else {
-        eprintln!("{dim}Cloning {repo_url} into {}...{reset}", dest.display());
+        eprintln!("{dim}Cloning {shown_url} into {}...{reset}", dest.display());
         let status = std::process::Command::new("git")
             .args([
                 "clone",
                 "--depth",
                 "1",
+                "--",
                 repo_url,
                 dest.to_string_lossy().as_ref(),
             ])
@@ -375,6 +380,22 @@ mod tests {
         // SAFETY: test-only env var handling.
         unsafe { std::env::set_var("NSH_TEST_MODE", "1") };
         Guard(old)
+    }
+
+    #[test]
+    fn a_repository_address_ends_with_a_plain_name() {
+        let install = |repo: &str| super::execute(&json!({"repo": repo})).unwrap_err().to_string();
+        for repo in [
+            "https://example.invalid/a/\u{1b}[2K",
+            "https://example.invalid/a/b c",
+            "https://example.invalid/a/..",
+            "https://example.invalid/a/.git",
+            "git@example.invalid:",
+            "",
+        ] {
+            let error = install(repo);
+            assert!(error.contains("does not end with a name"), "{repo:?}: {error}");
+        }
     }
 
     #[test]
