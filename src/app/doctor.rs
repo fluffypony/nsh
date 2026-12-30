@@ -44,23 +44,21 @@ pub(super) fn handle_doctor_command(
         return Ok(());
     }
 
-    let config = crate::config::Config::load().unwrap_or_default();
+    // With default settings instead, the pruning would delete what the user wants to keep.
+    let config = crate::config::Config::load()?;
     eprintln!("nsh doctor: checking system health...\n");
-    let global_running = crate::daemon_client::is_global_daemon_running();
-    eprintln!(
-        "  Global daemon: {}",
-        if global_running {
-            "running"
-        } else {
-            "not running"
-        }
-    );
+    eprint!("  Global daemon... ");
+    let daemon = super::daemon_runtime::bootstrap_global_daemon();
+    match &daemon {
+        Ok(()) => eprintln!("OK"),
+        Err(error) => eprintln!("FAILED: {error}"),
+    }
     eprint!("  Shell hooks version... ");
     match std::env::var("NSH_HOOK_HASH") {
         Ok(value) if value == env!("NSH_HOOK_HASH") => eprintln!("OK"),
         Ok(value) => eprintln!(
             "OUTDATED (hooks={}, binary={})",
-            &value[..8],
+            crate::util::truncate_bytes(&value, 8),
             &env!("NSH_HOOK_HASH")[..8]
         ),
         Err(_) => eprintln!("unknown (not in an nsh-wrapped shell)"),
@@ -81,21 +79,23 @@ pub(super) fn handle_doctor_command(
         no_prune,
         no_vacuum,
     };
-    let mut failed = false;
-    match super::daemon_runtime::send_to_global_or_fallback(&request) {
-        Ok(response) => match response.into_optional_payload::<crate::db::DoctorReport>()? {
-            Some(report) => {
-                eprint!("{}", report.text);
-                failed = report.failed;
-            }
-            None => eprintln!(
-                "  Database checks... done by an older daemon that does not say what it found \
-                 (run `nsh restart`, then `nsh doctor`)"
-            ),
-        },
-        Err(error) => {
-            eprintln!("  Database maintenance skipped (daemon unavailable: {error})");
+    let report: Option<crate::db::DoctorReport> = if daemon.is_ok() {
+        super::daemon_runtime::optional_global_daemon_payload(&request)?
+    } else {
+        // The database can be the reason.
+        let db = crate::db::Db::open()?;
+        Some(db.run_doctor(retention, no_prune, no_vacuum, &config)?)
+    };
+    let mut failed = daemon.is_err();
+    match report {
+        Some(report) => {
+            eprint!("{}", report.text);
+            failed |= report.failed;
         }
+        None => eprintln!(
+            "  Database checks... done by an older daemon that does not say what it found \
+             (run `nsh restart`, then `nsh doctor`)"
+        ),
     }
     cleanup_staged_updates();
     if failed {

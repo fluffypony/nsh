@@ -724,3 +724,21 @@ async fn json_mode_writes_one_event_per_line() {
         assert!(!output.stderr.contains(&0x1b), "terminal codes on stderr");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_damaged_database_is_named_as_the_reason() {
+    let home = test_home();
+    std::fs::create_dir(home.path().join(".nsh")).unwrap();
+    let database = home.path().join(".nsh/nsh.db");
+    std::fs::write(&database, "This is not a database. ".repeat(500)).unwrap();
+    let reason = format!("the daemon cannot start: cannot open {}", database.display());
+
+    for command in ["cost", "doctor"] {
+        let output = run_nsh(home.path(), &[command]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&reason), "{stderr}");
+        assert!(stderr.contains("file is not a database"), "{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+    }
+}
