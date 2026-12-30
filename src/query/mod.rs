@@ -1723,7 +1723,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 emit_result(result);
             } else {
                 let th = crate::tui::theme::current_theme();
-                eprintln!("\n  {}✓ {}{}", th.success, result, th.reset);
+                let shown = crate::util::without_controls(&result);
+                eprintln!("\n  {}✓ {shown}{}", th.success, th.reset);
             }
             return Ok(());
         }
