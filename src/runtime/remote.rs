@@ -18,6 +18,8 @@ static ATTACHED_SESSIONS: std::sync::LazyLock<Arc<AtomicU32>> =
 static ACTIVE_CONNECTIONS: std::sync::LazyLock<
     Arc<std::sync::Mutex<Vec<iroh::endpoint::Connection>>>,
 > = std::sync::LazyLock::new(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+/// Wakes the queries of remote devices after a revoke.
+static REVOKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Cached relay URL from the iroh endpoint, populated at startup.
 static HOME_RELAY_URL: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
@@ -33,7 +35,7 @@ pub fn broadcast_datagram(payload: &[u8]) {
     }
 }
 
-/// Remove a device's key from the config and close its open connections.
+/// Remove a device's key from the config, close its open connections and end its queries.
 /// `nsh remote revoke` removes the key before it asks the daemon, so a key
 /// that is already gone is not an error.
 pub fn revoke_key(node_id: &str) -> anyhow::Result<()> {
@@ -46,6 +48,7 @@ pub fn revoke_key(node_id: &str) -> anyhow::Result<()> {
             c.close(1u32.into(), b"unauthorized");
         }
     }
+    REVOKED.notify_waiters();
     removed.map(|_| ())
 }
 
@@ -270,7 +273,7 @@ impl iroh::protocol::ProtocolHandler for NshRemoteHandler {
 
             let remote_id_str = remote_id_str.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_remote_stream(send, recv, &remote_id_str).await {
+                if let Err(e) = handle_remote_stream(send, recv, remote_id).await {
                     tracing::debug!("iroh stream error for {remote_id_str}: {e}");
                 }
             });
@@ -285,8 +288,9 @@ impl iroh::protocol::ProtocolHandler for NshRemoteHandler {
 async fn handle_remote_stream(
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
-    peer_id: &str,
+    remote_id: iroh::EndpointId,
 ) -> anyhow::Result<()> {
+    let peer_id = &remote_id.to_string();
     tracing::debug!("handling remote stream from peer {peer_id}");
     let request: RemoteRequest = nsh_proto::framing::read_message(&mut recv)
         .await
@@ -393,7 +397,7 @@ async fn handle_remote_stream(
                 }
             }
 
-            let response = match cmd.output().await {
+            let response = match run_query(cmd, &remote_id).await {
                 Ok(out) => {
                     let mut result = String::from_utf8_lossy(&out.stdout).to_string();
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -470,6 +474,50 @@ async fn handle_remote_stream(
     }
 
     Ok(())
+}
+
+/// Runs the query of a device. A revoke ends it like Ctrl-C, or with SIGKILL after two seconds.
+async fn run_query(
+    mut cmd: tokio::process::Command,
+    remote_id: &iroh::EndpointId,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = cmd
+        // The query and the commands that it runs get the signals together.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let group = child.id().map(|id| id as libc::pid_t);
+    let mut output = std::pin::pin!(child.wait_with_output());
+    let revoked = async {
+        loop {
+            // Created before the check, so that it also sees a revoke right after the check.
+            let next_revoke = REVOKED.notified();
+            if !is_allowed_now(remote_id) {
+                break;
+            }
+            next_revoke.await;
+        }
+    };
+    tokio::select! {
+        output = &mut output => return output,
+        () = revoked => {}
+    }
+    for signal in [libc::SIGINT, libc::SIGKILL] {
+        if let Some(group) = group {
+            // SAFETY: killpg takes no pointers. The group keeps its number while the query or
+            // one of its commands runs.
+            unsafe { libc::killpg(group, signal) };
+        }
+        if let Ok(output) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut output).await
+        {
+            return output;
+        }
+    }
+    Err(std::io::ErrorKind::TimedOut.into())
 }
 
 /// Bridge a QUIC stream to a per-session Unix socket for attach or resume.
@@ -948,6 +996,38 @@ mod tests {
                 .unwrap();
         assert!(matches!(request, crate::daemon::DaemonRequest::StreamDetach));
         router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn revoke_key_ends_the_query_of_that_device_only() {
+        let (home, _guard) = temp_home();
+        let [phone, tablet] = [1, 2].map(|n| iroh::SecretKey::from([n; 32]).public());
+        // The second query and its command ignore Ctrl-C.
+        for (name, start) in [("a", ""), ("b", "trap '' INT; ")] {
+            for device in [&phone, &tablet] {
+                crate::config::add_remote_allowed_key(&device.to_string()).unwrap();
+            }
+            let mut query = tokio::process::Command::new("/bin/sh");
+            let script = format!("{start}echo > {name}1; sleep 8; echo > {name}2");
+            query.args(["-c", &script]).current_dir(home.path());
+            let running = tokio::spawn(async move { run_query(query, &phone).await });
+            while !home.path().join(format!("{name}1")).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            revoke_key(&tablet.to_string()).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!running.is_finished(), "the key of the phone is still allowed");
+            revoke_key(&phone.to_string()).unwrap();
+
+            let output = tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("the query should end")
+                .unwrap();
+            assert!(!output.unwrap().status.success());
+            assert!(!home.path().join(format!("{name}2")).exists());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
