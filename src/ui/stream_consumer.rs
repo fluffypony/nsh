@@ -151,7 +151,8 @@ pub async fn consume_stream(
         *input = partial;
     }
 
-    if !current_text.is_empty() {
+    // Anthropic refuses a message with a blank text
+    if !current_text.trim().is_empty() {
         content_blocks.insert(0, ContentBlock::Text { text: current_text });
     }
 
@@ -190,6 +191,21 @@ mod tests {
 
     fn not_cancelled() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
+    }
+
+    #[tokio::test]
+    async fn blank_text_beside_a_call_is_left_out() {
+        let (tx, mut rx) = mpsc::channel(16);
+        for event in [
+            StreamEvent::TextDelta("\n\n".into()),
+            StreamEvent::ToolUseStart { id: "1".into(), name: "done".into() },
+            StreamEvent::ToolUseEnd,
+            StreamEvent::Done { usage: None },
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        let reply = consume_stream(&mut rx, &not_cancelled(), &mut |_| {}).await.unwrap();
+        assert!(matches!(reply.message.content[..], [ContentBlock::ToolUse { .. }]));
     }
 
     #[tokio::test]
