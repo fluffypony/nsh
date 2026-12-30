@@ -3471,8 +3471,10 @@ pub(crate) mod tests_lifecycle {
     #[serial]
     fn memory_buffer_is_flushed_when_no_more_commands_come() {
         let _home = temp_home();
-        let mut config = crate::config::MemoryConfig::default();
-        config.ingestion_buffer_age_secs = 1;
+        let config = crate::config::MemoryConfig {
+            ingestion_buffer_age_secs: 1,
+            ..Default::default()
+        };
         let memory = Arc::new(
             crate::memory::MemorySystem::open(config, ":memory:".into()).expect("open memory"),
         );
