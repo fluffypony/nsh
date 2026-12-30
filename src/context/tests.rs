@@ -758,6 +758,25 @@ fn test_build_xml_ssh_and_container_combined() {
 // --- build_xml_context: session_history with multiple entries, duration/cwd edge cases ---
 
 #[test]
+fn a_secret_at_the_limit_of_an_output_is_not_sent_in_part() {
+    let limit = Config::default().context.max_output_context_chars;
+    let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    let mut ctx = make_minimal_ctx();
+    ctx.history.session_history = vec![CommandWithSummary {
+        command: "env".into(),
+        cwd: None,
+        exit_code: Some(0),
+        started_at: "2025-06-01T12:00:00Z".into(),
+        duration_ms: None,
+        summary: None,
+        output: Some(format!("{} {token} {}", "x".repeat(limit - 10), "y".repeat(limit))),
+    }];
+    let xml = build_xml_context(&ctx, &Config::default());
+    assert!(xml.contains("xxx") && xml.contains("[... truncated]"));
+    assert!(!xml.contains("ghp_"), "the first part of the token is in the prompt");
+}
+
+#[test]
 fn test_build_xml_session_history_edge_cases() {
     let mut ctx = make_minimal_ctx();
     ctx.history.session_history = vec![

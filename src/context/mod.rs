@@ -425,12 +425,13 @@ pub fn build_xml_context(ctx: &QueryContext, config: &Config) -> String {
             if let Some(ref output) = cmd.output
                 && !output.trim().is_empty()
             {
-                let truncated =
-                    crate::util::truncate(output, config.context.max_output_context_chars);
-                let redacted = crate::redact::redact_secrets(&truncated, &config.redaction);
+                let limit = config.context.max_output_context_chars;
+                // Read some more than fits: the first part of a secret is not recognised.
+                let output: String = output.chars().take(limit.saturating_add(4096)).collect();
+                let redacted = crate::redact::redact_secrets(&output, &config.redaction);
                 xml.push_str(&format!(
                     "      <output>{}</output>\n",
-                    xml_escape(&redacted),
+                    xml_escape(&crate::util::truncate(&redacted, limit)),
                 ));
             }
             if let Some(ref summary) = cmd.summary {
