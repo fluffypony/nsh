@@ -1,5 +1,5 @@
 use anyhow::Context;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -671,12 +671,12 @@ fn run_global_accept_loop(
     active_sessions: ActiveSessions,
     last_activity: Arc<Mutex<Instant>>,
     restart_pending: Arc<AtomicBool>,
+    drain_limit: Duration,
     state_bus: Arc<crate::runtime::state_bus::StateBus>,
 ) -> anyhow::Result<()> {
     const MAX_GLOBAL_CONNS: usize = 32;
 
     listener.set_nonblocking(true)?;
-    static LAST_RESTART_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     {
         let hup_flag = Arc::clone(&restart_pending);
@@ -717,16 +717,6 @@ fn run_global_accept_loop(
                     break;
                 }
                 if restart_pending.load(Ordering::Relaxed) {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let last = LAST_RESTART_EPOCH.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) < 30 {
-                        restart_pending.store(false, Ordering::Relaxed);
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
                     if restart_requested_at.is_none() {
                         restart_requested_at = Some(Instant::now());
                         log_daemon(
@@ -734,17 +724,16 @@ fn run_global_accept_loop(
                             "restart requested, draining connections...",
                         );
                         std::thread::sleep(Duration::from_secs(2));
-                        LAST_RESTART_EPOCH.store(now, Ordering::Relaxed);
                     }
                     let drained = active_conns.load(Ordering::Relaxed) == 0;
                     let timed_out = restart_requested_at
-                        .map(|started| started.elapsed() > Duration::from_secs(10))
+                        .map(|started| started.elapsed() > drain_limit)
                         .unwrap_or(false);
                     if drained || timed_out {
                         if !drained {
                             log_daemon(
                                 "server.lifecycle",
-                                "drain timeout (10s), force exiting for restart",
+                                "drain timeout, force exiting for restart",
                             );
                         } else {
                             log_daemon(
@@ -914,6 +903,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Arc::clone(&active_sessions),
         Arc::clone(&last_activity),
         Arc::clone(&restart_pending),
+        Duration::from_secs(10),
         Arc::clone(&state_bus),
     )?;
 
@@ -2388,6 +2378,100 @@ mod tests_memory_stats {
         }
     }
 }
+
+#[cfg(test)]
+mod tests_lifecycle {
+    use super::*;
+    use crate::test_support::EnvVarGuard;
+    use serial_test::serial;
+    use std::os::unix::net::UnixStream;
+
+    /// A HOME of its own, short enough for a socket path.
+    fn temp_home() -> (tempfile::TempDir, [EnvVarGuard; 3]) {
+        let home = tempfile::Builder::new()
+            .prefix("nsh-")
+            .tempdir_in("/tmp")
+            .expect("temp home");
+        std::fs::create_dir_all(home.path().join(".nsh")).expect("nsh dir");
+        let guards = [
+            EnvVarGuard::set("HOME", home.path()),
+            EnvVarGuard::remove("XDG_CONFIG_HOME"),
+            EnvVarGuard::remove("XDG_DATA_HOME"),
+        ];
+        (home, guards)
+    }
+
+    fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    /// The accept loop on the socket of the current HOME, with nobody behind it.
+    struct RunningLoop {
+        active_conns: Arc<AtomicUsize>,
+        restart_pending: Arc<AtomicBool>,
+        ended: mpsc::Receiver<()>,
+    }
+
+    fn start_accept_loop(drain_limit: Duration) -> RunningLoop {
+        let (_, listener) = bind_global_listener().expect("bind");
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let restart_pending = Arc::new(AtomicBool::new(false));
+        let (ended_tx, ended) = mpsc::channel();
+        let (conns, restart) = (Arc::clone(&active_conns), Arc::clone(&restart_pending));
+        std::thread::spawn(move || {
+            let (write_tx, _write_rx) = mpsc::channel();
+            let (read_tx, _read_rx) = mpsc::channel();
+            run_global_accept_loop(
+                &listener,
+                &write_tx,
+                &read_tx,
+                conns,
+                ActiveSessions::default(),
+                Arc::new(Mutex::new(Instant::now())),
+                restart,
+                drain_limit,
+                Arc::default(),
+            )
+            .expect("accept loop");
+            let _ = ended_tx.send(());
+        });
+        RunningLoop {
+            active_conns,
+            restart_pending,
+            ended,
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn restart_goes_ahead_although_a_connection_stays_open() {
+        let _home = temp_home();
+        let running = start_accept_loop(Duration::from_secs(3));
+        let _open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            running.active_conns.load(Ordering::Relaxed) == 1
+        }));
+
+        running.restart_pending.store(true, Ordering::Relaxed);
+
+        assert!(
+            running.ended.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the daemon went on running"
+        );
+        assert!(
+            running.restart_pending.load(Ordering::Relaxed),
+            "the daemon forgot that it has to start again"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn handle_global_connection(
     stream: std::os::unix::net::UnixStream,
