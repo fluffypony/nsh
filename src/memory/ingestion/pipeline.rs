@@ -29,8 +29,18 @@ impl<'a> MemoryIngestionPipeline<'a> {
         }
     }
 
+    /// Is memory on? If not, the buffer is emptied as well: nothing that is still
+    /// in it may be stored or sent to the model any more.
+    fn is_recording(&self) -> bool {
+        let recording = self.config.enabled && !self.config.incognito;
+        if !recording {
+            self.buffer.lock().unwrap().flush();
+        }
+        recording
+    }
+
     pub fn record_event(&self, event: ShellEvent) {
-        if self.config.incognito || !self.config.enabled {
+        if !self.is_recording() {
             return;
         }
 
@@ -54,6 +64,9 @@ impl<'a> MemoryIngestionPipeline<'a> {
     }
 
     pub async fn flush_ingestion(&self, llm: &dyn MemoryLlmClient) -> anyhow::Result<()> {
+        if !self.is_recording() {
+            return Ok(());
+        }
         let events = {
             let mut buffer = self.buffer.lock().unwrap();
             if buffer.is_empty() {
@@ -70,6 +83,9 @@ impl<'a> MemoryIngestionPipeline<'a> {
         events: &[ShellEvent],
         llm: &dyn MemoryLlmClient,
     ) -> anyhow::Result<Vec<MemoryOp>> {
+        if !self.is_recording() {
+            return Ok(Vec::new());
+        }
         let mut all_ops = Vec::new();
         let mut complex_events = Vec::new();
 

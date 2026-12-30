@@ -421,13 +421,14 @@ fn start_memory_runtime() -> anyhow::Result<MemoryRuntimeParts> {
     let db_path = crate::config::Config::nsh_dir().join("nsh.db");
     let memory_queue_guards = MemoryQueueGuards::new();
     let memory_task_tracker = MemoryTaskTracker::default();
-    let memory = Arc::new(
+    let mut memory =
         crate::memory::MemorySystem::open(config.memory.clone(), db_path).unwrap_or_else(|e| {
             log_daemon("memory.init.error", &e.to_string());
             crate::memory::MemorySystem::open(config.memory.clone(), ":memory:".into())
                 .expect("in-memory MemorySystem must succeed")
-        }),
-    );
+        });
+    memory.follow_config_file(crate::config::Config::path());
+    let memory = Arc::new(memory);
 
     let (memory_tx, memory_rx) = mpsc::channel::<MemoryTask>();
     let memory_for_thread = Arc::clone(&memory);
@@ -2857,6 +2858,25 @@ pub(crate) mod tests_lifecycle {
             "the daemon did not stop"
         );
         assert_eq!(remembered_commands(), ["make only"]);
+    }
+
+    #[test]
+    #[serial]
+    fn incognito_works_in_a_running_daemon() {
+        let _home = temp_home();
+        let mut daemon = DaemonProcess::start(1);
+        ask_daemon(&failed_command("make before")).expect("record");
+
+        let path = crate::config::Config::path();
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{config}\n[memory]\nincognito = true\n")).unwrap();
+        ask_daemon(&failed_command("make secret")).expect("record");
+        daemon.signal(libc::SIGTERM);
+
+        assert!(wait_until(Duration::from_secs(8), || {
+            daemon.0.try_wait().expect("wait").is_some()
+        }));
+        assert_eq!(remembered_commands(), Vec::<String>::new());
     }
 
     #[test]

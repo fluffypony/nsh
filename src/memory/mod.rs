@@ -24,9 +24,57 @@ use types::{
     MemoryStats, MemoryType, ReflectionReport, RetrievedMemories, SearchResult, ShellEvent,
 };
 
+/// `memory.enabled` and `memory.incognito` at the last look into the config file.
+struct MemorySwitches {
+    enabled: bool,
+    incognito: bool,
+    file: Option<std::path::PathBuf>,
+    /// Time and size of the file at that look.
+    seen: Option<(std::time::SystemTime, u64)>,
+}
+
+impl MemorySwitches {
+    fn new(config: &crate::config::MemoryConfig) -> Mutex<Self> {
+        Mutex::new(Self {
+            enabled: config.enabled,
+            incognito: config.incognito,
+            file: None,
+            seen: None,
+        })
+    }
+
+    /// Reads the file again if it changed. A file that is missing or broken, perhaps
+    /// because somebody is saving it just now, changes nothing.
+    fn refresh(&mut self) {
+        let Some(file) = &self.file else { return };
+        let Ok(now) = std::fs::metadata(file).and_then(|meta| Ok((meta.modified()?, meta.len())))
+        else {
+            return;
+        };
+        if self.seen == Some(now) {
+            return;
+        }
+        let Some(config) = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        else {
+            return;
+        };
+        let default = crate::config::MemoryConfig::default();
+        let switch = |name: &str, default: bool| {
+            let value = config.get("memory").and_then(|memory| memory.get(name));
+            value.and_then(toml::Value::as_bool).unwrap_or(default)
+        };
+        self.enabled = switch("enabled", default.enabled);
+        self.incognito = switch("incognito", default.incognito);
+        self.seen = Some(now);
+    }
+}
+
 pub struct MemorySystem {
     db: Arc<Mutex<Connection>>,
     config: crate::config::MemoryConfig,
+    switches: Mutex<MemorySwitches>,
     ingestion_buffer: std::sync::Mutex<ingestion::IngestionBuffer>,
     ignore_patterns: Vec<String>,
 }
@@ -43,6 +91,7 @@ impl MemorySystem {
                 config.ingestion_buffer_size,
                 config.ingestion_buffer_age_secs,
             )),
+            switches: MemorySwitches::new(&config),
             config,
             ignore_patterns: Vec::new(),
         })
@@ -70,20 +119,40 @@ impl MemorySystem {
                 config.ingestion_buffer_size,
                 config.ingestion_buffer_age_secs,
             )),
+            switches: MemorySwitches::new(&config),
             config,
             ignore_patterns,
         })
     }
 
+    /// For the daemon, which runs for days: `memory.enabled` and `memory.incognito`
+    /// in this file work at once, not after the next start.
+    pub fn follow_config_file(&mut self, file: std::path::PathBuf) {
+        self.switches.get_mut().unwrap().file = Some(file);
+    }
+
+    fn current_config(&self) -> crate::config::MemoryConfig {
+        let mut switches = self.switches.lock().unwrap();
+        switches.refresh();
+        crate::config::MemoryConfig {
+            enabled: switches.enabled,
+            incognito: switches.incognito,
+            ..self.config.clone()
+        }
+    }
+
     pub fn record_event(&self, event: ShellEvent) {
-        self.ingestion_pipeline().record_event(event);
+        self.ingestion_pipeline(&self.current_config())
+            .record_event(event);
     }
 
     pub async fn flush_ingestion(
         &self,
         llm: &dyn llm_adapter::MemoryLlmClient,
     ) -> anyhow::Result<()> {
-        self.ingestion_pipeline().flush_ingestion(llm).await
+        self.ingestion_pipeline(&self.current_config())
+            .flush_ingestion(llm)
+            .await
     }
 
     pub async fn ingest_batch(
@@ -91,7 +160,9 @@ impl MemorySystem {
         events: &[ShellEvent],
         llm: &dyn llm_adapter::MemoryLlmClient,
     ) -> anyhow::Result<Vec<MemoryOp>> {
-        self.ingestion_pipeline().ingest_batch(events, llm).await
+        self.ingestion_pipeline(&self.current_config())
+            .ingest_batch(events, llm)
+            .await
     }
 
     /// Retrieve memories relevant to the given query context.
@@ -229,10 +300,13 @@ impl MemorySystem {
         store::access::MemoryStoreAccess::new(conn).apply_op(op)
     }
 
-    fn ingestion_pipeline(&self) -> ingestion::pipeline::MemoryIngestionPipeline<'_> {
+    fn ingestion_pipeline<'a>(
+        &'a self,
+        config: &'a crate::config::MemoryConfig,
+    ) -> ingestion::pipeline::MemoryIngestionPipeline<'a> {
         ingestion::pipeline::MemoryIngestionPipeline::new(
             &self.db,
-            &self.config,
+            config,
             &self.ingestion_buffer,
             &self.ignore_patterns,
         )
@@ -680,6 +754,43 @@ mod tests {
 
         let buffer = mem.ingestion_buffer.lock().unwrap();
         assert!(buffer.is_empty(), "disabled memory should skip events");
+    }
+
+    #[test]
+    fn memory_switches_work_without_a_restart() {
+        use ingestion::make_test_event;
+
+        for off in ["incognito = true", "enabled = false"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            let mut saved = std::time::SystemTime::now();
+            let mut save = |text: String| {
+                std::fs::write(&file, text).unwrap();
+                // Files that are saved in quick succession can get the same time.
+                saved += std::time::Duration::from_secs(1);
+                let file = std::fs::File::options().write(true).open(&file).unwrap();
+                file.set_modified(saved).unwrap();
+            };
+            let mut mem = MemorySystem::open_in_memory().unwrap();
+            mem.follow_config_file(file.clone());
+            let buffered = || mem.ingestion_buffer.lock().unwrap().len();
+            save("[memory]\n".into());
+            mem.record_event(make_test_event("vim todo.txt", 0));
+            assert_eq!(buffered(), 1);
+
+            // The switches count even when another value in the file is wrong.
+            save(format!("[memory]\nfade_after_days = \"soon\"\n{off}\n"));
+            mem.record_event(make_test_event("vim diary.txt", 0));
+            assert_eq!(buffered(), 0, "{off}");
+
+            save("[memory]\nincog".into());
+            mem.record_event(make_test_event("vim diary.txt", 0));
+            assert_eq!(buffered(), 0, "{off}, then a file that is only half saved");
+
+            save("[memory]\n".into());
+            mem.record_event(make_test_event("vim todo.txt", 0));
+            assert_eq!(buffered(), 1, "{off}, then on again");
+        }
     }
 
     struct MockLlm;
