@@ -10,6 +10,7 @@ use crate::provider::{
     ActiveProvider, ChatRequest, ContentBlock, Message, ProviderError, Role, ToolChoice,
     error_status,
 };
+use crate::stream_consumer::wait_for_cancel;
 use crate::tools::ToolDefinition;
 use crate::tools::patch_file::apply_patch_with_access;
 use crate::tools::runtime::path_access::validate_read_path_with_access;
@@ -256,14 +257,17 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             }),
         );
 
-        let (mut rx, used_model) = match chain::call_chain_with_fallback_think(
+        let call = chain::call_chain_with_fallback_think(
             provider.provider(),
             request,
             &model_chain,
             true,
-        )
-        .await
-        {
+        );
+        let started = tokio::select! {
+            started = call => started,
+            () = wait_for_cancel(cancelled) => anyhow::bail!("interrupted"),
+        };
+        let (mut rx, used_model) = match started {
             Ok(r) => r,
             Err(e) => {
                 if step == max_iterations || is_permanent_failure(&e) {
@@ -1073,15 +1077,6 @@ fn estimate_project_file_count(root: &Path, max_entries: usize) -> usize {
     }
 
     count
-}
-
-async fn wait_for_cancel(cancelled: &Arc<AtomicBool>) {
-    loop {
-        if cancelled.load(Ordering::SeqCst) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 fn describe_coding_tool_action(name: &str, input: &serde_json::Value) -> String {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::json_display::emit;
+use crate::stream_consumer::wait_for_cancel;
 use crate::{config::Config, context, daemon_db::DbAccess, provider::*, streaming, tools};
 use std::collections::{HashMap, HashSet};
 
@@ -687,7 +688,10 @@ async fn retry_or_fail(
             "the request to {provider} failed: {text}\n  If this persists, report at: https://github.com/fluffypony/nsh/issues/new"
         );
     }
-    tokio::time::sleep(backoff).await;
+    tokio::select! {
+        () = tokio::time::sleep(backoff) => {}
+        () = wait_for_cancel(&session.llm.cancelled) => {}
+    }
     Ok(())
 }
 
@@ -708,13 +712,17 @@ async fn stream_iteration_response(
     models.rotate_left(next);
 
     let _spinner = session.display.spinner_guard();
-    let chain_result = chain::call_chain_with_fallback_think(
+    let call = chain::call_chain_with_fallback_think(
         session.llm.provider.provider(),
         request,
         &models,
         session.opts.think,
-    )
-    .await;
+    );
+    let chain_result = tokio::select! {
+        result = call => result,
+        // The loop looks at the interrupt before anything else
+        () = wait_for_cancel(&session.llm.cancelled) => return Ok(IterationDecision::Continue),
+    };
     drop(_spinner);
 
     let (mut rx, used_model) = match chain_result {
@@ -1602,15 +1610,10 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 }
             }
 
-            let interrupted = async {
-                while !cancelled.load(Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            };
             // An interrupt drops the calls, and that stops them
             let results = tokio::select! {
                 results = futures::future::join_all(futs) => results,
-                () = interrupted => {
+                () = wait_for_cancel(&cancelled) => {
                     for id in input_map.keys() {
                         tool_results.log(id, true);
                     }
@@ -2003,8 +2006,8 @@ fn validate_tool_input(name: &str, input: &serde_json::Value) -> Result<(), Stri
 #[cfg(test)]
 mod query_loop_tests {
     use super::{
-        initialize_query_session, run_agent_tool_loop, streaming, QueryLlmRuntime, QueryOptions,
-        QueryPromptState, QuerySession, QueryToolRuntime,
+        initialize_query_session, retry_or_fail, run_agent_tool_loop, streaming, QueryLlmRuntime,
+        QueryLoopState, QueryOptions, QueryPromptState, QuerySession, QueryToolRuntime,
     };
     use crate::config::Config;
     use crate::provider::openai_compat::{OpenAICompatProvider, OpenAICompatProviderConfig};
@@ -2013,7 +2016,7 @@ mod query_loop_tests {
     };
     use serde_json::json;
     use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2379,6 +2382,19 @@ mod query_loop_tests {
         ResponseTemplate::new(200).set_body_raw(body + "data: [DONE]\n\n", "text/event-stream")
     }
 
+    fn provider_at(base_url: &str) -> ActiveProvider {
+        let provider = OpenAICompatProvider::new(OpenAICompatProviderConfig {
+            api_key: zeroize::Zeroizing::new("key".into()),
+            base_url: base_url.into(),
+            strip_provider_prefix: false,
+            fallback_model: None,
+            extra_headers: vec![],
+            timeout_seconds: 10,
+            debug_provider_name: "test".into(),
+        });
+        ActiveProvider::new(Box::new(provider.unwrap()), None)
+    }
+
     /// Runs one query against a server that gives these replies in order and then
     /// repeats the last one. Returns the outcome and the requests it received.
     async fn run_script(
@@ -2415,21 +2431,7 @@ mod query_loop_tests {
         session.tools.tool_defs = crate::tools::all_tool_definitions();
         session.display = streaming::StreamDisplay::new(&config.display, false);
         session.llm.chain = models.iter().map(|model| model.to_string()).collect();
-        session.llm.provider = ActiveProvider::new(
-            Box::new(
-                OpenAICompatProvider::new(OpenAICompatProviderConfig {
-                    api_key: zeroize::Zeroizing::new("key".into()),
-                    base_url: server.uri(),
-                    strip_provider_prefix: false,
-                    fallback_model: None,
-                    extra_headers: vec![],
-                    timeout_seconds: 10,
-                    debug_provider_name: "test".into(),
-                })
-                .unwrap(),
-            ),
-            None,
-        );
+        session.llm.provider = provider_at(&server.uri());
         let result = run_agent_tool_loop(&mut session).await;
         let requests = server.received_requests().await.unwrap();
         (
@@ -2440,6 +2442,32 @@ mod query_loop_tests {
 
     fn test_db() -> crate::db::Db {
         crate::db::Db::open_in_memory().expect("in-memory db")
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_the_wait_for_a_reply_and_for_a_retry() {
+        let db = test_db();
+        let config = Config::default();
+        let silent = MockServer::start().await;
+        let slow = ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60));
+        Mock::given(wiremock::matchers::any()).respond_with(slow).mount(&silent).await;
+        let mut session = build_test_session(&config, &db, "s1", vec![]);
+        session.opts.force_autorun = true;
+        session.llm.provider = provider_at(&silent.uri());
+        let cancelled = Arc::clone(&session.llm.cancelled);
+        let start = std::time::Instant::now();
+        let interrupt = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            cancelled.store(true, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::join!(run_agent_tool_loop(&mut session), interrupt);
+        assert_eq!(result.unwrap_err().to_string(), "interrupted");
+
+        let mut loop_state = QueryLoopState::new(&config);
+        loop_state.failures_in_a_row = 4;
+        let error = anyhow::anyhow!("Bad upstream");
+        retry_or_fail(&session, &mut loop_state, error, true).await.unwrap();
+        assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
     }
 
     #[tokio::test]

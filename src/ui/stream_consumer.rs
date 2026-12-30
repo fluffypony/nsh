@@ -42,7 +42,7 @@ pub async fn consume_stream(
                     None => break,
                 }
             }
-            _ = check_cancelled(cancelled) => {
+            _ = wait_for_cancel(cancelled) => {
                 if is_streaming_text {
                     on_event(DisplayEvent::Done);
                 }
@@ -174,11 +174,8 @@ fn close_cut_string(json: &str) -> Option<serde_json::Value> {
     })
 }
 
-async fn check_cancelled(cancelled: &Arc<AtomicBool>) {
-    loop {
-        if cancelled.load(Ordering::SeqCst) {
-            return;
-        }
+pub(crate) async fn wait_for_cancel(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
