@@ -83,7 +83,11 @@ fn validate_path_asking(
     let real_target = resolve_folder_links(&canonical_target)?;
 
     let sensitive_dirs = crate::security::sensitive_dirs_write(&home);
-    let sensitive_dir = |path: &Path| sensitive_dirs.iter().find(|dir| path.starts_with(dir));
+    let sensitive_dir = |path: &Path| {
+        sensitive_dirs.iter().find(|dir| {
+            path.starts_with(dir) || real_folder(dir).is_ok_and(|real| path.starts_with(real))
+        })
+    };
     let named_dir = sensitive_dir(&canonical_target);
     if sensitive_file_access != crate::config::SensitiveFileAccess::Allow
         && (named_dir.is_some() || sensitive_dir(&real_target).is_some())
@@ -131,11 +135,19 @@ fn validate_path_asking(
 
 /// Where a write to `target` goes once the links among its folders are followed.
 fn resolve_folder_links(target: &Path) -> std::io::Result<PathBuf> {
-    let Some(folder) = target.ancestors().skip(1).find(|folder| folder.exists()) else {
-        return Ok(target.to_path_buf());
+    match (target.parent(), target.file_name()) {
+        (Some(folder), Some(name)) => Ok(real_folder(folder)?.join(name)),
+        _ => Ok(target.to_path_buf()),
+    }
+}
+
+/// Follows the links in the path of a folder. The folder need not exist.
+fn real_folder(folder: &Path) -> std::io::Result<PathBuf> {
+    let Some(existing) = folder.ancestors().find(|folder| folder.exists()) else {
+        return Ok(folder.to_path_buf());
     };
-    let rest = target.strip_prefix(folder).unwrap_or(target);
-    Ok(folder.canonicalize()?.join(rest))
+    let rest = folder.strip_prefix(existing).unwrap_or(folder);
+    Ok(existing.canonicalize()?.join(rest))
 }
 
 pub(crate) fn backup_to_trash(path: &Path) -> anyhow::Result<PathBuf> {
@@ -939,14 +951,25 @@ mod tests {
             }
         }
 
+        // The home folder can be a link too
+        let linked_home = tempfile::tempdir().unwrap();
+        let linked_home = linked_home.path().join("home");
+        std::os::unix::fs::symlink(&home, &linked_home).unwrap();
+        {
+            let _home_guard = EnvVarGuard::set("HOME", &linked_home);
+            for folder in [&home, &linked_home] {
+                assert_ne!(ask_about(&folder.join(".gnupg/new")).0, "", "{folder:?}");
+            }
+        }
+
         // The usual case has no second path, and a path cannot hide a part of itself
         let (question, _) = ask_about(&home.join(".ssh/a\r\u{1b}[2Kb"));
         assert!(question.contains(r"/.ssh/a\r\u{1b}[2Kb"), "{question:?}");
         assert_eq!(question.matches("/.ssh/").count(), 1, "{question:?}");
 
         // Nothing changes for other files, and block mode never asks
-        assert_eq!(ask_about(&home.join("dotfiles/x")).0, "");
-        for named in ["link/config", ".aws/config", ".kube/config"] {
+        assert_eq!(ask_about(&home.join("other/x")).0, "");
+        for named in ["link/config", ".aws/config", ".kube/config", "dotfiles/config"] {
             let error = validate_path(&home.join(named)).unwrap_err().to_string();
             assert!(error.contains("blocked"), "{named}: {error}");
         }
