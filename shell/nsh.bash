@@ -202,6 +202,7 @@ __nsh_debug_trap() {
     if [[ "$__nsh_at_prompt" == [1-9]* || (-n "$__nsh_cmd" && "$HISTCMD" != "$__nsh_histcmd") ]] &&
         [[ -z "${COMP_LINE+x}${READLINE_LINE+x}" && "$BASH_SUBSHELL" == 0 ]]; then
         case "$BASH_COMMAND" in
+            ": nsh") ;; # ends each of our entries in PROMPT_COMMAND
             # With functrace the commands in our functions come here too
             __nsh_*) [[ -z "$__nsh_at_prompt" ]] || __nsh_at_prompt="-" ;;
             *) __nsh_is_prompt_entry || __nsh_command_start ;;
@@ -213,17 +214,21 @@ __nsh_debug_trap() {
     return 0
 }
 
+# Our code in the traps and in PROMPT_COMMAND hands on the exit code of the user's command. The `&&`
+# behind it keeps that from counting as one more failure: for the user's ERR trap, and for `set -e`,
+# which would end the shell.
+
 # These two put our code in front of what the user or another tool has in the trap.
 # A trap prints as: trap -- '<code>' <signal>
 __nsh_add_debug_trap() {
     local exit_code=$? current newline=$'\n'
-    PROMPT_COMMAND="${PROMPT_COMMAND#__nsh_add_debug_trap;}"
+    PROMPT_COMMAND="${PROMPT_COMMAND#__nsh_add_debug_trap && : nsh;}"
     current="$(trap -p DEBUG)"
     [[ "$current" == *__nsh_debug_trap* ]] && return $exit_code
     eval "set -- $current"
     # "$_" as the last argument keeps $_ for the user's next command
     if [[ -n "${3:-}" ]]; then
-        trap "__nsh_debug_trap \$? \"\$_\"$newline$3" DEBUG
+        trap "__nsh_debug_trap \$? \"\$_\" && : \"\$_\"$newline$3" DEBUG
     else
         trap '__nsh_debug_trap "$_"' DEBUG
     fi
@@ -234,7 +239,7 @@ __nsh_add_exit_trap() {
     current="$(trap -p EXIT)"
     [[ "$current" == *__nsh_cleanup* ]] && return
     eval "set -- $current"
-    trap "__nsh_cleanup${3:+$newline$3}" EXIT
+    trap "__nsh_cleanup && :${3:+$newline$3}" EXIT
 }
 
 # Our last entry in PROMPT_COMMAND. The prompt functions of the user and of other tools come after
@@ -248,7 +253,7 @@ __nsh_prompt_done() {
     elif [[ -z "$__nsh_trap_seen" && "$PROMPT_COMMAND" != __nsh_add_debug_trap* ]]; then
         # Another tool has replaced the trap and runs our entries inside a function of its own,
         # where the trap cannot be set. So do that once from outside, at the next prompt.
-        PROMPT_COMMAND="__nsh_add_debug_trap;$PROMPT_COMMAND"
+        PROMPT_COMMAND="__nsh_add_debug_trap && : nsh;$PROMPT_COMMAND"
     fi
     # Nothing may follow, it would count as the user's command
     __nsh_prompt_ready "$exit_code"
@@ -548,19 +553,21 @@ alias '??'='nsh_query_think'
 alias '?!'='nsh_query_private'
 
 # Hook registration (idempotent)
+_nsh_entries="__nsh_prompt_command && : nsh;__nsh_check_pending && : nsh;__nsh_prompt_done && : nsh"
 case "${PROMPT_COMMAND[*]:-}" in
     *__nsh_prompt_done*) ;;
     *__nsh_check_pending*) # a reload from a version of these hooks without __nsh_prompt_done
-        PROMPT_COMMAND="${PROMPT_COMMAND/__nsh_check_pending/__nsh_check_pending;__nsh_prompt_done}"
+        PROMPT_COMMAND=${PROMPT_COMMAND/__nsh_prompt_command;__nsh_check_pending/"$_nsh_entries"}
         __nsh_read_history
         __nsh_at_prompt=1
         ;;
     *) # A reload that finds nothing here: another tool holds our entries and runs them
         [[ -n "${_NSH_RELOADING:-}" ]] ||
-            PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending;__nsh_prompt_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+            PROMPT_COMMAND="$_nsh_entries${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
 esac
+unset _nsh_entries
 # A reload runs inside a prompt function, where the DEBUG trap cannot be seen
-[[ -n "${_NSH_RELOADING:-}" ]] || __nsh_add_debug_trap
+if [[ -z "${_NSH_RELOADING:-}" ]]; then __nsh_add_debug_trap; fi
 # Earlier hooks left these set, which looks like a running key binding to __nsh_debug_trap
 unset READLINE_LINE READLINE_POINT
 

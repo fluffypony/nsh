@@ -606,6 +606,25 @@ trap 'echo "exit $?" >> ~/exit' EXIT"#;
 }
 
 #[test]
+fn bash_hooks_never_count_as_a_failed_command() {
+    let before = r#"
+trap 'echo "$? $BASH_COMMAND" >> ~/errors' ERR
+trap ':' DEBUG
+trap 'echo "exit $?" >> ~/exit' EXIT"#;
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, before, "");
+        shell.line("false");
+        shell.line("set -e");
+        // This does not end a shell with `set -e`, although the exit code is 1
+        shell.line("false && true");
+        shell.line("true");
+        assert_eq!(shell.exit("exit 5"), Some(5));
+        assert_eq!(shell.text("errors"), "1 false\n");
+        assert_eq!(shell.text("exit"), "exit 5\n");
+    }
+}
+
+#[test]
 fn bash_records_on_after_a_reload() {
     for program in installed("bash") {
         let mut shell = Shell::open(&program, "PROMPT_COMMAND='echo $? >> ~/status'", "");
