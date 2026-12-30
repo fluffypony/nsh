@@ -739,6 +739,17 @@ async fn execute_bash(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
+    // Ctrl-C reaches every process in the terminal's foreground. If the shell ended by it, nsh
+    // could no longer find what the shell had started, so only nsh acts on it.
+    #[cfg(unix)]
+    // SAFETY: signal is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
@@ -793,20 +804,11 @@ async fn execute_bash(
                     timeout_sleep.as_mut().reset(tokio::time::Instant::now() + timeout_duration);
                     continue;
                 }
-                let _ = child.start_kill();
-                #[cfg(unix)]
-                if let Some(id) = child.id() {
-                    // SAFETY: child.id() returns a valid PID for a still-running
-                    // process. SIGTERM is a standard termination signal. The cast
-                    // to i32 is lossless for valid Unix PIDs.
-                    unsafe { libc::kill(id as i32, libc::SIGTERM); }
-                }
-                let _ = child.wait().await;
+                kill_tree(&mut child).await;
                 anyhow::bail!("command timed out after {elapsed_total}s");
             }
             _ = wait_for_cancel(cancelled) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                kill_tree(&mut child).await;
                 anyhow::bail!("command interrupted");
             }
             _ = async {
@@ -832,15 +834,7 @@ async fn execute_bash(
                 .await
                 .unwrap_or(false);
                 if should_cancel {
-                    let _ = child.start_kill();
-                    #[cfg(unix)]
-                    if let Some(id) = child.id() {
-                        // SAFETY: child.id() returns a valid PID for a still-running
-                        // process. SIGTERM is a standard termination signal. The cast
-                        // to i32 is lossless for valid Unix PIDs.
-                        unsafe { libc::kill(id as i32, libc::SIGTERM); }
-                    }
-                    let _ = child.wait().await;
+                    kill_tree(&mut child).await;
                     anyhow::bail!("Command cancelled after stall detection");
                 }
                 // Reset the last output timestamp so stall detection resets
@@ -887,6 +881,37 @@ async fn execute_bash(
         status.code().unwrap_or(-1),
         redacted.trim_end()
     ))
+}
+
+/// Kills the command and what it started. They have no process group of their own, because then
+/// they could not ask for a password in the terminal.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(root) = child.id() {
+        let mut found = vec![root as libc::pid_t];
+        let mut next = 0;
+        while let Some(&pid) = found.get(next) {
+            // SAFETY: kill has no memory effects. A stopped process cannot start another one.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            // Not `ps`: it is setuid on macOS, so it does not run in a sandbox. In a process
+            // group of its own, because a second Ctrl-C would end it.
+            let children = tokio::process::Command::new("pgrep")
+                .args(["-P", &pid.to_string()])
+                .process_group(0)
+                .output()
+                .await;
+            let children = children.map(|output| output.stdout).unwrap_or_default();
+            let children = String::from_utf8_lossy(&children);
+            found.extend(children.lines().filter_map(|pid| pid.trim().parse::<libc::pid_t>().ok()));
+            next += 1;
+        }
+        for pid in found {
+            // SAFETY: as above. The process was just seen below our child.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 async fn read_output_stream<R>(
@@ -1356,6 +1381,91 @@ mod tests {
             let input = json!({"path": path});
             assert_eq!(settle_access(&input, access).await.unwrap(), settled, "{path}");
         }
+    }
+
+    /// The shell that wrote its id to the file, and its two children.
+    #[cfg(unix)]
+    async fn shell_with_two_children(pid_file: &Path) -> Vec<i32> {
+        for _ in 0..200 {
+            let shell = std::fs::read_to_string(pid_file).unwrap_or_default();
+            let children = std::process::Command::new("pgrep")
+                .args(["-P", shell.trim()])
+                .output()
+                .unwrap();
+            let children = String::from_utf8(children.stdout).unwrap();
+            let pids = shell.lines().chain(children.lines());
+            let pids: Vec<i32> = pids.map(|pid| pid.trim().parse().unwrap()).collect();
+            if pids.len() == 3 {
+                return pids;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the command did not start");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_stops_everything_that_it_started() {
+        // SAFETY: this is the default, but a script that runs the tests in the background has
+        // switched the signal off
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        for ctrl_c in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let input = json!({
+                "command": format!(
+                    "echo $$ > '{}'; tail -f /dev/null & tail -f /dev/null; echo end",
+                    pid_file.display()
+                ),
+                "timeout_seconds": if ctrl_c { 20 } else { 1 },
+            });
+            let mut config = Config::default();
+            config.execution.tool_timeout_extension_seconds = 1;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let press_ctrl_c = async {
+                let pids = shell_with_two_children(&pid_file).await;
+                if ctrl_c {
+                    for pid in &pids {
+                        // SAFETY: the terminal does the same for the processes of this command
+                        unsafe { libc::kill(*pid, libc::SIGINT) };
+                    }
+                    // nsh looks at its flag a little later
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+                pids
+            };
+
+            let limit = std::time::Duration::from_secs(8);
+            let run = execute_bash(&input, &config, &cancelled, dir.path());
+            let (result, pids) = tokio::join!(tokio::time::timeout(limit, run), press_ctrl_c);
+
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // SAFETY: the test started these processes, and none of them may outlive it
+            let left = pids.iter().filter(|pid| unsafe { libc::kill(**pid, libc::SIGKILL) } == 0);
+            assert_eq!(left.count(), 0, "Ctrl-C: {ctrl_c}, processes: {pids:?}");
+            let expected = if ctrl_c { "command interrupted" } else { "command timed out after 2s" };
+            assert_eq!(result.unwrap().unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_returns_in_time_when_a_background_process_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let command =
+            format!("echo started; tail -f /dev/null & echo $! > '{}'", pid_file.display());
+        let input = json!({"command": command, "timeout_seconds": 1});
+        let (config, cancelled) = (Config::default(), Arc::default());
+
+        let run = execute_bash(&input, &config, &cancelled, dir.path());
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
+
+        let pid = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        // SAFETY: the test started this process. It has to be alive, and must not outlive the test.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "tail is gone");
+        assert_eq!(output.unwrap().unwrap(), "exit_code=0\nstarted");
     }
 
     #[test]
