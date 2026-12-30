@@ -628,7 +628,7 @@ fn record_command_execution(
     if let (Some(id), Some(result)) = (id, result) {
         let output = result.output_content.as_str();
         let output = output.rsplit_once("\n[exit code: ").map_or(output, |(output, _)| output);
-        let output = crate::util::truncate(output.trim(), 500);
+        let output = crate::util::keep_ends(output.trim(), 500);
         let output = (!output.is_empty()).then_some(output.as_str());
         if let Err(error) = db.update_conversation_result(id, result.exit_code, output) {
             eprintln!("  \x1b[33m↳ cannot save the result in the history: {error:#}\x1b[0m");
@@ -1333,15 +1333,18 @@ mod tests {
         run("echo build 4711; echo API_KEY=k9XvQ2mZ81Lp >&2; exit 3", false);
         run("true", false);
         run("echo private", true);
+        run("seq 1 900; echo could not compile; exit 1", false);
 
         let stored = db.get_conversations(session, 10).unwrap();
-        assert_eq!(stored.len(), 2);
+        assert_eq!(stored.len(), 3);
         assert_eq!(stored[0].result_exit_code, Some(3));
         let output = stored[0].result_output_snippet.as_deref().unwrap();
         assert!(output.starts_with("build 4711") && output.contains("API_KEY="), "{output}");
         assert!(!output.contains("k9Xv") && !output.contains("exit code"), "{output}");
         assert_eq!(stored[1].result_exit_code, Some(0));
         assert_eq!(stored[1].result_output_snippet, None);
+        let long = stored[2].result_output_snippet.as_deref().unwrap();
+        assert!(long.starts_with("1\n2\n") && long.ends_with("\ncould not compile"), "{long}");
     }
 
     #[test]
