@@ -296,6 +296,9 @@ impl LlmProvider for AnthropicProvider {
                             let _ = tx.send(StreamEvent::Refused(text)).await;
                             return;
                         }
+                        Some("max_tokens" | "model_context_window_exceeded") => {
+                            let _ = tx.send(StreamEvent::Truncated).await;
+                        }
                         _ => {}
                     },
                     "message_stop" => {

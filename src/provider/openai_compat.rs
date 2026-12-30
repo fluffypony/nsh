@@ -2949,6 +2949,9 @@ pub fn spawn_openai_stream(
                 let _ = tx.send(StreamEvent::Refused(text.into())).await;
                 return;
             }
+            if finish_reason == Some("length") {
+                let _ = tx.send(StreamEvent::Truncated).await;
+            }
             if finish_reason.is_some() {
                 if current_tool_index.is_some() {
                     let _ = tx.send(StreamEvent::ToolUseEnd).await;

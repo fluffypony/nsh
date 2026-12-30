@@ -1,4 +1,5 @@
-use crate::provider::{Message, StreamEvent};
+use crate::provider::StreamEvent;
+use crate::stream_consumer::Reply;
 use crate::tui::theme;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,14 +106,14 @@ impl StreamDisplay {
         &self,
         rx: &mut mpsc::Receiver<StreamEvent>,
         cancelled: &Arc<AtomicBool>,
-    ) -> anyhow::Result<Message> {
+    ) -> anyhow::Result<Reply> {
         self.stop_spinner();
         self.last_stream_had_text.store(false, Ordering::SeqCst);
         let mut is_streaming = false;
         let mut json_display = self.json_output.then_some(crate::json_display::JsonDisplay);
         let color = self.chat_color.clone();
         let last_stream_had_text = Arc::clone(&self.last_stream_had_text);
-        let (msg, _usage) = crate::stream_consumer::consume_stream(rx, cancelled, &mut |event| {
+        crate::stream_consumer::consume_stream(rx, cancelled, &mut |event| {
             if let crate::stream_consumer::DisplayEvent::TextChunk(_) = event {
                 last_stream_had_text.store(true, Ordering::SeqCst);
             }
@@ -139,8 +140,7 @@ impl StreamDisplay {
                 _ => {}
             }
         })
-        .await?;
-        Ok(msg)
+        .await
     }
 }
 

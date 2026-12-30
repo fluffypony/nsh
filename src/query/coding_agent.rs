@@ -270,7 +270,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             }
         };
         let response = match display.consume_stream(&mut rx, cancelled).await {
-            Ok(r) => r,
+            Ok(r) => r.message,
             Err(e) => {
                 if e.to_string().contains("interrupted") {
                     anyhow::bail!("interrupted");

@@ -97,6 +97,8 @@ pub enum StreamEvent {
     ToolUseDelta(String),
     ToolUseEnd,
     GenerationId(String),
+    /// The token limit cut the reply.
+    Truncated,
     Done {
         usage: Option<Usage>,
     },

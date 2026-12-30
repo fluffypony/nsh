@@ -261,7 +261,7 @@ impl<'a> QuerySession<'a> {
             messages: self.prompt.messages.clone(),
             tools: tool_defs.to_vec(),
             tool_choice: ToolChoice::Required,
-            max_tokens: 4096,
+            max_tokens: MAX_REPLY_TOKENS,
             stream: true,
             extra_body: None,
             response_format: None,
@@ -273,6 +273,9 @@ impl<'a> QuerySession<'a> {
     }
 }
 
+/// Providers refuse a higher limit to some accounts.
+const MAX_REPLY_TOKENS: u32 = 8192;
+
 struct QueryLoopState {
     tool_health: tool_health::ToolHealthTracker,
     query_start: std::time::Instant,
@@ -282,6 +285,7 @@ struct QueryLoopState {
     abort_tool_loop: bool,
     empty_replies: u32,
     failures_in_a_row: u32,
+    cut_replies: u32,
 }
 
 impl QueryLoopState {
@@ -297,6 +301,7 @@ impl QueryLoopState {
             abort_tool_loop: false,
             empty_replies: 0,
             failures_in_a_row: 0,
+            cut_replies: 0,
         }
     }
 
@@ -565,7 +570,7 @@ pub async fn handle_query(
 
 enum IterationDecision {
     Continue,
-    Response(Message),
+    Response(crate::stream_consumer::Reply),
 }
 
 fn update_time_budget(
@@ -715,6 +720,49 @@ async fn stream_iteration_response(
     Ok(IterationDecision::Response(response))
 }
 
+/// Shows what arrived of an answer that the token limit cut, and tells the model. None of
+/// the calls in such a reply run. Returns whether there was an answer to show.
+fn handle_cut_reply(
+    messages: &mut Vec<Message>,
+    reply: Message,
+    ctx: &tools::ToolInvocationContext<'_>,
+    boundary: &str,
+) -> anyhow::Result<bool> {
+    let note = "Your reply was cut at the token limit. The user saw its text up to the cut, but no tool call in it ran. Go on after that text, and send a large tool call in smaller parts.";
+    let mut answered = false;
+    let mut results = Vec::new();
+    for block in &reply.content {
+        if let ContentBlock::ToolUse { id, name, input } = block {
+            if name == "chat" && !input["response"].as_str().unwrap_or("").trim().is_empty() {
+                tools::chat::invoke(input, &ctx.with_render_output(true))?;
+                answered = true;
+            }
+            push_wrapped_tool_result(&mut results, id.clone(), name, note, true, boundary);
+        }
+    }
+    if !results.is_empty() {
+        messages.push(reply);
+        messages.push(Message {
+            role: Role::Tool,
+            content: results,
+        });
+        return Ok(answered);
+    }
+    let text = message_text_content(&reply);
+    if !text.trim().is_empty() {
+        // The user saw this text while it arrived.
+        let answer = serde_json::json!({"response": text});
+        tools::chat::invoke(&answer, &ctx.with_render_output(false))?;
+        messages.push(reply);
+        answered = true;
+    }
+    messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: note.into() }],
+    });
+    Ok(answered)
+}
+
 /// Some models write a tool call as JSON text. JSON that names no offered tool, or lacks
 /// a field that the tool needs, is part of an answer.
 fn tool_call_from_text(text: &str, tool_defs: &[tools::ToolDefinition]) -> Option<ContentBlock> {
@@ -775,12 +823,30 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
         let current_tool_defs = session.tools.tool_defs.clone();
 
-        let mut response =
+        let reply =
             match stream_iteration_response(session, &current_tool_defs, &mut loop_state).await? {
                 IterationDecision::Continue => continue,
-                IterationDecision::Response(response) => response,
+                IterationDecision::Response(reply) => reply,
             };
+        let mut response = reply.message;
         let messages = &mut session.prompt.messages;
+
+        if reply.truncated {
+            let answered = handle_cut_reply(messages, response, &public_tool_ctx, boundary)?;
+            eprintln!(
+                "\x1b[33mnsh: the reply was cut at the token limit ({MAX_REPLY_TOKENS} for one reply)\x1b[0m"
+            );
+            loop_state.cut_replies += 1;
+            if loop_state.cut_replies < 2 {
+                continue;
+            }
+            anyhow::ensure!(
+                answered,
+                "the token limit ({MAX_REPLY_TOKENS} for one reply) cut two replies in a row"
+            );
+            return Ok(());
+        }
+        loop_state.cut_replies = 0;
 
         let has_tool_call = response
             .content
@@ -2354,6 +2420,37 @@ mod query_loop_tests {
         let message = result.unwrap_err().to_string();
         assert!(message.contains("content filter"), "{message}");
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cut_answer_is_shown_and_not_requested_for_ever() {
+        let db = test_db();
+        let cut = |arguments| reply("", &[("chat", arguments)], "length");
+        let replies = vec![cut(r#"{"response":"First part \u00"#), cut(r#"{"response":"Second"#)];
+        let (result, requests) = run_script(&db, replies).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 2);
+        check_history(&requests[1]);
+        assert!(requests[1]["messages"].to_string().contains("was cut"));
+        let stored = db.get_conversations("s1", 10).unwrap();
+        let mut texts: Vec<_> = stored.iter().map(|c| c.response.as_str()).collect();
+        texts.sort();
+        assert_eq!(texts, ["First part ", "Second"]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_tool_call_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.md");
+        let arguments = json!({"path": path, "reason": "asked", "content": "half a file"});
+        // The arguments are whole, but the reply that holds them was cut.
+        let cut = reply("", &[("write_file", &arguments.to_string())], "length");
+        let (result, requests) = run_script(&test_db(), vec![cut]).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("8192"), "{message}");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["max_tokens"], 8192);
+        assert!(!path.exists());
     }
 }
 

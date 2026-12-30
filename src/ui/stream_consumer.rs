@@ -10,11 +10,19 @@ pub enum DisplayEvent {
     Done,
 }
 
+#[derive(Debug)]
+pub struct Reply {
+    pub message: Message,
+    pub usage: Option<Usage>,
+    /// The token limit cut the reply.
+    pub truncated: bool,
+}
+
 pub async fn consume_stream(
     rx: &mut mpsc::Receiver<StreamEvent>,
     cancelled: &Arc<AtomicBool>,
     on_event: &mut dyn FnMut(DisplayEvent),
-) -> anyhow::Result<(Message, Option<Usage>)> {
+) -> anyhow::Result<Reply> {
     let mut content_blocks = Vec::new();
     let mut current_text = String::new();
     let mut current_tool_name = String::new();
@@ -22,6 +30,9 @@ pub async fn consume_stream(
     let mut current_tool_input = String::new();
     let mut is_streaming_text = false;
     let mut usage = None;
+    let mut truncated = false;
+    // The last tool input, if it is not valid JSON
+    let mut broken_input = None;
 
     loop {
         let event = tokio::select! {
@@ -60,8 +71,9 @@ pub async fn consume_stream(
             }
 
             StreamEvent::ToolUseEnd => {
-                let input = serde_json::from_str::<serde_json::Value>(&current_tool_input)
-                    .ok()
+                let parsed = serde_json::from_str::<serde_json::Value>(&current_tool_input).ok();
+                broken_input = parsed.is_none().then(|| current_tool_input.clone());
+                let input = parsed
                     .or_else(|| {
                         tracing::warn!(
                             "Failed to parse tool input JSON ({} bytes), attempting extraction",
@@ -88,6 +100,8 @@ pub async fn consume_stream(
             }
 
             StreamEvent::GenerationId(_) => {}
+
+            StreamEvent::Truncated => truncated = true,
 
             StreamEvent::Done { usage: u } => {
                 usage = u;
@@ -129,17 +143,35 @@ pub async fn consume_stream(
         });
     }
 
+    if truncated
+        && let Some(ContentBlock::ToolUse { name, input, .. }) = content_blocks.last_mut()
+        && name == "chat"
+        && let Some(partial) = broken_input.as_deref().and_then(close_cut_string)
+    {
+        *input = partial;
+    }
+
     if !current_text.is_empty() {
         content_blocks.insert(0, ContentBlock::Text { text: current_text });
     }
 
-    Ok((
-        Message {
+    Ok(Reply {
+        message: Message {
             role: Role::Assistant,
             content: content_blocks,
         },
         usage,
-    ))
+        truncated,
+    })
+}
+
+/// Completes an object that was cut inside a string. The cut can split an escape sequence,
+/// and the longest one has 12 bytes (`\ud83d\ude00`).
+fn close_cut_string(json: &str) -> Option<serde_json::Value> {
+    (0..12).find_map(|cut| {
+        let kept = json.get(..json.len().checked_sub(cut)?)?;
+        serde_json::from_str(&format!("{kept}\"}}")).ok()
+    })
 }
 
 async fn check_cancelled(cancelled: &Arc<AtomicBool>) {
@@ -177,7 +209,8 @@ mod tests {
         tx.send(StreamEvent::Done { usage: None }).await.unwrap();
         drop(tx);
 
-        let (msg, usage) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, usage, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert!(matches!(msg.role, crate::provider::Role::Assistant));
         assert_eq!(msg.content.len(), 1);
         match &msg.content[0] {
@@ -205,7 +238,8 @@ mod tests {
         tx.send(StreamEvent::Done { usage: None }).await.unwrap();
         drop(tx);
 
-        let (msg, _) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert_eq!(msg.content.len(), 1);
         match &msg.content[0] {
             crate::provider::ContentBlock::ToolUse { id, name, input } => {
@@ -238,7 +272,8 @@ mod tests {
         tx.send(StreamEvent::Done { usage: None }).await.unwrap();
         drop(tx);
 
-        let (msg, _) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert_eq!(msg.content.len(), 2);
         assert!(
             matches!(&msg.content[0], crate::provider::ContentBlock::Text { text } if text == "thinking...")
@@ -264,7 +299,8 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let (_, usage) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { usage, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         let u = usage.unwrap();
         assert_eq!(u.input_tokens, 100);
         assert_eq!(u.output_tokens, 50);
@@ -309,7 +345,8 @@ mod tests {
         tx.send(StreamEvent::Done { usage: None }).await.unwrap();
         drop(tx);
 
-        let (msg, _) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert_eq!(msg.content.len(), 1);
     }
 
@@ -319,7 +356,8 @@ mod tests {
         let cancel = not_cancelled();
         drop(tx);
 
-        let (msg, usage) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, usage, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert!(msg.content.is_empty());
         assert!(usage.is_none());
     }
@@ -342,7 +380,8 @@ mod tests {
         tx.send(StreamEvent::Done { usage: None }).await.unwrap();
         drop(tx);
 
-        let (msg, _) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert_eq!(msg.content.len(), 1);
         match &msg.content[0] {
             crate::provider::ContentBlock::ToolUse { input, .. } => {
@@ -369,7 +408,8 @@ mod tests {
         // No ToolUseEnd — channel just closes
         drop(tx);
 
-        let (msg, _) = consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
+        let Reply { message: msg, .. } =
+            consume_stream(&mut rx, &cancel, &mut |_| {}).await.unwrap();
         assert_eq!(msg.content.len(), 1);
         match &msg.content[0] {
             crate::provider::ContentBlock::ToolUse { name, input, .. } => {
