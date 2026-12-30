@@ -7,6 +7,7 @@
 //! path state and simple files for pid/port/version.
 
 use anyhow::{Context, Result};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -210,21 +211,45 @@ pub fn base_url() -> Option<String> {
 
 // ── Config file ─────────────────────────────────────────────────────────────
 
+/// The API key that all installations shared before each one got its own.
+const SHARED_API_KEY: &str = "nsh-internal";
+
+/// The key that the sidecar accepts: the one in the config that it was started with.
+pub fn api_key() -> String {
+    std::fs::read_to_string(config_file())
+        .ok()
+        .and_then(|config| {
+            let (_, keys) = config.split_once("api-keys:")?;
+            let key = keys
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("- "))?;
+            Some(key.trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| SHARED_API_KEY.to_string())
+}
+
 pub fn generate_config(port: u16) -> Result<PathBuf> {
     let auth = auth_dir();
     std::fs::create_dir_all(&auth)?;
     let path = config_file();
+    let mut key = api_key();
+    if key == SHARED_API_KEY {
+        key = hex::encode(rand::random::<[u8; 32]>());
+    }
     let content = format!(
         r#"host: "127.0.0.1"
 port: {port}
 auth-dir: "{}"
 api-keys:
-  - "nsh-internal"
+  - "{key}"
 debug: false
 "#,
         auth.display()
     );
-    std::fs::write(&path, content)?;
+    // Other users must not read the key. A temporary file is private (0600).
+    let mut file = tempfile::NamedTempFile::new_in(nsh_dir())?;
+    file.write_all(content.as_bytes())?;
+    file.persist(&path)?;
     Ok(path)
 }
 
@@ -329,6 +354,7 @@ pub fn ensure_running() -> Result<u16> {
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
 
     if is_sidecar_running()
+        && api_key() != SHARED_API_KEY
         && let Some(p) = get_port()
         && accepts_connections(p, || true)
     {
@@ -354,7 +380,7 @@ pub async fn health_check(port: u16) -> bool {
     let url = format!("http://127.0.0.1:{port}/v1/models");
     client
         .get(&url)
-        .header("Authorization", "Bearer nsh-internal")
+        .bearer_auth(api_key())
         .timeout(Duration::from_secs(5))
         .send()
         .await
@@ -372,7 +398,7 @@ pub async fn test_provider(port: u16, model: &str) -> Result<bool> {
     });
     let resp = client
         .post(&url)
-        .header("Authorization", "Bearer nsh-internal")
+        .bearer_auth(api_key())
         .json(&body)
         .timeout(Duration::from_secs(15))
         .send()
@@ -569,6 +595,48 @@ mod tests {
         let detected = detect_existing_oauth_tokens();
         assert!(detected.iter().any(|entry| entry.provider == "gemini_sub"));
         assert!(detected.iter().any(|entry| entry.provider == "claude_sub"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn every_installation_gets_its_own_private_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let new_key = || {
+            let _home = temp_home_env();
+            let path = generate_config(8317).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let key = api_key();
+            assert!(std::fs::read_to_string(&path).unwrap().contains(&key));
+            generate_config(8318).unwrap();
+            assert_eq!(api_key(), key, "a restart keeps the key");
+            key
+        };
+        let (first, second) = (new_key(), new_key());
+
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_sidecar_with_the_shared_key_is_restarted_with_its_own_key() {
+        let _home = temp_home_env();
+        install_sidecar(LISTENING_SIDECAR);
+        let _stop = scopeguard::guard((), |_| stop_sidecar().unwrap());
+        let old_port = ensure_running().unwrap();
+        // The config of a sidecar that an older nsh started.
+        let config = std::fs::read_to_string(config_file()).unwrap();
+        std::fs::write(config_file(), config.replace(&api_key(), SHARED_API_KEY)).unwrap();
+        assert_eq!(api_key(), SHARED_API_KEY, "requests use the key that it accepts");
+
+        let port = ensure_running().unwrap();
+
+        assert_ne!(port, old_port);
+        assert_ne!(api_key(), SHARED_API_KEY);
+        assert_eq!(ensure_running().unwrap(), port);
     }
 
     /// A sidecar that accepts connections on the port that it is given.

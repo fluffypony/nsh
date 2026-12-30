@@ -102,7 +102,7 @@ pub fn resolve_openai_compat_config(
         }
         "copilot" | "kiro" | "qwen" | "iflow" | "claude_sub" | "codex_sub" | "gemini_sub" => {
             OpenAICompatProviderConfig {
-                api_key: zeroize::Zeroizing::new("nsh-internal".into()),
+                api_key: zeroize::Zeroizing::new(crate::cliproxyapi::api_key()),
                 base_url: config.cliproxy_base_url.clone(),
                 strip_provider_prefix: true,
                 fallback_model: config.provider.fallback_model.clone(),
@@ -158,7 +158,7 @@ fn resolve_byok_or_sidecar(
             base_url: cliproxy_base_url.to_string(),
             strip_provider_prefix: true,
         },
-        zeroize::Zeroizing::new("nsh-internal".into()),
+        zeroize::Zeroizing::new(crate::cliproxyapi::api_key()),
     ))
 }
 
@@ -287,6 +287,22 @@ mod tests {
             .expect("config should resolve");
         assert_eq!(resolved.base_url, cfg.cliproxy_base_url);
         assert!(resolved.strip_provider_prefix);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sidecar_requests_use_the_key_in_the_sidecar_config() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        crate::cliproxyapi::generate_config(8317).unwrap();
+        let config = std::fs::read_to_string(crate::cliproxyapi::config_file()).unwrap();
+        let cfg = cfg_from(crate::config::Config::default());
+
+        for name in ["claude_sub", "deepseek"] {
+            let resolved = resolve_openai_compat_config(name, &cfg).unwrap().unwrap();
+            assert_ne!(resolved.api_key.as_str(), "nsh-internal", "{name}");
+            assert!(config.contains(resolved.api_key.as_str()), "{name}");
+        }
     }
 
     #[test]

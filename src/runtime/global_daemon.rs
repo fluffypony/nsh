@@ -855,7 +855,10 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     let (config, memory, memory_queue_guards, memory_task_tracker, memory_tx, memory_thread) =
         start_memory_runtime()?;
     // For the daemon's own requests to the provider. A query asks for the sidecar itself.
-    if crate::provider::bootstrap::needs_sidecar(&config) {
+    // A sidecar that runs already can still have the API key that all installations shared.
+    if crate::provider::bootstrap::needs_sidecar(&config)
+        || crate::cliproxyapi::is_sidecar_running()
+    {
         std::thread::spawn(|| {
             if let Err(e) = crate::cliproxyapi::ensure_running() {
                 log_daemon("cliproxyapi.start_error", &e.to_string());
