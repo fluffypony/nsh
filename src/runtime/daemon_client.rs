@@ -260,6 +260,10 @@ pub fn ensure_global_daemon_running() -> anyhow::Result<()> {
     if is_global_daemon_running() {
         return Ok(());
     }
+    if cfg!(test) {
+        // Here the program to start is the one with all the tests.
+        anyhow::bail!("no daemon runs in this test");
+    }
 
     // Not a pipe: the daemon still writes to it when this process has ended. Not in $TMPDIR,
     // which can be missing or belong to another user, for example after `su`.

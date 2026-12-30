@@ -489,8 +489,20 @@ impl DaemonDb {
         Self
     }
 
+    /// The daemon ends after some quiet minutes. A long step, a question to the user or a chat
+    /// can last longer, so it then starts again.
+    fn send(request: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        match crate::daemon_client::send_to_global(request) {
+            Err(error) if crate::daemon_client::can_send_again(&error) => {
+                crate::daemon_client::ensure_global_daemon_running()?;
+                crate::daemon_client::send_to_global(request)
+            }
+            result => result,
+        }
+    }
+
     fn request_data<T: DeserializeOwned>(&self, request: DaemonRequest) -> anyhow::Result<T> {
-        match crate::daemon_client::send_to_global(&request)? {
+        match Self::send(&request)? {
             DaemonResponse::Ok { data: Some(data) } => serde_json::from_value(data).map_err(|e| {
                 anyhow!(
                     "daemon returned invalid {} payload: {e}",
@@ -506,7 +518,7 @@ impl DaemonDb {
     }
 
     fn request_unit(&self, request: DaemonRequest) -> anyhow::Result<()> {
-        match crate::daemon_client::send_to_global(&request)? {
+        match Self::send(&request)? {
             DaemonResponse::Ok { data: None } => Ok(()),
             DaemonResponse::Ok { data: Some(_) } => {
                 anyhow::bail!("daemon returned unexpected payload for unit response")
