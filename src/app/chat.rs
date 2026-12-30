@@ -1,8 +1,25 @@
 use crate::daemon_db::DbAccess;
 
-pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
-    use std::io::Write;
+/// Reads the next message, or gives `None` at the end of the input. The line mode of a terminal
+/// takes no more than 1024 bytes on macOS, and makes a message of each line of a pasted text.
+fn read_message(
+    editor: Option<&mut rustyline::DefaultEditor>,
+) -> anyhow::Result<Option<String>> {
+    use rustyline::error::ReadlineError;
 
+    let Some(editor) = editor else {
+        let mut line = String::new();
+        let bytes = std::io::stdin().read_line(&mut line)?;
+        return Ok((bytes > 0).then_some(line));
+    };
+    match editor.readline("\x1b[1;36m?\x1b[0m ") {
+        Ok(message) => Ok(Some(message)),
+        Err(ReadlineError::Eof | ReadlineError::Interrupted) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
     super::daemon_runtime::bootstrap_global_daemon()?;
     let config = crate::config::Config::load()?;
     let db = crate::daemon_db::DaemonDb::new();
@@ -14,14 +31,17 @@ pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
     let mut config = config;
     let mut version_warning_shown = false;
     crate::tools::command::NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
-    loop {
-        eprint!("\x1b[1;36m?\x1b[0m ");
-        std::io::stderr().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            break;
-        }
-        let line = line.trim();
+    let mut editor = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let settings = rustyline::Config::builder()
+            .behavior(rustyline::Behavior::PreferTerm)
+            .auto_add_history(true)
+            .build();
+        Some(rustyline::DefaultEditor::with_config(settings)?)
+    } else {
+        None
+    };
+    while let Some(message) = read_message(editor.as_mut())? {
+        let line = message.trim();
         if line.is_empty() {
             continue;
         }
