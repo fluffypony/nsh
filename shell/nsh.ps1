@@ -9,8 +9,9 @@ if (-not (Get-Module PSReadLine) -or [Console]::IsInputRedirected -or [Console]:
 
 # Auto-wrap once on non-Windows platforms so init and daemon share
 # the same session identity. Native Windows currently has no PTY wrap.
-# A saved copy of this script can outlive nsh.
-if (-not $IsWindows -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WRAP -and (Get-Command nsh -ErrorAction Ignore)) {
+# A saved copy of this script can outlive nsh. PowerShell as a .NET tool is `dotnet pwsh.dll`,
+# which nsh cannot start. Windows PowerShell 5.1 has no $IsWindows.
+if ($IsWindows -eq $false -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WRAP -and (Get-Command nsh -ErrorAction Ignore) -and (Get-Process -Id $PID).Name -ne 'dotnet') {
     if (-not $env:NSH_WRAP_SESSION_ID) {
         $env:NSH_WRAP_SESSION_ID = "__SESSION_ID__"
     }

@@ -385,6 +385,23 @@ fn powershell_starts_when_nsh_is_gone() {
 }
 
 #[test]
+fn powershell_starts_where_nsh_cannot_wrap_it() {
+    for (here, there) in [("(Get-Process -Id $PID).Name", "'dotnet'"), ("$IsWindows", "$null")] {
+        for program in installed("pwsh") {
+            let (home, mut command) = prepare(&program, "", "");
+            let hooks = home.path().join("hooks");
+            let text = std::fs::read_to_string(&hooks).unwrap();
+            std::fs::write(hooks, text.replace(here, there)).unwrap();
+            command.env_remove("NSH_NO_WRAP");
+            let mut shell = Shell::spawn((home, command));
+            shell.wait_for_prompt(0);
+            assert!(shell.line("? hello").contains("an answer"), "{}", shell.screen());
+            assert!(shell.called("wrap").is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_login_shell_stays_one_in_the_wrapper() {
     for name in ["bash", "zsh", "fish"] {
         for program in installed(name) {
