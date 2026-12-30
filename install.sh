@@ -203,6 +203,14 @@ install_from_source() {
     cargo install --path "$TMP/nsh" --locked 2>&1 | tail -5
 }
 
+# Without Rust, nothing has put the install dir on PATH: new shells need it too. The build from
+# source changes PATH, but only for this script.
+NEEDS_PATH=0
+case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *) NEEDS_PATH=1 ;;
+esac
+
 # Try release binary first, fall back to source
 if ! install_from_release; then
     warn "No pre-built binary available for $TARGET."
@@ -217,13 +225,6 @@ if ! install_from_release; then
 fi
 
 # ── Verify ──────────────────────────────────────────────
-# Without Rust, nothing has put the install dir on PATH: new shells need it too.
-NEEDS_PATH=0
-case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) NEEDS_PATH=1 ;;
-esac
-
 if ! command -v nsh &>/dev/null; then
     if [[ -x "$INSTALL_DIR/nsh" ]]; then
         export PATH="$INSTALL_DIR:$PATH"
@@ -289,47 +290,72 @@ fi
 # ── Shell integration ───────────────────────────────────
 CURRENT_SHELL="$(basename "${SHELL:-bash}")"
 
+# The hooks need `nsh` on PATH. A file from an earlier install can lack the line for that.
+check_path_line() {
+    local rc_file="$1" path_line="$2"
+    if (( NEEDS_PATH )) && ! grep -qF -e "$INSTALL_DIR" -e .cargo/bin -e .cargo/env "$rc_file"; then
+        warn "New shells may not find nsh. Add this line to $rc_file, above the line with nsh init:"
+        echo "    $path_line"
+    fi
+}
+
 add_shell_integration() {
-    local rc_file="$1" shell_name="$2" init_line="$3"
+    local rc_file="$1" init_line="$2" lines=""
+    local path_line="export PATH=\"$INSTALL_DIR:\$PATH\""
     if [[ -f "$rc_file" ]] && grep -qF 'nsh init' "$rc_file"; then
         ok "Shell integration already present in $rc_file"
+        check_path_line "$rc_file" "$path_line"
         return
     fi
-    {
-        echo ""
-        echo "# nsh — Natural Shell (https://github.com/${REPO})"
-        (( NEEDS_PATH )) && echo "export PATH=\"$INSTALL_DIR:\$PATH\""
-        echo "$init_line"
-    } >> "$rc_file"
-    ok "Added nsh integration to $rc_file"
+    (( NEEDS_PATH )) && lines="$path_line"$'\n'
+    lines+="$init_line"
+    if printf '\n# nsh — Natural Shell (https://github.com/%s)\n%s\n' "$REPO" "$lines" >> "$rc_file"; then
+        ok "Added nsh integration to $rc_file"
+    else
+        warn "Could not write $rc_file. Add these lines yourself:"
+        echo "$lines"
+    fi
 }
 
 add_shell_integration_for() {
     local s="$1"
     case "$s" in
         zsh)
-            add_shell_integration "$HOME/.zshrc" "zsh" \
-                'eval "$(nsh init zsh)"'
+            add_shell_integration "${ZDOTDIR:-$HOME}/.zshrc" 'eval "$(nsh init zsh)"'
             ;;
         bash)
-            local RC="$HOME/.bashrc"
-            [[ "$OS" == "Darwin" && -f "$HOME/.bash_profile" && ! -f "$RC" ]] && RC="$HOME/.bash_profile"
-            add_shell_integration "$RC" "bash" \
-                'eval "$(nsh init bash)"'
+            local RC="$HOME/.bashrc" file
+            if [[ "$OS" == "Darwin" && "$CURRENT_SHELL" == bash ]]; then
+                # Terminal starts login shells, which read only the first of these files
+                RC="$HOME/.bash_profile"
+                for file in .bash_profile .bash_login .profile; do
+                    if [[ -f "$HOME/$file" ]]; then
+                        RC="$HOME/$file"
+                        break
+                    fi
+                done
+                grep -qs bashrc "$RC" && RC="$HOME/.bashrc"
+            fi
+            add_shell_integration "$RC" 'eval "$(nsh init bash)"'
             ;;
         fish)
             local FISH_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
-            mkdir -p "$FISH_DIR/conf.d"
-            if [[ ! -f "$FISH_DIR/conf.d/nsh.fish" ]]; then
-                {
-                    echo "# nsh — Natural Shell integration"
-                    (( NEEDS_PATH )) && echo "fish_add_path --path \"$INSTALL_DIR\""
-                    echo "nsh init fish | source"
-                } > "$FISH_DIR/conf.d/nsh.fish"
-                ok "Added nsh integration to $FISH_DIR/conf.d/nsh.fish"
-            else
+            local FISH_FILE="$FISH_DIR/conf.d/nsh.fish" lines="" path_line="fish_add_path --path \"$INSTALL_DIR\""
+            mkdir -p "$FISH_DIR/conf.d" || true
+            (( NEEDS_PATH )) && lines="$path_line"$'\n'
+            lines+="nsh init fish | source"
+            if [[ -f "$FISH_FILE" ]]; then
                 ok "Fish integration already present"
+                check_path_line "$FISH_FILE" "$path_line"
+            elif printf '# nsh — Natural Shell integration\n%s\n' "$lines" > "$FISH_FILE"; then
+                ok "Added nsh integration to $FISH_FILE"
+            else
+                warn "Could not write $FISH_FILE. Put these lines into it yourself:"
+                echo "$lines"
             fi
+            ;;
+        *)
+            warn "nsh has no hooks for $s. Use it in zsh, bash or fish."
             ;;
     esac
 }
@@ -337,7 +363,7 @@ add_shell_integration_for() {
 # Detect available shells
 SHELLS_FOUND=()
 [[ -f "$HOME/.bashrc" || -f "$HOME/.bash_profile" ]] && SHELLS_FOUND+=(bash)
-[[ -f "$HOME/.zshrc" ]] && SHELLS_FOUND+=(zsh)
+[[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]] && SHELLS_FOUND+=(zsh)
 [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/fish" ]] && SHELLS_FOUND+=(fish)
 
 # If current shell not in detected list, add it
