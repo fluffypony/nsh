@@ -96,39 +96,114 @@ __nsh_restore_last_cwd() {
 }
 
 # ── Query functions ─────────────────────────────────────
-nsh_query() { history -s -- "? $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query -- "$@"; }
-nsh_query_think() { history -s -- "?? $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --think -- "$@"; }
-nsh_query_private() { history -s -- "?! $*"; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --private -- "$@"; }
+nsh_query() { history -s -- "? $*"; __nsh_read_history; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query -- "$@"; }
+nsh_query_think() { history -s -- "?? $*"; __nsh_read_history; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --think -- "$@"; }
+nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --private -- "$@"; }
 
 # ── State variables (non-clobbering on reload) ──────────
 : ${__nsh_cmd:=""}
 : ${__nsh_cmd_start:=""}
 : ${__nsh_last_recorded_cmd:=""}
 : ${__nsh_last_recorded_start:=""}
+: ${__nsh_at_prompt:=""} # set from the prompt to the user's command, counts the checks in between
+: ${__nsh_histcmd:=""}
+: ${__nsh_history:=""}
+: ${__nsh_history_text:=""}
+: ${__nsh_first_command:=""} # of the newest history entry
 
-__nsh_debug_trap() {
-    if [[ -z "$__nsh_cmd" && -n "$BASH_COMMAND" ]]; then
-        [[ "$BASH_COMMAND" == __nsh_* ]] && return
-        local hist_control="$HISTCONTROL"
-        HISTCONTROL=""
-        __nsh_cmd="$(HISTTIMEFORMAT='' history 1 | sed 's/^ *[0-9]* *//')"
-        HISTCONTROL="$hist_control"
-        __nsh_cmd_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-        __nsh_cmd_start_epoch=$(date +%s)
+# Newest history entry: whole in __nsh_history, without its number in __nsh_history_text
+__nsh_read_history() {
+    __nsh_history="$(HISTTIMEFORMAT='' builtin history 1)"
+    local text="${__nsh_history#"${__nsh_history%%[0-9]*}"}"
+    text="${text#"${text%%[!0-9]*}"}"
+    __nsh_history_text="${text#??}"
+}
 
-        # Mark scrollback position for per-command output capture
-        nsh daemon-send capture-mark --session "$NSH_SESSION_ID" 2>/dev/null
+# Whether the command that is about to run is an entry in PROMPT_COMMAND. Bash prints commands with
+# its own spacing, so this compares them without spaces.
+__nsh_is_prompt_entry() {
+    local LC_ALL=C IFS=$'\n' entries command="$BASH_COMMAND" char
+    entries="${PROMPT_COMMAND[*]:-}"
+    # Enough for most commands. The rest takes long for long texts in bash 3.2.
+    [[ ${#command} -le ${#entries} && "$entries" == *"${command%%[[:space:]]*}"* ]] || return 1
+    for char in $'\n' '&' '|'; do
+        entries="${entries//$char/;}"
+        command="${command//$char/;}"
+    done
+    for char in ' ' $'\t'; do
+        entries="${entries//$char/}"
+        command="${command//$char/}"
+    done
+    [[ ";$entries;" == *";$command;"* ]]
+}
 
-        # OSC 133;C — command output start marker for capture engine
-        printf '\033]133;C\007'
+# Whether the user ran the newest history entry again and bash did not add it a second time
+__nsh_is_same_line() {
+    case "${HISTCONTROL:-}:${HISTIGNORE:-}" in
+        *dups*|*both*|*"&"*) ;;
+        *) return 1 ;; # bash adds every line that it does not hide
+    esac
+    [[ "$BASH_COMMAND" == "$__nsh_first_command" ]] || return 1
+    # A signal trap that runs while readline waits for a key sees the old $BASH_COMMAND
+    [[ "$(stty -a 2>/dev/null </dev/tty)" != *-icanon* ]]
+}
+
+# The first command of a line that the user entered
+__nsh_command_start() {
+    local last="$__nsh_history"
+    __nsh_read_history
+    __nsh_histcmd="$HISTCMD"
+    if [[ -n "$__nsh_cmd" ]]; then
+        # Bash 5 runs all lines of a pasted text before the next prompt. They are one command, as in
+        # the other shells.
+        if [[ "$__nsh_history" != "$last" ]]; then
+            __nsh_first_command="$BASH_COMMAND"
+            __nsh_cmd+=$'\n'"$__nsh_history_text"
+        fi
+        return
     fi
+    # No new history entry: the same line again (ignoredups), or a line that bash keeps out of its
+    # history, for example because it starts with a space. The latter is not for nsh either.
+    if [[ "$__nsh_history" == "$last" ]] && ! __nsh_is_same_line; then
+        # A loop must not repeat this check for each of its commands
+        ((__nsh_at_prompt++ < 50)) || __nsh_at_prompt=""
+        return
+    fi
+    __nsh_at_prompt=""
+    __nsh_first_command="$BASH_COMMAND"
+    __nsh_cmd="$__nsh_history_text"
+    __nsh_cmd_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    __nsh_cmd_start_epoch=$(date +%s)
 
-    # Redact-next-command mechanism
+    # Mark scrollback position for per-command output capture
+    nsh daemon-send capture-mark --session "$NSH_SESSION_ID" 2>/dev/null
+
+    # OSC 133;C — command output start marker for capture engine
+    printf '\033]133;C\007'
+}
+
+# Bash runs this before every simple command, also for prompt functions and completions. Only the
+# first one after the prompt starts a command line of the user, or the first one of the next line.
+# Bash 3.2 has no useful $HISTCMD, but shows a prompt before each line.
+__nsh_debug_trap() {
+    if [[ -n "$__nsh_at_prompt" || (-n "$__nsh_cmd" && "$HISTCMD" != "$__nsh_histcmd") ]] &&
+        [[ -z "${COMP_LINE+x}" && "$BASH_SUBSHELL" == 0 ]] &&
+        [[ "$BASH_COMMAND" != __nsh_* && "${FUNCNAME[1]:-}" != __nsh_* ]] && ! __nsh_is_prompt_entry; then
+        __nsh_command_start
+    fi
+}
+
+# Our last entry in PROMPT_COMMAND. The prompt functions of the user and of other tools come after
+# it, because some of these tools take any command that runs after their own as the user's.
+__nsh_prompt_done() {
+    # Redact-next-command mechanism. Done here and not in the DEBUG trap, because that does not run
+    # for a line that is only a subshell.
     local redact_next="$HOME/.nsh/redact_next_${NSH_SESSION_ID}"
     if [[ -f "$redact_next" ]]; then
         command rm -f "$redact_next"
         command touch "$HOME/.nsh/redact_active_${NSH_SESSION_ID}"
     fi
+    __nsh_at_prompt=1
 }
 
 # ── Hook self-healing ───────────────────────────────────
@@ -136,7 +211,7 @@ __nsh_ensure_hooks() {
     # Idempotent: only add our hooks if not already present to prevent growth on reloads
     case ";${PROMPT_COMMAND:-};" in
         *";__nsh_prompt_command;"*) ;;
-        *) PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+        *) PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending;__nsh_prompt_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
     esac
     trap '__nsh_debug_trap' DEBUG 2>/dev/null
 }
@@ -149,8 +224,6 @@ __nsh_prompt_command() {
     # OSC 133;A — prompt start
     printf '\033]133;A\007'
 
-    __nsh_ensure_hooks
-
     # Capture and clear state immediately
     local cmd="$__nsh_cmd"
     local start="$__nsh_cmd_start"
@@ -159,14 +232,29 @@ __nsh_prompt_command() {
     __nsh_cmd_start=""
     __nsh_was_query=""
 
+    # The DEBUG trap saw no command: nothing was run, or only a subshell such as (exit 7)
+    if [[ -n "$__nsh_at_prompt" || -z "$__nsh_history" ]]; then
+        local last="$__nsh_history"
+        __nsh_read_history
+        if [[ -n "$__nsh_at_prompt" && "$__nsh_history" != "$last" && "$__nsh_history_text" == \(* ]]; then
+            cmd="$__nsh_history_text"
+            start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            __nsh_first_command=""
+        fi
+    fi
+
     local duration_ms=0
     if [[ -n "${__nsh_cmd_start_epoch:-}" ]]; then
         duration_ms=$(( ($(date +%s) - ${__nsh_cmd_start_epoch}) * 1000 ))
         __nsh_cmd_start_epoch=""
     fi
 
-    # Remove redact_active flag
-    command rm -f "$HOME/.nsh/redact_active_${NSH_SESSION_ID}" 2>/dev/null
+    # Remove redact_active flag, once a command has run
+    if [[ -z "$__nsh_at_prompt" || -n "$cmd" ]]; then
+        command rm -f "$HOME/.nsh/redact_active_${NSH_SESSION_ID}" 2>/dev/null
+    fi
+    __nsh_at_prompt=""
+    __nsh_ensure_hooks
 
     # Synchronous CWD persist — atomic tmp+mv, no subprocess
     if [[ -n "$NSH_TTY" ]]; then
@@ -295,6 +383,7 @@ __nsh_check_pending() {
             __nsh_pending_cmd="$cmd"
             if [[ "$autorun" == "True" || "$autorun" == "true" ]]; then
                 history -s -- "$cmd"
+                __nsh_read_history
                 builtin eval -- "$cmd"
                 return
             fi
@@ -342,8 +431,13 @@ alias '?!'='nsh_query_private'
 
 # Hook registration (idempotent)
 case ";${PROMPT_COMMAND:-};" in
-    *";__nsh_prompt_command;"*) ;;
-    *) PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+    *__nsh_prompt_done*) ;;
+    *__nsh_check_pending*) # a reload from a version of these hooks without __nsh_prompt_done
+        PROMPT_COMMAND="${PROMPT_COMMAND/__nsh_check_pending/__nsh_check_pending;__nsh_prompt_done}"
+        __nsh_read_history
+        __nsh_at_prompt=1
+        ;;
+    *) PROMPT_COMMAND="__nsh_prompt_command;__nsh_check_pending;__nsh_prompt_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
 esac
 trap '__nsh_debug_trap' DEBUG
 
@@ -367,7 +461,7 @@ fi
 trap '__nsh_cleanup' EXIT
 
 # ── Post-init hook integrity check ──────────────────────
-for _nsh_fn in __nsh_prompt_command __nsh_check_pending __nsh_debug_trap; do
+for _nsh_fn in __nsh_prompt_command __nsh_check_pending __nsh_prompt_done __nsh_debug_trap; do
     if ! declare -F "$_nsh_fn" >/dev/null 2>&1; then
         printf '\x1b[31mnsh: critical: hook function %s not defined after init — shell integration broken\x1b[0m\n' "$_nsh_fn" >&2
     fi

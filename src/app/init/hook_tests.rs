@@ -423,6 +423,61 @@ fn only_a_number_can_follow_ignore() {
 }
 
 #[test]
+fn bash_records_each_command_with_its_own_exit_code() {
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, "HISTCONTROL=ignoreboth", "");
+        for line in [
+            "false",
+            "",
+            "echo a; sh -c 'exit 3'",
+            "(exit 7)",
+            "# comment",
+        ] {
+            shell.line(line);
+        }
+        for line in [" sh -c 'exit 4'", "true | false", "sleep 1", "true"] {
+            shell.line(line);
+        }
+        let mut expected = vec![
+            ("false", "1"),
+            ("echo a; sh -c 'exit 3'", "3"),
+            ("(exit 7)", "7"),
+            ("true | false", "1"),
+            ("sleep 1", "0"),
+            ("true", "0"),
+        ];
+        // Bash 3.2 does not know about pasting and shows a prompt after each line
+        if String::from_utf8_lossy(&shell.output).contains("\x1b[?2004h") {
+            shell.line("\x1b[200~false\necho b; sh -c 'exit 5'\x1b[201~");
+            expected.push(("false\necho b; sh -c 'exit 5'", "5"));
+        }
+        shell.assert_recorded(&expected);
+        let calls = shell.calls();
+        let sleep = calls
+            .iter()
+            .find(|call| call.contains(&"sleep 1".into()))
+            .unwrap();
+        assert!(sleep[13].parse::<u64>().unwrap() >= 1000, "{sleep:?}");
+    }
+}
+
+#[test]
+fn bash_redacts_only_the_command_after_redact_next() {
+    let is_active = "[ -e ~/.nsh/redact_active_test ] && echo active";
+    let active = |output: String| output.lines().any(|line| line.trim() == "active");
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, "", "");
+        for command in [is_active.to_string(), format!("({is_active})")] {
+            shell.line("nsh redact-next");
+            shell.line("");
+            assert!(active(shell.line(&command)), "{}", shell.screen());
+            assert!(!shell.path(".nsh/redact_active_test").exists());
+            assert!(!active(shell.line(is_active)));
+        }
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
