@@ -853,7 +853,12 @@ fn is_generic_false_positive(caps: &regex::Captures) -> bool {
     MEASURES.iter().any(|word| suffix.starts_with(word))
         || caps.name("type").is_some()
         || (assign.as_str().trim() == ":" && secret.bytes().all(|b| b.is_ascii_alphabetic()))
-        || PLACEHOLDERS.iter().any(|word| secret.contains(word))
+        || (!looks_random(secret) && PLACEHOLDERS.iter().any(|word| secret.contains(word)))
+}
+
+/// One random secret in 200 contains a word such as `key` by chance.
+fn looks_random(secret: &str) -> bool {
+    secret.len() >= 20 && secret.bytes().filter(u8::is_ascii_digit).count() >= 3
 }
 
 /// A Docker config keeps a login as base64 of `user:password`. Other files use
@@ -1296,6 +1301,18 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_secrets(text, &test_config()), expected);
+        }
+    }
+
+    #[test]
+    fn a_random_value_with_a_word_in_it_is_redacted() {
+        for text in [
+            "JWT_SECRET=kX9vFoO3mQ27bLr8TzW1yPc5HnDs0JgA",
+            "export API_KEY=7hKeY2Qz91mVb4Tn8RwLx0Pd",
+            "db_password: '9sPwD4rT71xQmZ28vLkB06nC'",
+        ] {
+            let output = redact_secrets(text, &test_config());
+            assert!(output.contains("[REDACTED:"), "{output}");
         }
     }
 
