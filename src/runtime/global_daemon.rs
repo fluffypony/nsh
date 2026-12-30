@@ -1528,19 +1528,18 @@ fn try_execute_write(
                     "Security check failed: {error}"
                 )));
             }
-            let id = db
-                .insert_usage(
-                    &session_id,
-                    query_text.as_deref(),
-                    &model,
-                    &provider,
-                    input_tokens,
-                    output_tokens,
-                    cost_usd,
-                    generation_id.as_deref(),
-                )
-                .with_context(|| format!("failed to insert usage for session `{session_id}`"))?;
-            Ok(DaemonResponse::ok_with_payload(serde_json::json!({"id": id})))
+            db.insert_usage(
+                &session_id,
+                query_text.as_deref(),
+                &model,
+                &provider,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                generation_id.as_deref(),
+            )
+            .with_context(|| format!("failed to insert usage for session `{session_id}`"))?;
+            Ok(DaemonResponse::ok())
         }
         DaemonRequest::UpdateConversationResult {
             conv_id,
@@ -2901,6 +2900,23 @@ pub(crate) mod tests_lifecycle {
             }),
             "a client gives up before the daemon is back"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn token_usage_is_stored_through_the_daemon() {
+        use crate::daemon_db::DbAccess;
+
+        let _home = temp_home();
+        let _daemon = DaemonProcess::start(1);
+        let usage = crate::provider::Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cost_usd: Some(0.5),
+        };
+        let session = crate::daemon::current_caller_context().session.unwrap();
+        let db = crate::daemon_db::DaemonDb::new();
+        db.insert_usage(&session, "a-model", "openrouter", &usage).unwrap();
     }
 
     #[test]
