@@ -183,11 +183,11 @@ mod tests {
             crate::memory::store::semantic::store(&conn, &fact).unwrap();
             crate::memory::store::core::append(&conn, CoreLabel::Environment, &command).unwrap();
         }
-        // The model gets the first 2000 bytes, which end inside a token.
-        let output = format!("{token} is no longer valid, log in again\n").repeat(60);
+        // The model gets the first 500 and the last 1500 characters. Both cuts are inside a token.
+        let output = format!("{token} is not valid, log in again\n").repeat(60);
 
         let prompts = all_prompts(&memory, &[event("gh api", 1, Some(&output))]).await;
-        assert!(prompts.contains("[truncated]"), "{prompts}");
+        assert!(prompts.contains(" characters left out ...]"), "{prompts}");
         assert_eq!(samples::leak(&prompts, token), None, "{prompts}");
     }
 

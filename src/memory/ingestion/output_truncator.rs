@@ -32,12 +32,7 @@ pub fn truncate_output(output: &str, exit_code: Option<i32>, budget_chars: usize
 
     result.push_str(&tail.join("\n"));
 
-    if result.len() > budget_chars {
-        result.truncate(crate::util::truncate_bytes(&result, budget_chars).len());
-        result.push_str("\n[truncated]");
-    }
-
-    result
+    crate::util::keep_ends(&result, budget_chars)
 }
 
 fn extract_important_lines(lines: &[&str]) -> Vec<String> {
@@ -87,6 +82,15 @@ mod tests {
         let output = lines.join("\n");
         let result = truncate_output(&output, Some(0), 2000);
         assert!(result.contains("lines omitted"));
+        assert!(result.len() <= 2100);
+    }
+
+    #[test]
+    fn the_last_line_of_a_long_output_stays() {
+        let lines = "   Compiling a crate with a long name in a deep folder\n".repeat(200);
+        let output = format!("{lines}error: could not compile");
+        let result = truncate_output(&output, Some(101), 2000);
+        assert!(result.ends_with("\nerror: could not compile"), "{result}");
         assert!(result.len() <= 2100);
     }
 
@@ -165,8 +169,8 @@ mod tests {
         for prefix in ["", "x", "xx"] {
             let output = format!("{prefix}{}", vec!["─".repeat(80); 60].join("\n"));
             let result = truncate_output(&output, Some(1), 2000);
-            assert!(result.ends_with("─\n[truncated]"), "{prefix:?}: {result}");
-            assert!(result.len() <= 2000 + "\n[truncated]".len());
+            assert!(result.ends_with("─"), "{prefix:?}: {result}");
+            assert!(result.chars().count() <= 2050);
         }
     }
 
