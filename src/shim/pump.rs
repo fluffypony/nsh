@@ -38,6 +38,8 @@ pub struct CaptureEngine {
     parser: vt100::Parser,
     /// The escape sequence that is being received.
     sequence: Vec<u8>,
+    /// The last thing that was received is "go to the top of the screen".
+    at_top: bool,
     /// How many rows a program scrolls when it keeps a status line below them, as apt does.
     region_rows: u16,
     /// Rows that scrolled off the screen and are not in the history yet.
@@ -94,6 +96,7 @@ impl CaptureEngine {
         Self {
             parser: vt100::Parser::new(rows, cols, PIECE_BYTES + 2),
             sequence: Vec::new(),
+            at_top: false,
             region_rows: 0,
             scrolled: 0,
             rate_window_start: Instant::now(),
@@ -240,16 +243,17 @@ impl CaptureEngine {
                     self.sequence.clear();
                     self.sequence.push(byte);
                 }
-                0 => {}
+                0 => self.at_top = false,
                 1 if byte == b'[' => self.sequence.push(byte),
                 2..32 if !(0x40..=0x7e).contains(&byte) => self.sequence.push(byte),
                 _ => {
                     // The last byte of a sequence
-                    if matches!(byte, b'c' | b'f' | b'h' | b'l' | b'r') {
+                    if matches!(byte, b'J' | b'c' | b'f' | b'h' | b'l' | b'r') {
                         self.feed(&bytes[fed..at]);
                         self.end_sequence(byte);
                         fed = at + 1;
                     }
+                    self.at_top = self.sequence == b"\x1b[" && byte == b'H';
                     self.sequence.clear();
                 }
             }
@@ -333,16 +337,30 @@ impl CaptureEngine {
         }
     }
 
-    /// Handles the last byte of a sequence that resets, switches or splits the screen.
+    /// Handles the last byte of a sequence that clears, switches or splits the screen.
     fn end_sequence(&mut self, byte: u8) {
         self.save_scrolled();
-        let alternate = self.parser.screen().alternate_screen();
+        let screen = self.parser.screen();
+        let alternate = screen.alternate_screen();
+        let (save, clear) = match (self.sequence.as_slice(), byte) {
+            _ if alternate => (false, false),
+            (b"\x1b", b'c') | (b"\x1b[2", b'J') => (true, true),
+            // This clears the screen too, but a progress bar in the top row is redrawn with
+            // it as well. Only "go to the top and clear" is a clear command
+            (b"\x1b[" | b"\x1b[0", b'J') => (self.at_top, screen.cursor_position() == (0, 0)),
+            _ => (false, false),
+        };
+        if save {
+            self.save_screen();
+        }
         // The parser knows only one of the two names of this sequence. apt uses the other
         self.parser.process(&[if byte == b'f' { b'H' } else { byte }]);
-        if (self.sequence.as_slice(), byte) == (b"\x1b", b'c') {
-            self.region_rows = 0;
+        if clear {
             self.known_rows.clear();
             self.line_open = false;
+        }
+        if (self.sequence.as_slice(), byte) == (b"\x1b", b'c') {
+            self.region_rows = 0;
         }
         if byte == b'r'
             && !alternate
@@ -1751,6 +1769,53 @@ mod tests {
         let mut eng = engine_with_earlier_output(100);
         eng.process("\n".repeat(3000).as_bytes());
         assert_eq!(stored(&mut eng), "");
+    }
+
+    #[test]
+    fn output_is_complete_after_the_screen_was_cleared() {
+        let clears = ["\x1b[H\x1b[2J\x1b[3J", "\x1b[2J\x1b[H", "\x1b[H\x1b[J", "\x1bc"];
+        for clear in clears {
+            // The same text as before in the same rows is output of the command
+            let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+            eng.process(numbered(1..=5).as_bytes());
+            eng.mark();
+            eng.process(format!("{clear}{}", numbered(1..=5)).as_bytes());
+            assert_eq!(stored(&mut eng), expected(&numbered(1..=5)), "{clear:?}");
+
+            // What the command printed before it cleared the screen is output as well
+            let mut eng = engine_with_earlier_output(10);
+            let output = format!("{}{clear}{}", numbered(1..=40), numbered(41..=50));
+            eng.process(output.as_bytes());
+            assert_eq!(stored(&mut eng), expected(&numbered(1..=50)), "{clear:?}");
+
+            // A read can end anywhere in a sequence
+            for cut in 1..clear.len() {
+                let mut eng = engine_with_earlier_output(10);
+                eng.process(format!("{}{}", numbered(1..=5), &clear[..cut]).as_bytes());
+                eng.process(format!("{}{}", &clear[cut..], numbered(6..=9)).as_bytes());
+                assert_eq!(stored(&mut eng), expected(&numbered(1..=9)), "{clear:?} {cut}");
+            }
+        }
+    }
+
+    // Such a display starts over at the top of the screen, with or without clearing it.
+    #[test]
+    fn a_progress_display_at_the_top_of_the_screen_is_captured_once() {
+        for redraw in ["\x1b[H", "\x1b[3A\x1b[J"] {
+            let mut eng = engine_with_earlier_output(3);
+            let mut output = "\x1b[H\x1b[2J".to_string();
+            for percent in 0..=100 {
+                if percent > 0 {
+                    output += redraw;
+                }
+                for task in 1..=3 {
+                    output += &format!("task {task}: {percent:>3}%\r\n");
+                }
+            }
+            eng.process(output.as_bytes());
+            let wanted = "task 1: 100%\ntask 2: 100%\ntask 3: 100%";
+            assert_eq!(stored(&mut eng), wanted, "{redraw:?}");
+        }
     }
 
     // GNU screen runs its shells in the alternate screen.
