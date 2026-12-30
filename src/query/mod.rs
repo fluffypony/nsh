@@ -321,6 +321,7 @@ struct QueryLoopState {
     empty_replies: u32,
     failures_in_a_row: u32,
     cut_replies: u32,
+    refused_replies: u32,
 }
 
 impl QueryLoopState {
@@ -339,6 +340,7 @@ impl QueryLoopState {
             empty_replies: 0,
             failures_in_a_row: 0,
             cut_replies: 0,
+            refused_replies: 0,
         }
     }
 }
@@ -849,6 +851,29 @@ fn tool_call_from_text(text: &str, tool_defs: &[tools::ToolDefinition]) -> Optio
     })
 }
 
+/// A command without `pending` goes to the prompt, which has room for one, and ends the query.
+/// Another command after it, or a question beside it, would get lost.
+fn loses_a_call(reply: &Message) -> bool {
+    let calls: Vec<_> = reply
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { name, input, .. } => Some((name.as_str(), input)),
+            _ => None,
+        })
+        .collect();
+    let last = calls
+        .iter()
+        .position(|(name, input)| *name == "command" && input["pending"] != true);
+    last.is_some_and(|last| {
+        let command = &calls[last].1["command"];
+        calls.iter().any(|(name, _)| *name == "ask_user")
+            || calls[last..]
+                .iter()
+                .any(|(name, input)| *name == "command" && input["command"] != *command)
+    })
+}
+
 async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<()> {
     let config = session.config;
     let db = session.db;
@@ -954,8 +979,34 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         loop_state.empty_replies = 0;
         messages.push(response.clone());
 
+        if loses_a_call(&response) {
+            let note = "None of the calls in this reply ran. A command without pending=true goes to \
+                the prompt and ends the query, so it must be the last command of the reply, without \
+                a question beside it. Send the commands before it with pending=true, and ask \
+                questions in an earlier reply.";
+            let mut tool_results = ToolResults::new(&response, &public_tool_ctx);
+            for block in &response.content {
+                if let ContentBlock::ToolUse { id, name, .. } = block {
+                    push_wrapped_tool_result(&mut tool_results, id.clone(), name, note, true, boundary);
+                }
+            }
+            messages.push(Message {
+                role: Role::Tool,
+                content: tool_results.blocks,
+            });
+            loop_state.refused_replies += 1;
+            anyhow::ensure!(
+                loop_state.refused_replies < 3,
+                "the model sent three replies in a row with several commands for the prompt, \
+                 or with a question beside one"
+            );
+            continue;
+        }
+        loop_state.refused_replies = 0;
+
         // ── Classify tool calls ────────────────────────
         let mut has_terminal_tool = false;
+        let mut prompt_is_taken = false;
         let mut tool_results = ToolResults::new(&response, &public_tool_ctx);
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
@@ -1024,6 +1075,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 loop_state.repeat_guard.reset();
 
                 match name.as_str() {
+                    // A step that the user did not let run waits there
+                    "command" if prompt_is_taken => tool_results.log(id, true),
                     "command" => match tools::command::invoke(input, &public_tool_ctx) {
                         Err(e) => {
                             let err_msg = format!("Command tool error: {e}");
@@ -1040,6 +1093,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         }
                         Ok(tools::ToolInvocationResult::Terminal) => {
                             has_terminal_tool = true;
+                            prompt_is_taken = !opts.json_output;
                             tool_results.log(id, false);
                         }
                         Ok(result) => {
@@ -2843,6 +2897,64 @@ mod query_loop_tests {
                 check_history(request);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_would_lose_a_command_or_a_question_goes_back_to_the_model() {
+        let step = ("command", r#"{"command":"echo step","explanation":"x","pending":true}"#);
+        let last = ("command", r#"{"command":"echo last","explanation":"x"}"#);
+        let other = ("command", r#"{"command":"echo other","explanation":"x"}"#);
+        let question = ("ask_user", r#"{"question":"echo which?"}"#);
+        let done = reply("", &[("done", r#"{"result":"ok"}"#)], "tool_calls");
+        for calls in [[last, other], [last, step], [question, last], [last, question]] {
+            let db = test_db();
+            crate::json_display::TEST_STDERR.take();
+            let replies = vec![reply("", &calls, "tool_calls"), done.clone()];
+            let (result, requests) = run_script(&db, replies).await;
+            result.unwrap();
+            assert_eq!(requests.len(), 2);
+            check_history(&requests[1]);
+            assert!(requests[1]["messages"].to_string().contains("None of the calls"));
+            let shown = crate::json_display::TEST_STDERR.take();
+            assert!(!shown.contains("echo"), "{shown}");
+            let stored = db.get_conversations("s1", 10).unwrap();
+            assert!(stored.iter().all(|c| c.response_type == "chat"), "{calls:?}");
+        }
+
+        let stubborn = reply("", &[last, other], "tool_calls");
+        let (result, requests) = run_script(&test_db(), vec![stubborn]).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("several commands"), "{message}");
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_step_that_waits_on_the_prompt_stays_there() {
+        let _home = crate::test_support::temp_home();
+        let last = ("command", r#"{"command":"echo last","explanation":"x"}"#);
+        // The first one needs a yes, which it does not get here
+        for (step, on_prompt) in [("rm -f /nope/none", "rm -f"), ("echo step", "echo last")] {
+            let step = json!({"command": step, "explanation": "x", "pending": true}).to_string();
+            let calls = [("command", step.as_str()), last];
+            let replies = vec![reply("", &calls, "tool_calls")];
+            let (result, requests) = run_script(&test_db(), replies).await;
+            result.unwrap();
+            assert_eq!(requests.len(), 1);
+            let file = Config::nsh_dir().join("pending_s1.json");
+            let file = std::fs::read_to_string(file).unwrap();
+            assert!(file.contains(on_prompt), "{file}");
+        }
+
+        // Some models send a call twice, and then nothing gets lost
+        crate::json_display::TEST_STDERR.take();
+        let twice = vec![reply("", &[last, last], "tool_calls")];
+        let (result, requests) = run_script(&test_db(), twice).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        let shown = crate::json_display::TEST_STDERR.take();
+        assert_eq!(shown.matches("$ echo last").count(), 1, "{shown}");
     }
 
     #[tokio::test]
