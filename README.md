@@ -49,7 +49,7 @@ In bash, put the marks in quotes (`'!!'`), because bash replaces a bare `!!` wit
 
 nsh writes suggested commands to your shell's editing buffer. You see the command at your prompt, can edit it, then press Enter to run it - or Ctrl-C to cancel. In bash, the suggestion is also the newest entry in your history, so the up arrow brings it back.
 
-Two alternative modes are available via configuration: `confirm` (approve/reject without editing) and `autorun` (execute immediately for safe commands).
+Two alternative modes are available via configuration: `confirm` (approve/reject without editing) and `autorun` (execute immediately for safe commands). In `nsh chat` and in shells without the hooks, a command that you approve runs at once, in `sh`.
 
 ### Context awareness
 
@@ -346,7 +346,8 @@ nsh cli-proxy check-updates # trigger an immediate update check
 - **Auto-configure wizard** - nsh can detect API keys and configure itself to use one of them with `nsh autoconfigure`. The provider and execution mode can be selected with `nsh autoconfigure --interactive`; if the sidecar is available, this can also authenticate with a subscription. The wizard will detect API keys from your environment, shell startup files (such as `~/.zshrc`), provider key files, the macOS Keychain and password managers (1Password (`op`) and `pass`). It will preserve your existing configuration (except for model names, if switching provider) and store the previous file as `config.toml.bak`. If you select a key from a password manager, it will be stored in plain text in `config.toml`. If you prefer, you can manually configure `api_key_cmd`.
 - **Shell history import** - automatically imports existing bash, zsh, and fish history on first run
 - **Cost tracking** - token usage by model and cost (where reported by the provider, e.g., OpenRouter) can be viewed with `nsh cost`. It leaves out the requests that the `web_search` and `github` tools make, and those for memory and command summaries
-- **JSON output mode** - `nsh query --json` will emit a stream of JSON events on stdout, one per line, terminated by a `done` event. If an error occurs, an `error` event will be emitted and the exit code will be 1
+- **JSON output mode** - `nsh query --json` will emit a stream of JSON events on stdout, one per line, terminated by a `done` event. If an error occurs, an `error` event will be emitted and the exit code will be 1. In this mode nsh never asks a question or writes to your prompt
+- **Piped text** - `make 2>&1 | nsh query why did this fail` sends the text with the question (of a text over 32,000 characters, the first 8,000 and last 24,000). Scripts that pipe nothing should add `< /dev/null`, because nsh waits for the end of stdin
 - **Conversation export** - `nsh export` in markdown or JSON format
 - **Self-update** - `nsh update` downloads and verifies new releases via DNS TXT records and SHA256
 - **Shell completions** - `nsh completions zsh|bash|fish` generates completion scripts
@@ -354,14 +355,14 @@ nsh cli-proxy check-updates # trigger an immediate update check
 - **Custom instructions** - per-project via `.nsh/instructions.md` (and many other conventions like `CLAUDE.md`, `AGENTS.md`, etc.), or globally via `context.custom_instructions` in config.toml
 - **Hot-reloading config** - changes to `config.toml` take effect on the next query. If `[remote] enabled` is modified manually, `nsh restart` should be run. The scrollback limits apply to new terminals. If the file has a mistake, nsh names the line and stops until you correct it
 - **Session labels** - `nsh session label "my project work"` to tag sessions
-- **Redact next** - `nsh redact-next` skips capturing the next command's output
+- **Redact next** - `nsh redact-next` keeps the output of the next command out of nsh. The command itself is still recorded
 
 ---
 
 ## Requirements
 
 - **Rust 1.89+** (edition 2024) - for building from source
-- **macOS or Linux, or Windows through WSL** (FreeBSD builds from source, but is untested)
+- **macOS, Linux, or FreeBSD 14+ (x64)**, or Windows through WSL
 - **zsh, bash, fish, or PowerShell**
 - At least one LLM provider API key (OpenRouter is the default), or a local Ollama server
 - **glibc 2.17 or later** (2.27 on RISC-V) for the prebuilt Linux programs
@@ -370,7 +371,7 @@ nsh cli-proxy check-updates # trigger an immediate update check
 
 ## Installation
 
-### Option 1: Installer (macOS, Linux, WSL)
+### Option 1: Installer (macOS, Linux, FreeBSD, WSL)
 
 ```bash
 curl -fsSL https://nsh.tools/install.sh | bash
@@ -545,7 +546,7 @@ In PowerShell, put the line at the end of your profile, because a tool that sets
 | `nsh provider list-local` | List local Ollama models |
 | `nsh autoconfigure [--interactive]` | Find API keys for OpenRouter, Anthropic, OpenAI, or Gemini and configure nsh |
 | `nsh update` | Download and verify latest release |
-| `nsh redact-next` | Skip capture for the next command |
+| `nsh redact-next` | Keep the output of the next command out of nsh |
 | `nsh completions <shell>` | Generate shell completion script |
 | `nsh restart` | Restart the nsh daemon |
 
@@ -713,7 +714,7 @@ thinking_indicator = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 enabled = true
 replacement = "[REDACTED]"
 disable_builtin = false
-patterns = []  # additional custom regex patterns (built-in patterns are always active unless disable_builtin = true)
+patterns = []  # additional custom regex patterns in Rust syntax (built-in patterns are always active unless disable_builtin = true)
 
 [db]
 busy_timeout_ms = 5000
@@ -864,7 +865,7 @@ scripts/release-builds.sh --targets x86_64-apple-darwin,aarch64-apple-darwin
 scripts/release-builds.sh --backend zigbuild
 ```
 
-Supported targets: macOS (x64/arm64) and Linux (x64/arm64/i686/riscv64).
+Supported targets: macOS (x64/arm64), Linux (x64/arm64/i686/riscv64), and FreeBSD (x64).
 
 ### Release publishing
 
@@ -875,7 +876,7 @@ cargo make sync-site-install
 # or: cargo make sync-site-install-watch
 ```
 
-2. Set the new `version` in `Cargo.toml`, then build release artifacts:
+2. Set the new `version` in `Cargo.toml` and `proto/Cargo.toml`, run `cargo update --workspace` to update `Cargo.lock`, commit, then build release artifacts:
 
 ```bash
 # Builds per-target archives containing both binaries:
@@ -884,7 +885,7 @@ cargo make sync-site-install
 scripts/release-builds.sh
 ```
 
-3. Create a GitHub release and upload `dist/*` artifacts:
+3. Create a GitHub release and upload `dist/*` artifacts. The tag has to start with `v`, and the installer needs the `.sha256` files:
 
 ```bash
 gh release create v1.0.0 dist/nsh-*.tar.gz dist/nsh-*.tar.gz.sha256 \
