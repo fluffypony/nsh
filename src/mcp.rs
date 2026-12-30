@@ -306,6 +306,46 @@ pub async fn call_http_tool(
     server.call_tool(tool, arguments).await
 }
 
+/// Removes the nulls that stand for an argument the model left out. Models with strict schemas
+/// must send every argument, but many servers reject a null for an optional one.
+fn drop_nulls(value: &mut serde_json::Value, schema: &serde_json::Value) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            drop_nulls(item, &schema["items"]);
+        }
+    } else if let Some(object) = value.as_object_mut() {
+        object.retain(|name, value| {
+            let property = &schema["properties"][name];
+            drop_nulls(value, property);
+            let required = schema["required"]
+                .as_array()
+                .is_some_and(|r| r.contains(&json!(name)));
+            !value.is_null() || required || !forbids_null(property)
+        });
+    }
+}
+
+/// False also for a schema that does not say which values it takes.
+fn forbids_null(schema: &serde_json::Value) -> bool {
+    if schema["nullable"] == true {
+        return false;
+    }
+    match &schema["type"] {
+        serde_json::Value::String(name) => name != "null",
+        serde_json::Value::Array(names) => !names.contains(&json!("null")),
+        _ => {
+            let options = schema["anyOf"].as_array().or(schema["oneOf"].as_array());
+            options.is_some_and(|o| o.iter().all(forbids_null))
+                || schema["enum"]
+                    .as_array()
+                    .is_some_and(|v| !v.contains(&json!(null)))
+                // Servers use these for objects and lists of values, which do not take null.
+                || schema["$ref"].is_string()
+                || schema["allOf"].is_array()
+        }
+    }
+}
+
 async fn read_stdio_response(
     stdout: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: u64,
@@ -575,7 +615,7 @@ impl McpClient {
     pub async fn call_tool(
         &mut self,
         prefixed_name: &str,
-        input: serde_json::Value,
+        mut input: serde_json::Value,
     ) -> anyhow::Result<String> {
         let (server_name, tool_name) = self
             .parse_tool_name(prefixed_name)
@@ -589,6 +629,9 @@ impl McpClient {
             .get_mut(&server_name)
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name}' not found"))?;
 
+        if let Some(tool) = server.tools.iter().find(|t| t.name == tool_name) {
+            drop_nulls(&mut input, &tool.input_schema);
+        }
         server.call_tool(&tool_name, input).await
     }
 
@@ -722,6 +765,46 @@ mod tests {
         assert_eq!(
             received_calls(&server).await,
             [json!({"name": "list_zones", "arguments": {}})]
+        );
+    }
+
+    #[tokio::test]
+    async fn nulls_for_optional_arguments_do_not_reach_the_server() {
+        let schema = json!({"type": "object", "required": ["name", "parent"], "properties": {
+            "name": {"type": "string"},
+            "parent": {"type": "string"},
+            "limit": {"type": "integer"},
+            "order": {"enum": ["asc", "desc"]},
+            "owner": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "color": {"$ref": "#/$defs/color", "default": "red"},
+            "shade": {"allOf": [{"$ref": "#/$defs/color"}], "default": "red"},
+            "filter": {"type": "object", "properties": {"tag": {"type": "string"}}},
+            "rows": {"type": "array", "items":
+                {"type": "object", "properties": {"size": {"type": "number"}}}},
+            "note": {"type": ["string", "null"]},
+            "since": {"anyOf": [{"$ref": "#/$defs/date"}, {"type": "null"}]},
+            "until": {"type": "string", "nullable": true},
+            "extra": {"description": "anything"},
+        }});
+        let server = mock_server(text_reply("ok")).await;
+        let list = json!({"tools": [{"name": "find", "inputSchema": schema}]});
+        let mut client = start_client(&server, list, "").await;
+
+        let arguments = json!({
+            "name": "a", "parent": null, "limit": null, "order": null, "owner": null,
+            "color": null, "shade": null,
+            "filter": {"tag": null}, "rows": [{"size": null}, {"size": 2}],
+            "note": null, "since": null, "until": null, "extra": null, "unknown": null,
+        });
+        client.call_tool("mcp_srv_find", arguments).await.unwrap();
+
+        let expected = json!({
+            "name": "a", "parent": null, "filter": {}, "rows": [{}, {"size": 2}],
+            "note": null, "since": null, "until": null, "extra": null, "unknown": null,
+        });
+        assert_eq!(
+            received_calls(&server).await,
+            [json!({"name": "find", "arguments": expected})]
         );
     }
 
