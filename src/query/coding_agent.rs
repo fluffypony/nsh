@@ -1509,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn test_bash_does_not_wait_for_a_background_process() {
         let dir = tempfile::tempdir().unwrap();
-        let input = json!({"command": "env sleep 8 & echo $!"});
+        let input = json!({"command": "tail -f /dev/null & echo $!"});
         let start = std::time::Instant::now();
 
         let output = execute_bash(&input, &Config::default(), &Arc::default(), dir.path())
