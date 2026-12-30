@@ -30,8 +30,16 @@ struct JsonRpcNotification {
 #[derive(Deserialize)]
 struct JsonRpcResponse {
     id: Option<u64>,
+    method: Option<String>,
     result: Option<serde_json::Value>,
     error: Option<JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    /// A server can send requests of its own before the reply, and their ids can equal ours.
+    fn answers(&self, id: u64) -> bool {
+        self.id == Some(id) && self.method.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -186,7 +194,7 @@ impl McpServer {
                                         continue;
                                     }
                                     if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(data)
-                                        && resp.id.is_some()
+                                        && resp.answers(id)
                                     {
                                         if let Some(err) = resp.error {
                                             anyhow::bail!(
@@ -361,7 +369,7 @@ async fn read_stdio_response(
             continue;
         }
         if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed)
-            && resp.id == Some(expected_id)
+            && resp.answers(expected_id)
         {
             return Ok(resp);
         }
@@ -806,6 +814,56 @@ mod tests {
             received_calls(&server).await,
             [json!({"name": "find", "arguments": expected})]
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_from_an_http_server_is_not_the_reply() {
+        let result = json!({"content": [{"type": "text", "text": "the reply"}]});
+        let events: String = [
+            json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": result}),
+        ]
+        .iter()
+        .map(|message| format!("event: message\ndata: {message}\n\n"))
+        .collect();
+        let reply = wiremock::ResponseTemplate::new(200).set_body_raw(events, "text/event-stream");
+        let server = mock_server(reply).await;
+
+        let text = call_http_tool(&server.uri(), Duration::from_secs(5), "lookup", json!({})).await;
+
+        assert_eq!(text.unwrap(), "the reply");
+    }
+
+    /// A client of the stdio server that `script` implements.
+    #[cfg(unix)]
+    async fn start_stdio_client(script: &str) -> McpClient {
+        let config = json!({"servers": {"srv":
+            {"command": "/bin/sh", "args": ["-c", script], "timeout_seconds": 1}}});
+        let mut client = McpClient::new();
+        client
+            .start_servers(&serde_json::from_value(config).unwrap())
+            .await;
+        client
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_from_a_stdio_server_is_not_the_reply() {
+        let client = start_stdio_client(
+            r#"
+            read request
+            echo '{"jsonrpc": "2.0", "id": 1, "method": "ping"}'
+            echo '{"jsonrpc": "2.0", "id": 1, "result": {}}'
+            read notification
+            read request
+            echo '{"jsonrpc": "2.0", "id": 2, "method": "ping"}'
+            echo '{"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "zones"}]}}'
+            "#,
+        )
+        .await;
+
+        assert_eq!(tool_names(&client), ["mcp_srv_zones"]);
     }
 
     #[tokio::test]
