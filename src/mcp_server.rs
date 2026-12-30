@@ -212,7 +212,7 @@ fn execute_run_command(
     // Another program asks, so the user's own setting for nsh does not count.
     let mut config = config.clone();
     config.tools.sensitive_file_access = SensitiveFileAccess::Block;
-    crate::tools::run_command::execute_outcome(cmd, &config)
+    crate::tools::run_command::execute_outcome(cmd, &config, false)
 }
 
 // ── Server Main Loop ───────────────────────────────────────────────
@@ -375,6 +375,23 @@ mod tests {
         let result = execute_tool(name, &arguments, config, db);
         let text = result["content"][0]["text"].as_str().unwrap().to_string();
         (text, result["isError"] == true)
+    }
+
+    #[test]
+    fn a_command_outside_the_allowlist_is_denied_without_a_question() {
+        let mut config = Config::default();
+        config.tools.run_command_allowlist = vec!["echo".into()];
+
+        let (text, is_error) = call(
+            "run_command",
+            json!({"command": "ls /"}),
+            &config,
+            &test_db(),
+        );
+
+        assert!(is_error, "{text}");
+        assert!(text.starts_with("DENIED"), "{text}");
+        assert!(text.contains("run_command_allowlist"), "{text}");
     }
 
     #[test]

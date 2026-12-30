@@ -1736,7 +1736,7 @@ fn execute_sync_tool_outcome(
         "glob" => tools::glob::execute_outcome_with_access(input, sfa_read),
         "run_command" => {
             let cmd = input["command"].as_str().unwrap_or("");
-            tools::run_command::execute_outcome(cmd, config)
+            tools::run_command::execute_outcome(cmd, config, true)
         }
         "man_page" => {
             let cmd = input["command"].as_str().unwrap_or("");

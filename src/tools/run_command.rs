@@ -42,7 +42,13 @@ fn must_ask(cmd: &str, config: &Config) -> bool {
         || sensitive_access(cmd, config) == Some(SensitiveFileAccess::Ask)
 }
 
-pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocationOutcome> {
+/// `can_ask` is false in the MCP server. Its terminal belongs to the client, so a question would
+/// stop the server and take the next line typed there as the answer.
+pub fn execute_outcome(
+    cmd: &str,
+    config: &Config,
+    can_ask: bool,
+) -> anyhow::Result<ToolInvocationOutcome> {
     #[cfg(not(windows))]
     let mut parsed_argv = {
         let trimmed = cmd.trim();
@@ -67,6 +73,11 @@ pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocat
     }
 
     if must_ask(cmd, config) {
+        if !can_ask {
+            return Ok(ToolInvocationOutcome::failure(
+                "DENIED: only commands in tools.run_command_allowlist in config.toml run here. Nobody can be asked to approve this one.",
+            ));
+        }
         // Assess risk and prompt the user for approval when not allowlisted
         let (risk, reason) = crate::security::assess_command(cmd);
         match risk {
@@ -186,6 +197,13 @@ pub fn execute_outcome(cmd: &str, config: &Config) -> anyhow::Result<ToolInvocat
                 Some(status) => break status,
                 None => {
                     if start.elapsed().as_secs() >= timeout_secs {
+                        if !can_ask {
+                            let _ = pumped.child.kill();
+                            let _ = pumped.child.wait();
+                            return Ok(ToolInvocationOutcome::failure(format!(
+                                "Command timed out after {timeout_secs}s and was stopped."
+                            )));
+                        }
                         eprint!(
                             "\x1b[1;33mCommand running > {}s. Continue waiting? [Y/n]\x1b[0m ",
                             timeout_secs
@@ -240,7 +258,7 @@ mod tests {
     }
 
     fn execute_content(cmd: &str, config: &Config) -> String {
-        execute_outcome(cmd, config).unwrap().into_content()
+        execute_outcome(cmd, config, true).unwrap().into_content()
     }
 
     #[test]
