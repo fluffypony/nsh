@@ -4,7 +4,11 @@
 # Auto-wrap once so init and daemon share the same session identity.
 if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" ]] && [[ $- == *i* ]] && [[ -t 0 && -t 1 ]]; then
     export NSH_WRAP_SESSION_ID="${NSH_WRAP_SESSION_ID:-__SESSION_ID__}"
-    exec nsh wrap
+    # Wrap this shell, not $SHELL. In a login shell $BASH can be the account's shell instead.
+    for _nsh_shell in "$BASH" "${SHELL:-}" "$(type -P bash)"; do
+        [[ "${_nsh_shell##*/}" == *bash* ]] && break
+    done
+    exec nsh wrap ${_nsh_shell:+--shell "$_nsh_shell"}
     return 0
 fi
 

@@ -12,7 +12,8 @@ if not set -q NSH_PTY_ACTIVE; and not set -q NSH_NO_WRAP; and status is-interact
         if not set -q NSH_WRAP_SESSION_ID
             set -gx NSH_WRAP_SESSION_ID "__SESSION_ID__"
         end
-        exec nsh wrap <&1
+        # Wrap this shell, not $SHELL
+        exec nsh wrap --shell (status fish-path) <&1
     end
 end
 

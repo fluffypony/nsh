@@ -7,7 +7,8 @@ if (-not $IsWindows -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WRAP) {
     if (-not $env:NSH_WRAP_SESSION_ID) {
         $env:NSH_WRAP_SESSION_ID = "__SESSION_ID__"
     }
-    & nsh wrap
+    # Wrap this shell, not $SHELL
+    & nsh wrap --shell (Get-Process -Id $PID).Path
     return
 }
 

@@ -4,7 +4,11 @@
 # Auto-wrap once so init and daemon share the same session identity.
 if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" && -o interactive && -t 0 && -t 1 ]]; then
     export NSH_WRAP_SESSION_ID="${NSH_WRAP_SESSION_ID:-__SESSION_ID__}"
-    exec nsh wrap
+    # Wrap this shell, not $SHELL. A login shell is called "-zsh": there $SHELL is the best guess.
+    _nsh_shell="$ZSH_ARGZERO"
+    [[ "$_nsh_shell" == -* ]] && _nsh_shell="$SHELL"
+    [[ "$_nsh_shell" == /* && "${_nsh_shell:t}" == *zsh* ]] || _nsh_shell="${commands[zsh]}"
+    exec nsh wrap ${_nsh_shell:+--shell} $_nsh_shell
     return 0
 fi
 

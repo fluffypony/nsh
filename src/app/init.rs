@@ -116,7 +116,7 @@ mod tests {
     fn test_fish_wrap_does_not_depend_on_stdin() {
         let script = generate_init_script("fish");
         assert!(!script.contains("test -t 0"));
-        assert!(script.contains("exec nsh wrap <&1"));
+        assert!(script.contains("exec nsh wrap --shell (status fish-path) <&1"));
     }
 
     #[test]

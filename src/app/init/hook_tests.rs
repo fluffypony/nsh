@@ -322,6 +322,32 @@ impl Drop for Shell {
 }
 
 #[test]
+fn every_shell_wraps_itself() {
+    for name in ["bash", "zsh", "fish", "pwsh"] {
+        for program in installed(name) {
+            let (home, mut command) = prepare(&program, "", "");
+            command.env_remove("NSH_NO_WRAP").env("SHELL", "/bin/sh");
+            let mut shell = Shell::spawn((home, command));
+            shell.wait("wrapper", |shell| !shell.called("wrap").is_empty());
+            let wrap = shell.calls().into_iter().find(|call| call[0] == "wrap");
+            let [_, option, path] = &wrap.unwrap()[..] else {
+                panic!("{name}: no shell for nsh wrap");
+            };
+            assert_eq!(option, "--shell");
+            if name == "pwsh" {
+                // The pwsh of Homebrew is a script that starts the real one
+                assert!(path.starts_with('/') && path.ends_with("/pwsh"), "{path}");
+            } else {
+                assert_eq!(
+                    Path::new(path).canonicalize().ok(),
+                    program.canonicalize().ok()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
