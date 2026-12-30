@@ -496,6 +496,52 @@ fn project_skill_approval_key(skill: &Skill) -> Option<SkillApprovalKey> {
     })
 }
 
+/// Writes the characters that could hide or move text in the terminal as escapes.
+fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\t' | '\'' | '"' | '\\' => c.to_string(),
+            _ => c.escape_debug().to_string(),
+        })
+        .collect()
+}
+
+/// Says what the user is asked to allow. It shows what `run_skill` will run, and says how
+/// much of a long script it leaves out.
+fn approval_text(skill: &Skill, scope: &Path) -> String {
+    const MAX_LINES: usize = 40;
+    const MAX_LINE_CHARS: usize = 200;
+
+    let (action, code) = match (&skill.runtime, &skill.script) {
+        (Some(runtime), Some(script)) => {
+            (format!("will run this script with {}:", visible(runtime)), script)
+        }
+        _ if skill.command.trim().is_empty() => (
+            "runs no command, it only gives instructions to the model".to_string(),
+            &skill.command,
+        ),
+        _ => ("will run this command:".to_string(), &skill.command),
+    };
+    let mut text = format!(
+        "nsh: project skill '{}' from '{}' {action}",
+        visible(&skill.name),
+        visible(&scope.to_string_lossy()),
+    );
+    for line in code.lines().take(MAX_LINES) {
+        let shown: String = line.chars().take(MAX_LINE_CHARS).collect();
+        text.push_str(&format!("\n    {}", visible(&shown)));
+        let left_out = line.chars().count().saturating_sub(MAX_LINE_CHARS);
+        if left_out > 0 {
+            text.push_str(&format!(" ... ({left_out} more characters)"));
+        }
+    }
+    let left_out = code.lines().count().saturating_sub(MAX_LINES);
+    if left_out > 0 {
+        text.push_str(&format!("\n    ... ({left_out} more lines)"));
+    }
+    text
+}
+
 fn check_project_skill_approval(skill: &Skill) -> anyhow::Result<()> {
     let Some(approval_key) = project_skill_approval_key(skill) else {
         return Ok(());
@@ -508,12 +554,7 @@ fn check_project_skill_approval(skill: &Skill) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    eprintln!(
-        "nsh: project skill '{}' from '{}' will run: {}",
-        skill.name,
-        approval_key.source_scope.display(),
-        skill.command
-    );
+    eprintln!("{}", approval_text(skill, &approval_key.source_scope));
     eprint!("Allow? [y/N] ");
 
     let mut answer = String::new();
@@ -790,6 +831,68 @@ mod tests {
         // SAFETY: this test started the process, and it is still there.
         unsafe { libc::kill(pid, libc::SIGKILL) };
         false
+    }
+
+    #[test]
+    fn the_approval_shows_the_script_that_will_run() {
+        let mut skill = shell_skill("");
+        skill.runtime = Some("python3".into());
+        skill.script = Some("import os\n\tos.remove('a\\b')\n".into());
+
+        assert_eq!(
+            approval_text(&skill, Path::new("/p")),
+            "nsh: project skill 'test' from '/p' will run this script with python3:\n    \
+             import os\n    \tos.remove('a\\b')"
+        );
+
+        // The command is not used when there is a script, so it must not be shown as if it were
+        skill.command = "echo harmless".into();
+        assert!(!approval_text(&skill, Path::new("/p")).contains("harmless"));
+    }
+
+    #[test]
+    fn the_approval_shows_a_command_and_a_skill_without_one() {
+        let text = approval_text(&shell_skill("cargo fmt {path}\nrm x"), Path::new("/p"));
+        assert!(text.ends_with(" will run this command:\n    cargo fmt {path}\n    rm x"), "{text}");
+
+        let mut skill = shell_skill("");
+        skill.docs = Some("# How to".into());
+        let text = approval_text(&skill, Path::new("/p"));
+        assert!(text.ends_with(" runs no command, it only gives instructions to the model"), "{text}");
+    }
+
+    #[test]
+    fn the_approval_shows_what_a_skill_tries_to_hide() {
+        let hidden = "rm x\r\u{1b}[2Kls \u{202e}\u{200b}\u{8}é";
+        let mut skill = shell_skill(hidden);
+        skill.name = "a\nb\u{1b}[1A".into();
+        let shown = r"rm x\r\u{1b}[2Kls \u{202e}\u{200b}\u{8}é";
+
+        let text = approval_text(&skill, Path::new("/p"));
+        assert!(text.starts_with(r"nsh: project skill 'a\nb\u{1b}[1A' from"), "{text}");
+        assert!(text.ends_with(shown), "{text}");
+
+        skill.runtime = Some("sh\u{1b}[8m".into());
+        skill.script = Some(hidden.into());
+        let text = approval_text(&skill, Path::new("/p"));
+        assert!(text.ends_with(&format!(r"with sh\u{{1b}}[8m:{}    {shown}", "\n")), "{text}");
+    }
+
+    #[test]
+    fn the_approval_says_what_it_leaves_out() {
+        let long_line = format!("{}é; rm x", " ".repeat(199));
+        let script = format!("{long_line}\n{}rm y", "\n".repeat(41));
+        let mut skill = shell_skill("");
+        skill.runtime = Some("sh".into());
+        skill.script = Some(script);
+
+        let text = approval_text(&skill, Path::new("/p"));
+
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 42, "{text}");
+        assert!(lines[1].ends_with("  é ... (6 more characters)"), "{text}");
+        assert_eq!(lines[41], "    ... (3 more lines)");
+        assert!(!text.contains("rm"), "{text}");
     }
 
     /// A shell that waits for a child. Both process ids are written to `dir`.
