@@ -337,6 +337,10 @@ fn cleanup_session_artifacts(session_id: &str, _info: &SessionInfo) {
     // Let it be naturally overwritten by the next active session on that TTY.
 }
 
+fn restart_marker_path() -> std::path::PathBuf {
+    crate::config::Config::nsh_dir().join("nshd_restart_pending")
+}
+
 fn apply_restart_cooldown(restart_marker: &std::path::Path) {
     if let Ok(content) = std::fs::read_to_string(restart_marker) {
         if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(content.trim()) {
@@ -744,8 +748,8 @@ fn run_global_accept_loop(
                         break;
                     }
                 }
-                let restart_marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
-                if restart_marker.exists() {
+                // Deleting the marker makes it ask for one restart, not for one after another.
+                if std::fs::remove_file(restart_marker_path()).is_ok() {
                     log_daemon("server.lifecycle", "restart marker detected, shutting down");
                     restart_pending.store(true, Ordering::Relaxed);
                     notify_sessions_about_hook_restart(&active_sessions);
@@ -831,6 +835,9 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Some(lock_file) => lock_file,
         None => return Ok(()),
     };
+    // This start is the restart that the marker asks for. Older versions of
+    // `nsh update` always leave one behind.
+    let _ = std::fs::remove_file(restart_marker_path());
     detach_global_daemon();
 
     let pid_path = write_global_pid_file()?;
@@ -1157,7 +1164,7 @@ fn try_execute_write(
     match request {
         DaemonRequest::Restart => {
             // Handled in accept loop via marker file; acknowledge
-            let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
+            let marker = restart_marker_path();
             std::fs::write(&marker, "").with_context(|| {
                 format!("failed to write restart marker at {}", marker.display())
             })?;
@@ -2449,6 +2456,73 @@ mod tests_lifecycle {
         }
     }
 
+    /// Asks the daemon of the current HOME, without the patience of the real client.
+    fn ask_daemon(request: &DaemonRequest) -> Option<DaemonResponse> {
+        let mut stream =
+            UnixStream::connect(crate::daemon::global_daemon_socket_path()).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        nsh_proto::sync_framing::write_message(&mut stream, request).ok()?;
+        nsh_proto::sync_framing::read_message(&mut stream).ok()
+    }
+
+    const RUN_DAEMON: &str = "NSH_TEST_RUN_DAEMON";
+
+    /// The real daemon in a child process: this test binary, told to run only
+    /// `daemon_process`. It uses the HOME of the current test.
+    struct DaemonProcess(std::process::Child);
+
+    impl DaemonProcess {
+        /// `model_port` is the port of a model server on this machine.
+        fn start(model_port: u16) -> Self {
+            std::fs::write(
+                crate::config::Config::path(),
+                format!(
+                    "[provider]\ndefault = \"ollama\"\nmodel = \"m\"\n\
+                     [provider.ollama]\nbase_url = \"http://127.0.0.1:{model_port}/v1\"\n"
+                ),
+            )
+            .expect("write config");
+            let (_, module) = module_path!().split_once("::").expect("module path");
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", &format!("{module}::daemon_process")])
+                .env(RUN_DAEMON, "1")
+                .env("NSH_DEBUG_LLM_IO", "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start daemon process");
+            let daemon = Self(child);
+            assert!(
+                wait_until(Duration::from_secs(20), || {
+                    ask_daemon(&DaemonRequest::Status).is_some()
+                }),
+                "the daemon did not start"
+            );
+            daemon
+        }
+
+        fn log() -> String {
+            let path = crate::config::Config::nsh_dir().join("debug/daemon.log");
+            std::fs::read_to_string(path).unwrap_or_default()
+        }
+    }
+
+    impl Drop for DaemonProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Not a test on its own: `DaemonProcess` runs it in a child process.
+    #[test]
+    fn daemon_process() {
+        if std::env::var_os(RUN_DAEMON).is_some() {
+            run_global_daemon().expect("daemon");
+        }
+    }
+
     #[test]
     #[serial]
     fn restart_goes_ahead_although_a_connection_stays_open() {
@@ -2469,6 +2543,35 @@ mod tests_lifecycle {
             running.restart_pending.load(Ordering::Relaxed),
             "the daemon forgot that it has to start again"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn restart_marker_is_used_up_by_the_restart_it_asks_for() {
+        let _home = temp_home();
+        let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
+        std::fs::write(&marker, "").unwrap();
+
+        let running = start_accept_loop(Duration::from_secs(3));
+
+        assert!(running.ended.recv_timeout(Duration::from_secs(10)).is_ok());
+        assert!(running.restart_pending.load(Ordering::Relaxed));
+        assert!(!marker.exists(), "the next daemon would restart again");
+    }
+
+    #[test]
+    #[serial]
+    fn restart_marker_from_before_the_start_is_deleted() {
+        let _home = temp_home();
+        let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
+        std::fs::write(&marker, "").unwrap();
+
+        let _daemon = DaemonProcess::start(1);
+        // Long enough for the accept loop to look for the marker.
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert!(!marker.exists());
+        assert!(!DaemonProcess::log().contains("restart marker detected"));
     }
 }
 
