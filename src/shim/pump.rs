@@ -485,6 +485,10 @@ impl CaptureEngine {
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
         let (rows, cols) = usable_size(rows, cols);
+        // The last read can end in the middle of a sequence or a character, and what follows
+        // here would break it off. So another parser has the screen in the meantime
+        let mut receiver = std::mem::take(&mut self.parser);
+        std::mem::swap(self.parser.screen_mut(), receiver.screen_mut());
         let alternate = self.parser.screen().alternate_screen();
         self.parser.process(b"\x1b[?47h");
         self.erase_cut_characters(cols);
@@ -511,6 +515,8 @@ impl CaptureEngine {
         if alternate {
             self.parser.process(b"\x1b[?47h");
         }
+        std::mem::swap(self.parser.screen_mut(), receiver.screen_mut());
+        self.parser = receiver;
     }
 
     /// Erases the wide characters that a narrower screen would cut in half: vt100 panics
@@ -1835,6 +1841,21 @@ mod tests {
                 eng.process(numbered(6..=40).as_bytes());
                 let wanted = expected(&(numbered(1..=5) + &long + &numbered(6..=40)));
                 assert_eq!(stored(&mut eng), wanted, "{rows}x{cols} {alternate}");
+            }
+        }
+    }
+
+    // A read can end anywhere, and the window can change its size before the next one.
+    #[test]
+    fn a_resize_does_not_break_off_what_is_being_received() {
+        let output = "\x1b[?1049h\x1b[?1049l\x1b]0;a title\x07\x1b[1mBäume 漢字\x1b[0m\r\nend\r\n";
+        for (rows, cols) in [(24, 80), (40, 120), (3, 20)] {
+            for cut in 0..=output.len() {
+                let mut eng = engine_with_earlier_output(5);
+                eng.process(&output.as_bytes()[..cut]);
+                eng.set_size(rows, cols);
+                eng.process(&output.as_bytes()[cut..]);
+                assert_eq!(stored(&mut eng), "Bäume 漢字\nend", "{rows}x{cols} {cut}");
             }
         }
     }
