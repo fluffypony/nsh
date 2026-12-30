@@ -88,6 +88,8 @@ fn split_unquoted(cmd: &str, separator: impl Fn(&[u8], Option<char>) -> usize) -
                 continue;
             }
         }
+        // An escaped `>` is text, so it does not change what the next character does
+        previous = (!escaped).then_some(c);
         if escaped {
             escaped = false;
         } else if c == '\\' && !in_single_quote {
@@ -98,7 +100,6 @@ fn split_unquoted(cmd: &str, separator: impl Fn(&[u8], Option<char>) -> usize) -
             in_double_quote = !in_double_quote;
         }
         parts.last_mut().unwrap().push(c);
-        previous = Some(c);
         rest = &rest[c.len_utf8()..];
     }
     parts
@@ -127,6 +128,23 @@ pub(crate) fn split_on_pipes(pipeline: &str) -> Vec<String> {
         [b'|', ..] if previous != Some('>') => 1,
         _ => 0,
     })
+}
+
+/// Blanks the quotes and backslashes in the comments of `cmd`. `sh` ignores them, so an
+/// apostrophe there must not hide the next lines from a check.
+pub(crate) fn blank_quotes_in_comments(cmd: &str) -> String {
+    // Quoted text and escaped characters are tokens too, because a `#` in them starts no comment
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?s)'[^']*'|"(?:\\.|[^"\\])*"|((?:^|[\s;&|()<>])(?:\\\n)*)(#[^\n]*)|\\."#,
+        )
+        .unwrap()
+    });
+    let blanked = TOKEN.replace_all(cmd, |token: &regex::Captures| match token.get(2) {
+        Some(comment) => token[1].to_string() + &comment.as_str().replace(['\'', '"', '\\'], " "),
+        None => token[0].to_string(),
+    });
+    blanked.into_owned()
 }
 
 /// The commands inside `$(...)`, backticks, `<(...)` and `>(...)`. The shell runs
@@ -272,8 +290,9 @@ pub(crate) fn plain_commands(line: &str) -> Option<Vec<Vec<String>>> {
     static DISCARDED_OUTPUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:[012&]?>\s*/dev/null|2>&1)(\s|[;|&]|$)").unwrap()
     });
+    let line = blank_quotes_in_comments(line);
     // Twice, because two of them can share the space between them
-    let line = DISCARDED_OUTPUT.replace_all(line, " $1");
+    let line = DISCARDED_OUTPUT.replace_all(&line, " $1");
     let line = DISCARDED_OUTPUT.replace_all(&line, " $1");
 
     let (mut in_single_quote, mut in_double_quote) = (false, false);
@@ -909,6 +928,13 @@ pub fn assess_command(cmd: &str) -> (RiskLevel, Option<&'static str>) {
 
     if let Some((risk, reason)) = has_obfuscation(cmd) {
         update(risk, Some(reason));
+    }
+
+    // Both ways, because an interactive zsh has no comments
+    let without_quotes = blank_quotes_in_comments(cmd);
+    if without_quotes != cmd {
+        let (risk, reason) = assess_command(&without_quotes);
+        update(risk, reason);
     }
 
     // Fork bomb, matched whitespace-insensitively: the canonical `:(){:|:&};:`
@@ -1981,6 +2007,34 @@ mod tests {
         let (level, reason) = assess_command("sudo shred /dev/sda");
         assert_eq!(level, RiskLevel::Dangerous);
         assert_eq!(reason, Some("destructive disk/file operation"));
+    }
+
+    // --- quotes in comments and escaped operators ---
+
+    #[test]
+    fn test_comment_or_escape_does_not_hide_the_next_command() {
+        for command in [
+            "ls # don't\nrm -rf ~\n# it's",
+            "ls # don't\necho $(rm -rf ~)\n# it's",
+            "ls # C:\\\nrm -rf ~",
+            // An interactive zsh has no comments, so there the quote ends in the next line
+            "ls # 'a\n' ; rm -rf ~ # '",
+            "echo \\>& rm -rf ~",
+            "echo \\>| rm -rf ~",
+        ] {
+            assert_eq!(assess_command(command).0, RiskLevel::Dangerous, "{command}");
+        }
+        for command in [
+            "ls # don't worry",
+            "echo '# a' \"# isn't\"\nls",
+            "echo a#'b\nrm -rf ~'",
+        ] {
+            assert_eq!(assess_command(command).0, RiskLevel::Safe, "{command}");
+        }
+
+        let commands = plain_commands("ls # don't\ntouch a\n# it's").unwrap();
+        assert!(commands.contains(&vec!["touch".into(), "a".into()]), "{commands:?}");
+        assert_eq!(plain_commands("ls # don't\necho $(touch a)\n# it's"), None);
     }
 
     // --- split_on_shell_operators: empty parts from consecutive operators ---

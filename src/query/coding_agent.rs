@@ -1192,7 +1192,8 @@ fn is_dev_command_allowed(command: &str) -> bool {
     };
 
     // The splitter ends a command at `)`, but what follows `$(...)` belongs to the same command
-    let commands = crate::security::split_on_shell_operators(&command.replace(')', " "));
+    let command = crate::security::blank_quotes_in_comments(&command.replace(')', " "));
+    let commands = crate::security::split_on_shell_operators(&command);
     !commands.is_empty()
         && commands
             .iter()
@@ -1667,6 +1668,7 @@ mod tests {
             "env FOO=1 env touch viaenv.txt",
             "git status; touch semi.txt",
             "env git push & cargo test",
+            "cat a.txt # it's the list\ntouch b.txt\necho 'done'",
         ] {
             assert!(!is_dev_command_allowed(command), "{command}");
         }
@@ -1677,6 +1679,7 @@ mod tests {
             "cargo build &> build.log",
             "grep 'a & b' notes.txt",
             "git diff $(git merge-base HEAD main) -- src",
+            "cargo test # don't build the docs",
         ] {
             assert!(is_dev_command_allowed(command), "{command}");
         }
