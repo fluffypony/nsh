@@ -2,6 +2,16 @@ use crate::cli::HistoryAction;
 
 use super::daemon_runtime::global_daemon_payload;
 
+/// A reader such as `head` can stop before the end, which is no error.
+fn print_text(text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
 pub(super) fn handle_history_command(action: HistoryAction) -> anyhow::Result<()> {
     match action {
         HistoryAction::Search { query, limit } => {
@@ -11,17 +21,19 @@ pub(super) fn handle_history_command(action: HistoryAction) -> anyhow::Result<()
             if results.is_empty() {
                 eprintln!("No results found.");
             }
+            let mut text = String::new();
             for result in results {
                 let code = result
                     .exit_code
                     .map(|exit| format!(" (exit {exit})"))
                     .unwrap_or_default();
-                println!("[{}]{code} {}", result.started_at, result.cmd_highlight);
+                text += &format!("[{}]{code} {}\n", result.started_at, result.cmd_highlight);
                 if let Some(highlight) = result.output_highlight {
                     let preview: String = highlight.chars().take(200).collect();
-                    println!("  {preview}");
+                    text += &format!("  {preview}\n");
                 }
             }
+            print_text(&text)?;
         }
     }
     Ok(())
@@ -92,22 +104,24 @@ pub(super) fn handle_export_command(
     if conversations.is_empty() {
         eprintln!("No conversations found for session {session_id}");
     } else {
+        let mut text = String::new();
         match format.as_deref().unwrap_or("markdown") {
-            "json" => println!("{}", serde_json::to_string_pretty(&conversations)?),
+            "json" => text = serde_json::to_string_pretty(&conversations)? + "\n",
             _ => {
                 for conversation in &conversations {
                     let query = conversation.query.as_str();
                     let response_type = conversation.response_type.as_str();
                     let response = conversation.response.as_str();
                     let explanation = conversation.explanation.as_deref().unwrap_or("");
-                    println!("**Q:** {query}\n");
-                    match response_type {
-                        "command" => println!("```bash\n{response}\n```\n{explanation}\n"),
-                        _ => println!("{response}\n"),
-                    }
+                    text += &format!("**Q:** {query}\n\n");
+                    text += &match response_type {
+                        "command" => format!("```bash\n{response}\n```\n{explanation}\n\n"),
+                        _ => format!("{response}\n\n"),
+                    };
                 }
             }
         }
+        print_text(&text)?;
     }
     Ok(())
 }
