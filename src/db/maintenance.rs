@@ -130,11 +130,11 @@ impl Db {
         let config_path = crate::config::Config::path();
         if config_path.exists() {
             match std::fs::read_to_string(&config_path) {
-                Ok(content) => match crate::config::parse_config_text::<toml::Value>(&content) {
+                Ok(content) => match crate::config::parse_config_text::<crate::config::Config>(&content) {
                     Ok(_) => writeln!(out, "OK ({})", config_path.display())?,
                     Err(e) => {
                         failed = true;
-                        writeln!(out, "PARSE ERROR: {e}")?;
+                        writeln!(out, "MISTAKE: {e}")?;
                     }
                 },
                 Err(e) => {

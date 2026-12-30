@@ -420,7 +420,14 @@ fn open_daemon_datastores() -> anyhow::Result<(crate::db::Db, Vec<crate::db::Db>
 }
 
 fn start_memory_runtime() -> anyhow::Result<MemoryRuntimeParts> {
-    let config = crate::config::Config::load().unwrap_or_default();
+    let config = crate::config::Config::load().unwrap_or_else(|_| {
+        // With the default settings alone, memory could be on although the user has it off, and
+        // could send commands to a provider that they do not use
+        let mut config = crate::config::Config::default();
+        config.memory.enabled = false;
+        config.provider.default = "none".into();
+        config
+    });
     let db_path = crate::config::Config::nsh_dir().join("nsh.db");
     let memory_queue_guards = MemoryQueueGuards::new();
     let memory_task_tracker = MemoryTaskTracker::default();
@@ -680,7 +687,8 @@ const IDLE_LIMIT: Duration = Duration::from_secs(300);
 /// Remote access keeps an idle daemon up, because nothing on this machine would start
 /// it again for a remote device. The user can switch it off while the daemon runs.
 fn remote_access_is_on() -> bool {
-    cfg!(feature = "remote") && crate::config::Config::reload().is_none_or(|config| config.remote.enabled)
+    cfg!(feature = "remote")
+        && crate::config::Config::load().map_or(true, |config| config.remote.enabled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,7 +818,7 @@ fn spawn_final_memory_flush(
     config: crate::config::Config,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let config = crate::config::Config::reload().unwrap_or(config);
+        let config = crate::config::Config::load().unwrap_or(config);
         let flushed = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1080,7 +1088,7 @@ fn run_memory_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if let Some(current) = crate::config::Config::reload() {
+        if let Ok(current) = crate::config::Config::load() {
             config = current;
         }
         let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
@@ -3121,6 +3129,25 @@ pub(crate) mod tests_lifecycle {
         assert_eq!(tasks_at_start(|config| config.incognito = true), ["run_decay"]);
     }
 
+    #[test]
+    #[serial]
+    fn no_model_gets_data_when_the_config_has_a_mistake_at_the_start() {
+        let _home = temp_home();
+        for (mistake, repaired) in [
+            ("[memory]\nenabled = false\n[hints", "[memory]\nenabled = false\n"),
+            ("[memory]\nfade_after_days = \"soon\"\n", "[memory]\nfade_after_days = 9\n"),
+        ] {
+            std::fs::write(crate::config::Config::path(), mistake).unwrap();
+            let (config, memory, _, _, _, _) = start_memory_runtime().unwrap();
+            let provider = crate::provider::ActiveProvider::default_from_config(&config);
+            assert!(provider.is_err(), "{mistake}");
+            assert_eq!(memory.is_recording(), mistake.contains("fade"), "{mistake}");
+
+            std::fs::write(crate::config::Config::path(), repaired).unwrap();
+            assert_eq!(memory.is_recording(), repaired.contains("fade"), "{repaired}");
+        }
+    }
+
     /// A model that finds nothing to remember and has one summary for every command.
     struct Model {
         runtime: tokio::runtime::Runtime,
@@ -3767,7 +3794,7 @@ mod tests_replies {
 
         let report: serde_json::Value = response.into_payload().expect("a report");
         let text = report["text"].as_str().unwrap();
-        assert!(text.contains("Config file... PARSE ERROR"), "{text}");
+        assert!(text.contains("Config file... MISTAKE: line 1"), "{text}");
         assert!(text.contains("Integrity check... ok"), "{text}");
         assert_eq!(report["failed"], true);
     }

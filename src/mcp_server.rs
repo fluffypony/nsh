@@ -219,9 +219,7 @@ fn execute_run_command(
 
 pub fn run_mcp_server() -> anyhow::Result<()> {
     crate::tools::runtime::tty_prompts::UNATTENDED.store(true, std::sync::atomic::Ordering::SeqCst);
-    // The settings hold the allowlist and the redaction patterns, so the server must not run
-    // with the default ones in their place.
-    let config = Config::load_strict()?;
+    let config = Config::load()?;
     let tool_defs = get_exposed_tool_defs();
     let db = crate::db::Db::open()?;
 
@@ -524,7 +522,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
         assert!(
-            Config::load_strict().is_ok(),
+            Config::load().is_ok(),
             "no config file means default settings"
         );
 
@@ -536,12 +534,12 @@ mod tests {
             b"\xff",
         ] {
             std::fs::write(&path, content).unwrap();
-            let error = Config::load_strict().unwrap_err().to_string();
+            let error = Config::load().unwrap_err().to_string();
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
 
         std::fs::write(&path, "[tools]\nrun_command_allowlist = [\"ls\"]\n").unwrap();
-        assert_eq!(Config::load_strict().unwrap().tools.run_command_allowlist, ["ls"]);
+        assert_eq!(Config::load().unwrap().tools.run_command_allowlist, ["ls"]);
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub fn load_ignore_patterns() -> Vec<String> {
 pub fn redaction_settings() -> crate::config::RedactionConfig {
     static LAST: Mutex<Option<crate::config::RedactionConfig>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(config) = crate::config::Config::reload() {
+    if let Ok(config) = crate::config::Config::load() {
         *last = Some(config.redaction);
     }
     last.clone().unwrap_or_default()

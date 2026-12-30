@@ -98,7 +98,7 @@ fn start_remote_access() -> anyhow::Result<()> {
 }
 
 fn handle_status() -> anyhow::Result<()> {
-    let config = crate::config::Config::load_strict()?;
+    let config = crate::config::Config::load()?;
 
     eprintln!(
         "Remote access: {}",
@@ -149,7 +149,7 @@ fn handle_status() -> anyhow::Result<()> {
 }
 
 fn handle_revoke(node_id: &str) -> anyhow::Result<()> {
-    let config = crate::config::Config::load_strict()?;
+    let config = crate::config::Config::load()?;
 
     // Support prefix matching
     let matching: Vec<&String> = config

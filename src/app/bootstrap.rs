@@ -29,9 +29,11 @@ pub(super) fn handle_init_command(shell: String, hash: bool) -> anyhow::Result<(
     let nsh_dir = crate::config::Config::nsh_dir();
     let _ = std::fs::remove_file(nsh_dir.join("update_notice"));
     let mut script = super::init::generate_init_script(&shell);
-    if let Ok(config) = crate::config::Config::load()
-        && !config.shell_hooks.iterm2_cwd_reporting
-    {
+    let config = crate::config::Config::load().unwrap_or_else(|error| {
+        eprintln!("nsh: warning: {error}");
+        crate::config::Config::default()
+    });
+    if !config.shell_hooks.iterm2_cwd_reporting {
         let inject = match shell.as_str() {
             "zsh" | "bash" => "export NSH_NO_ITERM2_CWD=1\n",
             "fish" => "set -gx NSH_NO_ITERM2_CWD 1\n",

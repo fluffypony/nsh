@@ -9,9 +9,8 @@ pub(super) fn handle_status_command() -> anyhow::Result<()> {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!(
-                "nsh: warning: failed to load config at {}: {err}\n\
-                 falling back to defaults — provider/model shown below may not match your file",
-                config_path.display()
+                "nsh: warning: {err}\n\
+                 The provider and model below are the defaults and may not match your file."
             );
             crate::config::Config::default()
         }

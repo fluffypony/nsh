@@ -44,10 +44,12 @@ pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
         if let Ok(metadata) = std::fs::metadata(crate::config::Config::path())
             && let Ok(mtime) = metadata.modified()
             && last_config_mtime.as_ref() != Some(&mtime)
-            && let Ok(new_config) = crate::config::Config::load()
         {
-            config = new_config;
             last_config_mtime = Some(mtime);
+            match crate::config::Config::load() {
+                Ok(new_config) => config = new_config,
+                Err(error) => eprintln!("nsh: {error}\nUntil then, the old settings stay in use."),
+            }
         }
         if let Err(error) = crate::query::handle_query(
             line,

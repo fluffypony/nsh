@@ -47,11 +47,11 @@ pub(super) fn handle_doctor_command(
         return Ok(());
     }
 
-    let config = crate::config::Config::load()?;
+    let config = crate::config::Config::load();
     eprintln!("nsh doctor: checking system health...\n");
     // With default settings instead, the pruning would delete what the user wants to keep.
-    let retention_unknown =
-        prune_days.is_none() && crate::config::Config::load_strict().is_err();
+    let retention_unknown = prune_days.is_none() && config.is_err();
+    let config = config.unwrap_or_default();
     if retention_unknown && !no_prune {
         eprintln!("  Old data stays, because the config file has a mistake.");
     }

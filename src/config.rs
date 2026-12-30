@@ -1408,46 +1408,42 @@ fn merge_project_config(
 }
 
 impl Config {
+    /// A file that cannot be read or has a mistake is an error. The default settings in its
+    /// place can name another provider, lack the user's redaction patterns and have remote
+    /// access off.
     pub fn load() -> anyhow::Result<Self> {
         let path = Self::path();
-        let mut content = String::new();
-        let mut value: toml::Value = if path.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && meta.permissions().mode() & 0o077 != 0
-                {
-                    eprintln!(
-                        "nsh: warning: {} is readable by other users. Consider: chmod 600 {}",
-                        path.display(),
-                        path.display()
-                    );
-                }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                tracing::debug!("No config at {}, using defaults", path.display());
+                String::new()
             }
-            content = std::fs::read_to_string(&path)?;
-            match parse_config_text(&content) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!(
-                        "nsh: warning: config parse error in {}: {e}\n\
-                         Using default config. Fix with: nsh config edit",
-                        path.display()
-                    );
-                    toml::Value::Table(toml::map::Map::new())
-                }
-            }
-        } else {
-            tracing::debug!("No config at {}, using defaults", path.display());
-            toml::Value::Table(toml::map::Map::new())
+            Err(e) => anyhow::bail!("cannot read {}: {e}", path.display()),
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                eprintln!(
+                    "nsh: warning: {} is readable by other users. Consider: chmod 600 {}",
+                    path.display(),
+                    path.display()
+                );
+            }
+        }
+        let mut value: toml::Value = parse_config_text(&content).map_err(|e| {
+            anyhow::anyhow!("cannot read {}: {e}\nFix it with: nsh config edit", path.display())
+        })?;
 
         let mut config: Config = value.clone().try_into().map_err(|e: toml::de::Error| {
             // The text also gives the line of the mistake.
             let e = parse_config_text::<Config>(&content)
                 .err()
                 .unwrap_or_else(|| config_mistake("", e.message(), None));
-            anyhow::anyhow!("invalid setting in {}: {e}", path.display())
+            anyhow::anyhow!("invalid setting in {}: {e}\nFix it with: nsh config edit", path.display())
         })?;
 
         // Merge project-level config if found
@@ -1477,29 +1473,6 @@ impl Config {
         }
 
         Ok(config)
-    }
-
-    /// The settings as they are in the file now, for the daemon, which runs for days. None
-    /// while the file has a mistake: `load` then gives the defaults, which can name another
-    /// provider, lack the user's redaction patterns and have remote access off.
-    pub fn reload() -> Option<Self> {
-        let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
-        toml::from_str::<toml::Table>(&text).ok()?;
-        Self::load().ok()
-    }
-
-    /// Like `load`, but a file that cannot be read or has a syntax error is an error too.
-    pub fn load_strict() -> anyhow::Result<Self> {
-        let path = Self::path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                parse_config_text::<toml::Value>(&text)
-                    .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => anyhow::bail!("cannot read {}: {e}", path.display()),
-        }
-        Self::load()
     }
 
     pub fn path() -> PathBuf {
@@ -3050,10 +3023,21 @@ mode = "autorun"
         let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
         let path = home.path().join(".nsh/config.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "[context]\nhistory_limit = \"abc\"\n").unwrap();
-        let error = Config::load().unwrap_err().to_string();
-        assert!(error.contains(".nsh/config.toml"), "{error}");
-        assert!(error.contains("line 2"), "{error}");
+        for mistake in ["[context]\nhistory_limit = \"abc\"\n", "[context]\nhistory_limit = \n"] {
+            std::fs::write(&path, mistake).unwrap();
+            let error = Config::load().unwrap_err().to_string();
+            assert!(error.contains(".nsh/config.toml"), "{error}");
+            assert!(error.contains("line 2"), "{error}");
+        }
+
+        // A disk that is not there does not mean that the user has no settings
+        std::fs::remove_file(&path).unwrap();
+        assert!(Config::load().is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("disk/config.toml"), &path).unwrap();
+            assert!(Config::load().is_err());
+        }
     }
 
     #[test]
