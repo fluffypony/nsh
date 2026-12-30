@@ -963,17 +963,21 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
     let _ = std::fs::remove_file(&pid_path);
     drop(lock_file);
+    // Save the memory buffer next: `stop_global_daemon` kills after 8 s.
+    let flush = spawn_final_memory_flush(Arc::clone(&memory), config.clone());
 
     drop(write_tx);
     drop(read_tx);
     drop(memory_tx);
-    // The writer ends when the last open request has its answer. `stop_global_daemon`
-    // kills after 8 s, and the memory buffer must be saved before that.
+    // The writer ends when the last open request has its answer.
     let restarting = restart_pending.load(Ordering::Relaxed);
     let patience = Duration::from_secs(if restarting { 10 } else { 2 });
     wait_for_thread(&write_thread, Instant::now() + patience);
+    // That request can have recorded one more command.
+    let last_flush = spawn_final_memory_flush(memory, config.clone());
     let deadline = Instant::now() + Duration::from_secs(5);
-    wait_for_thread(&spawn_final_memory_flush(memory, config.clone()), deadline);
+    wait_for_thread(&flush, deadline);
+    wait_for_thread(&last_flush, deadline);
     wait_for_thread(&memory_thread, deadline);
     for thread in &read_threads {
         wait_for_thread(thread, deadline);
@@ -2560,6 +2564,8 @@ pub(crate) mod tests_lifecycle {
     #[serial]
     fn nshd_in_a_child_process() {
         if std::env::var_os(RUN_DAEMON).is_some() {
+            // Compiles the patterns, which takes seconds in a debug build on a busy machine.
+            crate::memory::privacy::redact_secrets_for_memory("");
             run_global_daemon().expect("daemon");
         }
     }
@@ -2970,18 +2976,33 @@ pub(crate) mod tests_lifecycle {
 
     #[test]
     #[serial]
-    fn another_version_replaces_the_daemon_without_losing_the_memory_buffer() {
+    fn stopping_daemon_saves_the_memory_buffer_before_and_after_open_requests() {
         let _home = temp_home();
         let (port, _asked) = start_silent_model();
-        let _daemon = DaemonProcess::start(port);
-        ask_daemon(&failed_command("make only")).expect("record");
-        let _open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
+        let daemon = DaemonProcess::start(port);
+        ask_daemon(&failed_command("make first")).expect("record");
+        let mut open =
+            UnixStream::connect(crate::daemon::global_daemon_socket_path()).expect("connect");
         // Time for the daemon to accept it.
         std::thread::sleep(Duration::from_millis(500));
 
-        assert!(crate::daemon_client::stop_global_daemon());
+        daemon.signal(libc::SIGTERM);
 
-        assert_eq!(remembered_commands(), ["make only"]);
+        assert!(
+            wait_until(Duration::from_millis(1500), || {
+                remembered_commands() == ["make first"]
+            }),
+            "`stop_global_daemon` kills the daemon before it saves the buffer"
+        );
+        nsh_proto::sync_framing::write_message(&mut open, &failed_command("make second"))
+            .expect("send");
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                remembered_commands() == ["make first", "make second"]
+            }),
+            "remembered: {:?}",
+            remembered_commands()
+        );
     }
 
     #[test]
