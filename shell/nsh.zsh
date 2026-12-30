@@ -253,8 +253,8 @@ __nsh_precmd() {
     fi
 
     # Capture and clear state immediately
-    local cmd="$__NSH_CMD"
-    local start="$__NSH_CMD_START"
+    local cmd="${__NSH_CMD:-}"
+    local start="${__NSH_CMD_START:-}"
     local cwd="$PWD"
     __NSH_CMD=""
     __NSH_CMD_START=""
@@ -287,7 +287,7 @@ __nsh_precmd() {
     fi
 
     # Deduplication guard
-    if [[ "$cmd" == "$__NSH_LAST_RECORDED_CMD" && "$start" == "$__NSH_LAST_RECORDED_START" ]]; then
+    if [[ "$cmd" == "${__NSH_LAST_RECORDED_CMD:-}" && "$start" == "${__NSH_LAST_RECORDED_START:-}" ]]; then
         return
     fi
     __NSH_LAST_RECORDED_CMD="$cmd"

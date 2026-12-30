@@ -601,6 +601,24 @@ fn bash_keeps_a_suspended_program() {
     }
 }
 
+#[test]
+fn the_hooks_work_when_an_unset_variable_is_an_error() {
+    for name in ["bash", "zsh"] {
+        for program in installed(name) {
+            let mut shell = Shell::open(&program, "set -u", "");
+            for line in ["true", "false", "true"] {
+                shell.line(line);
+            }
+            shell.assert_recorded(&[("true", "0"), ("false", "1"), ("true", "0")]);
+            let screen = shell.screen();
+            assert!(
+                !screen.contains("not set") && !screen.contains("unbound"),
+                "{program:?}: {screen}"
+            );
+        }
+    }
+}
+
 /// `kill $!` in the next line must reach the user's own background process.
 #[test]
 fn a_shell_keeps_the_process_id_of_the_last_background_process() {
