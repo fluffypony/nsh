@@ -209,6 +209,34 @@ mod tests {
         assert!(!prompts.contains("EMCA-9"), "{prompts}");
     }
 
+    /// The prompt shows a marker in place of a secret, and the model can copy only that.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_redaction_marker_is_not_stored_as_a_secret() {
+        let _home = home_with_config("");
+        for (value, stored) in [
+            ("[REDACTED:openai-key]", 0),
+            ("[REDACTED]", 0),
+            ("postgres://app:[REDACTED]@db/shop", 0),
+            ("correct horse", 1),
+        ] {
+            let memory = MemorySystem::open_in_memory().unwrap();
+            let llm = RecordingLlm {
+                response: serde_json::json!([{
+                    "op": "KnowledgeInsert",
+                    "entry_type": "key",
+                    "caption": "a key",
+                    "secret_value": value,
+                    "sensitivity": "high",
+                    "search_keywords": "key"
+                }]),
+                ..Default::default()
+            };
+            memory.ingest_batch(&[event("make", 1, None)], &llm).await.unwrap();
+            assert_eq!(memory.stats().unwrap().knowledge_count, stored, "{value}");
+        }
+    }
+
     #[test]
     fn ignore_pattern_matching() {
         let patterns = vec![

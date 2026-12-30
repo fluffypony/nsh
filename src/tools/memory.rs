@@ -66,6 +66,12 @@ pub(crate) fn validate_store_memory_input(
                     bail!("Knowledge memory missing required field '{req}'");
                 }
             }
+            if obj["secret_value"].as_str().is_some_and(|value| value.contains("[REDACTED")) {
+                bail!(
+                    "'secret_value' contains a redaction marker, not the secret. \
+                     Ask the user for the actual value."
+                );
+            }
             let sensitivity = obj
                 .get("sensitivity")
                 .and_then(|v| v.as_str())
@@ -293,6 +299,18 @@ mod tests {
             "search_keywords": "token api"
         });
         assert!(validate_store_memory_input(MemoryType::Knowledge, &data).is_ok());
+    }
+
+    #[test]
+    fn validate_knowledge_refuses_a_redaction_marker() {
+        let data = json!({
+            "entry_type": "token",
+            "caption": "API token",
+            "secret_value": "[REDACTED:api-key]",
+            "search_keywords": "token api"
+        });
+        let err = validate_store_memory_input(MemoryType::Knowledge, &data).unwrap_err();
+        assert!(err.to_string().contains("redaction marker"), "{err}");
     }
 
     #[test]

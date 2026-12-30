@@ -13,7 +13,12 @@ pub async fn extract_memory_ops(
 ) -> anyhow::Result<Vec<MemoryOp>> {
     let prompt = build_extraction_prompt(events, core, recent_episodic, semantic, procedural);
     let response = llm.complete_json(&prompt).await?;
-    let ops = parse_extraction_response(&response)?;
+    let mut ops = parse_extraction_response(&response)?;
+    // The prompt is redacted: of a secret, the model can copy only the marker
+    ops.retain(|op| {
+        !matches!(op, MemoryOp::KnowledgeInsert { secret_value, .. }
+            if secret_value.contains("[REDACTED"))
+    });
     Ok(validate_keyword_presence(ops))
 }
 
