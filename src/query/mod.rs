@@ -1013,6 +1013,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         let mut done_calls: Vec<(String, String)> = Vec::new();
         // A command or skill that failed without an error result
         let mut command_failed = false;
+        let mut skill_error: Option<anyhow::Error> = None;
 
         for block in &response.content {
             if let ContentBlock::ToolUse { id, name, input } = block {
@@ -1381,7 +1382,11 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                 Ok(output) => eprintln!("{output}"),
                                 Err(e) => {
                                     command_failed = true;
-                                    eprintln!("Skill error: {e}");
+                                    // The last one ends the query, and is shown there
+                                    let error = anyhow::anyhow!("Skill error: {e}");
+                                    if let Some(earlier) = skill_error.replace(error) {
+                                        eprintln!("{earlier}");
+                                    }
                                 }
                             }
                         } else {
@@ -1782,6 +1787,10 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             return Ok(());
         }
         if has_terminal_tool {
+            if let Some(error) = skill_error {
+                ensure_query_not_cancelled(&cancelled)?;
+                return Err(error);
+            }
             return Ok(());
         }
         for (id, _) in done_calls {
@@ -2955,6 +2964,43 @@ mod query_loop_tests {
         assert_eq!(requests.len(), 1);
         let shown = crate::json_display::TEST_STDERR.take();
         assert_eq!(shown.matches("$ echo last").count(), 1, "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_terminal_skill_fails_the_query() {
+        let config = Config::default();
+        let db = test_db();
+        for (command, ctrl_c, expected) in [
+            ("echo all", false, None),
+            ("echo half; false", false, Some("Skill error: half")),
+            ("sleep 1; false", true, Some("interrupted")),
+        ] {
+            let call = tool_events(&[("skill_deploy", json!({}))]);
+            let mut session = build_test_session(&config, &db, "s1", vec![call]);
+            session.tools.skills = vec![crate::skills::Skill {
+                name: "deploy".into(),
+                description: String::new(),
+                command: command.into(),
+                runtime: None,
+                script: None,
+                timeout_seconds: 30,
+                terminal: true,
+                parameters: HashMap::new(),
+                is_project: false,
+                docs: None,
+                source_dir: None,
+            }];
+            let cancelled = Arc::clone(&session.llm.cancelled);
+            let user = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                cancelled.store(ctrl_c, Ordering::SeqCst);
+            };
+            let (result, ()) = tokio::join!(run_agent_tool_loop(&mut session), user);
+
+            let message = result.err().map(|error| error.to_string());
+            assert_eq!(message.as_deref().and_then(|text| text.lines().next()), expected);
+        }
     }
 
     #[tokio::test]
