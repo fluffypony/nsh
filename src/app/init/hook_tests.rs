@@ -517,6 +517,22 @@ fn bash_records_each_command_with_its_own_exit_code() {
 }
 
 #[test]
+fn bash_does_not_take_a_function_in_ps0_for_the_command() {
+    // Bash 5.3 runs this between a line and its first command
+    let before = r#"HISTCONTROL=ignoreboth
+hook() { :; }
+((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 503)) || PS0='${ hook >&2; }'"#;
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, before, "");
+        // The second line is hidden, not a repeat of the first
+        for line in ["sleep 1", " sh -c 'exit 3'", "false"] {
+            shell.line(line);
+        }
+        shell.assert_recorded(&[("sleep 1", "0"), ("false", "1")]);
+    }
+}
+
+#[test]
 fn bash_records_a_command_without_the_spaces_before_it() {
     for program in installed("bash") {
         let mut shell = Shell::open(&program, "", "");

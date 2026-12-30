@@ -113,18 +113,19 @@ nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pen
 : ${__nsh_at_prompt:=""}
 : ${__nsh_histcmd:=""}
 : ${__nsh_history:=""}
+: ${__nsh_history_number:=""}
 : ${__nsh_history_text:=""}
 : ${__nsh_first_command:=""} # of the newest history entry, "?" for a suggestion that has not run
 : ${__nsh_trap_seen:=""}
 : ${__nsh_prefill:=""}
 : ${__nsh_reply_keys:=""}
 
-# Newest history entry: whole in __nsh_history, without number and indentation in __nsh_history_text
+# Newest history entry: whole, its number, and its text without indentation
 __nsh_read_history() {
     __nsh_history="$(HISTTIMEFORMAT='' builtin history 1)"
     local text="${__nsh_history#"${__nsh_history%%[0-9]*}"}"
-    text="${text#"${text%%[!0-9]*}"}"
-    text="${text#??}"
+    __nsh_history_number="${text%%[!0-9]*}"
+    text="${text#"$__nsh_history_number"??}"
     __nsh_history_text="${text#"${text%%[![:space:]]*}"}"
 }
 
@@ -165,6 +166,12 @@ __nsh_is_same_line() {
 __nsh_command_start() {
     local last="$__nsh_history"
     __nsh_read_history
+    # While a line of the user runs, $HISTCMD is the number of the newest entry. It is one higher
+    # before that, for example in a function that PS0 calls. Old versions of bash always say 1.
+    if ((__nsh_history_number && HISTCMD > __nsh_history_number)); then
+        __nsh_history="$last"
+        return
+    fi
     __nsh_histcmd="$HISTCMD"
     if [[ -n "$__nsh_cmd" ]]; then
         # Bash 5 runs all lines of a pasted text before the next prompt. They are one command, as in
