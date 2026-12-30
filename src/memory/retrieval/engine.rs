@@ -28,8 +28,8 @@ impl<'a> MemoryRetrievalEngine<'a> {
 
     /// Retrieve memories relevant to the given query context.
     ///
-    /// Side effect: increments access counters on returned semantic items
-    /// so the decay system can preserve frequently-accessed facts.
+    /// Side effect: increments access counters on returned semantic and
+    /// procedural items so the decay system can preserve what is in use.
     pub async fn retrieve_for_query(
         &self,
         ctx: &MemoryQueryContext,
@@ -134,6 +134,9 @@ impl<'a> MemoryRetrievalEngine<'a> {
         crate::memory::retrieval::ranker::enforce_budget(&mut memories, 4000);
         for item in &memories.semantic {
             let _ = crate::memory::store::semantic::increment_access(&conn, &item.id);
+        }
+        for item in &memories.procedural {
+            let _ = crate::memory::store::procedural::increment_access(&conn, &item.id);
         }
 
         Ok(memories)
@@ -416,6 +419,42 @@ mod tests {
             assert_eq!(result.core.len(), 3, "{broken}");
             assert_eq!(result.semantic.len(), 1, "{broken}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_procedure_in_use_survives_decay() {
+        let (db, config) = setup_memory();
+        with_db(&db, |conn| {
+            crate::memory::store::procedural::store(
+                conn,
+                &crate::memory::store::procedural::ProceduralWrite {
+                    entry_type: "workflow",
+                    trigger_pattern: "deploy",
+                    summary: "Deploy the app to staging",
+                    steps: r#"["make image", "make deploy"]"#,
+                    search_keywords: "deploy staging",
+                },
+            )
+            .unwrap();
+        });
+
+        let engine = MemoryRetrievalEngine::new(&db, &config);
+        let ctx = make_query_ctx("deploy staging", InteractionMode::NaturalLanguage);
+        for _ in 0..3 {
+            let result = engine.retrieve_for_query(&ctx, None).await.unwrap();
+            assert_eq!(result.procedural.len(), 1);
+        }
+
+        with_db(&db, |conn| {
+            conn.execute(
+                "UPDATE procedural_memory SET updated_at = datetime('now', '-100 days')",
+                [],
+            )
+            .unwrap();
+            let report =
+                crate::memory::decay::run_decay(conn, config.expire_after_days).unwrap();
+            assert_eq!(report.procedural_deleted, 0);
+        });
     }
 
     #[tokio::test]

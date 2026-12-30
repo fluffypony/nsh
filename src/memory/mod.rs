@@ -174,8 +174,8 @@ impl MemorySystem {
 
     /// Retrieve memories relevant to the given query context.
     ///
-    /// Side effect: increments access counters on returned semantic items
-    /// so the decay system can preserve frequently-accessed facts.
+    /// Side effect: increments access counters on returned semantic and
+    /// procedural items so the decay system can preserve what is in use.
     pub async fn retrieve_for_query(
         &self,
         ctx: &MemoryQueryContext,
