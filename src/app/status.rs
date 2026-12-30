@@ -115,7 +115,8 @@ pub(super) fn handle_status_command() -> anyhow::Result<()> {
         }
     }
     eprintln!("  Provider:   {}", config.provider.default);
-    eprintln!("  Model:      {}", config.provider.model);
+    let model = config.models.main.first().unwrap_or(&config.provider.model);
+    eprintln!("  Model:      {model}");
     let config_exists = if config_path.exists() {
         "exists"
     } else {

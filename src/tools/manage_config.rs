@@ -58,6 +58,10 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
             let old_value = get_toml_value(&doc, &key);
 
             set_toml_value(&mut doc, &key, toml_value.clone())?;
+            let chain_updated = key == "provider.model"
+                && toml_value
+                    .as_str()
+                    .is_some_and(|model| lead_main_chain_with(&mut doc, model));
             let new_content = doc.to_string();
 
             if let Err(e) = toml::from_str::<crate::config::Config>(&new_content) {
@@ -74,6 +78,9 @@ fn execute(input: &serde_json::Value) -> anyhow::Result<ConfigOutcome> {
                 eprintln!("  {dim}(new key){reset}");
             }
             eprintln!("  {green}New: {toml_value}{reset}");
+            if chain_updated {
+                eprintln!("  {green}Also moves it to the front of models.main{reset}");
+            }
             eprintln!();
             if !crate::tools::prompt_tty_confirmation(&format!(
                 "{bold_yellow}Apply? [y/N]{reset} "
@@ -163,6 +170,21 @@ fn parse_request(input: &serde_json::Value) -> anyhow::Result<ManageConfigReques
         }),
         _ => anyhow::bail!("manage_config: unknown action '{action}'. Use 'set' or 'remove'."),
     }
+}
+
+/// An explicit `[models].main` takes precedence over `provider.model`, so a
+/// model change has to lead that chain too. Returns whether there was one.
+fn lead_main_chain_with(doc: &mut toml_edit::DocumentMut, model: &str) -> bool {
+    let Some(chain) = doc
+        .get_mut("models")
+        .and_then(|models| models.get_mut("main"))
+        .and_then(|main| main.as_array_mut())
+    else {
+        return false;
+    };
+    chain.retain(|entry| entry.as_str() != Some(model));
+    chain.insert(0, model);
+    true
 }
 
 fn backup_config(path: &std::path::Path) -> anyhow::Result<()> {
@@ -297,6 +319,27 @@ fn remove_toml_value(doc: &mut toml_edit::DocumentMut, key_path: &str) -> anyhow
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_change_leads_an_explicit_main_chain() {
+        let mut doc: toml_edit::DocumentMut = "[models]\nmain = [\"a\", \"b\"]\n".parse().unwrap();
+        assert!(lead_main_chain_with(&mut doc, "b"));
+        let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
+        let main: Vec<&str> = parsed["models"]["main"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|model| model.as_str())
+            .collect();
+        assert_eq!(main, ["b", "a"]);
+    }
+
+    #[test]
+    fn model_change_does_not_create_a_main_chain() {
+        let mut doc: toml_edit::DocumentMut = "[provider]\nmodel = \"a\"\n".parse().unwrap();
+        assert!(!lead_main_chain_with(&mut doc, "b"));
+        assert!(doc.get("models").is_none());
+    }
 
     #[test]
     fn test_json_to_toml_edit_string() {

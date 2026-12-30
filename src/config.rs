@@ -1200,6 +1200,48 @@ fn is_project_config_candidate_allowed(candidate: &Path, global_config_path: &Pa
     candidate != global_config_path
 }
 
+/// Fill in the model settings the user left out so they fit the provider and
+/// model the user chose. The struct defaults name OpenRouter models: left alone,
+/// they override `[provider].model` and reach providers that do not serve them.
+fn apply_model_defaults(config: &mut Config, raw: &toml::Value) {
+    let is_set = |table: &str, key: &str| raw.get(table).and_then(|t| t.get(key)).is_some();
+    let builtin = model_defaults::builtin_provider_models(&config.provider.default);
+
+    if !is_set("provider", "model")
+        && let Some(defaults) = &builtin
+    {
+        config.provider.model = defaults.default_model.into();
+    }
+    if !is_set("provider", "fallback_model")
+        && config.provider.default != model_defaults::DEFAULT_PROVIDER
+    {
+        config.provider.fallback_model = None;
+    }
+
+    let chosen = config.provider.model.clone();
+    let (main, fast, coding) = match &builtin {
+        Some(d) => (d.main, d.fast, d.coding),
+        None => (
+            &[] as &[&str],
+            &[chosen.as_str()] as &[&str],
+            &[chosen.as_str()] as &[&str],
+        ),
+    };
+    if !is_set("models", "main") {
+        // The chosen model leads; the built-in chain backs it up.
+        let mut chain = model_defaults::to_vec(main);
+        chain.retain(|model| *model != chosen);
+        chain.insert(0, chosen.clone());
+        config.models.main = chain;
+    }
+    if !is_set("models", "fast") {
+        config.models.fast = model_defaults::to_vec(fast);
+    }
+    if !is_set("models", "coding") {
+        config.models.coding = model_defaults::to_vec(coding);
+    }
+}
+
 fn deep_merge_toml(base: &mut toml::Value, overlay: &toml::Value) {
     match (base, overlay) {
         (toml::Value::Table(base_table), toml::Value::Table(overlay_table)) => {
@@ -1348,7 +1390,8 @@ impl Config {
             }
         }
 
-        let mut config: Config = base_value.try_into()?;
+        let mut config: Config = base_value.clone().try_into()?;
+        apply_model_defaults(&mut config, &base_value);
 
         #[allow(deprecated)]
         if config.web_search.model == WebSearchConfig::default().model
@@ -1993,13 +2036,15 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        build_config_xml, deep_merge_toml, default_mcp_timeout, find_project_config,
-        is_project_config_candidate_allowed, is_setting_protected, opt, sanitize_project_config,
+        apply_model_defaults, build_config_xml, deep_merge_toml, default_mcp_timeout,
+        find_project_config, is_project_config_candidate_allowed, is_setting_protected, opt,
+        sanitize_project_config,
         CaptureConfig, Config, ContextConfig, DbConfig, DisplayConfig, ExecutionConfig,
         HintsConfig, McpConfig, McpServerConfig, ModelsConfig, ProviderAuth, ProviderConfig,
         RedactionConfig, ToolsConfig, WebSearchConfig, TOOL_BLOCKED_KEYS,
         TOOL_BLOCKED_KEY_SEGMENTS,
     };
+    use crate::model_defaults;
     use crate::test_support::EnvVarGuard;
 
     fn temp_home_env() -> (tempfile::TempDir, EnvVarGuard, EnvVarGuard, EnvVarGuard) {
@@ -4383,6 +4428,28 @@ key = "value"
         assert_eq!(p.timeout_seconds, 120);
     }
 
+    #[test]
+    fn provider_auth_is_found_by_name() {
+        let config: Config = toml::from_str("[provider.kimi]\napi_key = \"k\"\n").unwrap();
+        assert_eq!(
+            config.provider.auth("kimi").unwrap().api_key.as_deref(),
+            Some("k")
+        );
+        // Documented environment keys need no section of their own.
+        for name in [
+            "openai",
+            "anthropic",
+            "gemini",
+            "requesty",
+            "martllm",
+            "opper",
+        ] {
+            assert!(config.provider.auth(name).is_some(), "{name}");
+        }
+        assert!(config.provider.auth("deepseek").is_none());
+        assert!(config.provider.auth("nope").is_none());
+    }
+
     // ── deep_merge_toml edge cases ──────────────────────
 
     #[test]
@@ -4428,28 +4495,6 @@ key = "value"
     fn test_deep_merge_toml_bool_values() {
         let mut base = toml::Value::Boolean(false);
         let overlay = toml::Value::Boolean(true);
-    #[test]
-    fn provider_auth_is_found_by_name() {
-        let config: Config = toml::from_str("[provider.kimi]\napi_key = \"k\"\n").unwrap();
-        assert_eq!(
-            config.provider.auth("kimi").unwrap().api_key.as_deref(),
-            Some("k")
-        );
-        // Documented environment keys need no section of their own.
-        for name in [
-            "openai",
-            "anthropic",
-            "gemini",
-            "requesty",
-            "martllm",
-            "opper",
-        ] {
-            assert!(config.provider.auth(name).is_some(), "{name}");
-        }
-        assert!(config.provider.auth("deepseek").is_none());
-        assert!(config.provider.auth("nope").is_none());
-    }
-
         deep_merge_toml(&mut base, &overlay);
         assert_eq!(base.as_bool(), Some(true));
     }
@@ -4620,6 +4665,77 @@ timeout_seconds = "fast"
                 "dotted path {dotted} should be protected"
             );
         }
+    }
+
+    fn config_with_model_defaults(toml_str: &str) -> Config {
+        let raw: toml::Value = toml::from_str(toml_str).unwrap();
+        let mut config: Config = raw.clone().try_into().unwrap();
+        apply_model_defaults(&mut config, &raw);
+        config
+    }
+
+    #[test]
+    fn model_defaults_empty_config_matches_struct_defaults() {
+        let config = config_with_model_defaults("");
+        let defaults = Config::default();
+        assert_eq!(config.provider.model, defaults.provider.model);
+        assert_eq!(
+            config.provider.fallback_model,
+            defaults.provider.fallback_model
+        );
+        assert_eq!(config.models.main, defaults.models.main);
+        assert_eq!(config.models.fast, defaults.models.fast);
+        assert_eq!(config.models.coding, defaults.models.coding);
+    }
+
+    // Issue #7: `[provider].model` was ignored unless `[models].main` was set too.
+    #[test]
+    fn model_defaults_chosen_model_leads_the_chain() {
+        let config = config_with_model_defaults(
+            "[provider]\ndefault = \"openrouter\"\nmodel = \"openrouter/free\"\n",
+        );
+        let mut expected = vec!["openrouter/free".to_string()];
+        expected.extend(ModelsConfig::default().main);
+        assert_eq!(config.models.main, expected);
+    }
+
+    #[test]
+    fn model_defaults_follow_the_provider() {
+        let config = config_with_model_defaults("[provider]\ndefault = \"anthropic\"\n");
+        let anthropic = model_defaults::provider_models("anthropic");
+        assert_eq!(config.provider.model, anthropic.default_model);
+        assert_eq!(config.models.main, model_defaults::to_vec(anthropic.main));
+        assert_eq!(config.models.fast, model_defaults::to_vec(anthropic.fast));
+        assert_eq!(
+            config.models.coding,
+            model_defaults::to_vec(anthropic.coding)
+        );
+        // The struct default is an OpenRouter id, which Anthropic would reject.
+        assert_eq!(config.provider.fallback_model, None);
+    }
+
+    #[test]
+    fn model_defaults_use_the_chosen_model_for_every_tier_without_built_ins() {
+        let config = config_with_model_defaults(
+            "[provider]\ndefault = \"requesty\"\nmodel = \"openai/gpt-4o-mini\"\n",
+        );
+        assert_eq!(config.models.main, ["openai/gpt-4o-mini"]);
+        assert_eq!(config.models.fast, ["openai/gpt-4o-mini"]);
+        assert_eq!(config.models.coding, ["openai/gpt-4o-mini"]);
+        assert_eq!(config.provider.fallback_model, None);
+    }
+
+    #[test]
+    fn model_defaults_keep_explicit_settings() {
+        let config = config_with_model_defaults(
+            "[provider]\ndefault = \"openai\"\nmodel = \"a\"\nfallback_model = \"b\"\n\
+             [models]\nmain = [\"c\"]\nfast = [\"d\"]\ncoding = [\"e\"]\n",
+        );
+        assert_eq!(config.provider.model, "a");
+        assert_eq!(config.provider.fallback_model.as_deref(), Some("b"));
+        assert_eq!(config.models.main, ["c"]);
+        assert_eq!(config.models.fast, ["d"]);
+        assert_eq!(config.models.coding, ["e"]);
     }
 
     #[test]

@@ -74,13 +74,18 @@ const GEMINI_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
     coding: GEMINI_CODING,
 };
 
-pub fn provider_models(provider: &str) -> ProviderModelDefaults {
+/// Models for a provider nsh ships defaults for, or `None` for any other.
+pub fn builtin_provider_models(provider: &str) -> Option<ProviderModelDefaults> {
     match provider {
-        "openrouter" => OPENROUTER_DEFAULTS,
-        "anthropic" => ANTHROPIC_DEFAULTS,
-        "openai" => OPENAI_DEFAULTS,
-        "gemini" => GEMINI_DEFAULTS,
-        _ => OPENAI_DEFAULTS,
+        "openrouter" => Some(OPENROUTER_DEFAULTS),
+        "anthropic" => Some(ANTHROPIC_DEFAULTS),
+pub fn provider_models(provider: &str) -> ProviderModelDefaults {
+    builtin_provider_models(provider).unwrap_or(OPENAI_DEFAULTS)
+}
+
+        "openai" => Some(OPENAI_DEFAULTS),
+        "gemini" => Some(GEMINI_DEFAULTS),
+        _ => None,
     }
 }
 
