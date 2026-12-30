@@ -610,6 +610,21 @@ fn zsh_looks_for_new_hooks() {
 }
 
 #[test]
+fn zsh_keeps_the_backslashes_of_a_suggestion() {
+    for program in installed("zsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.suggest(SUGGESTION, false);
+        confirm_suggestion(&mut shell);
+        shell.line("? a\\tb");
+        assert!(
+            shell.line("fc -ln -1 -1").contains("? a\\tb"),
+            "{}",
+            shell.screen()
+        );
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
