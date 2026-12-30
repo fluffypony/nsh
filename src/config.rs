@@ -1593,7 +1593,6 @@ pub fn build_config_xml(
     append_web_search_section(&mut x, config);
     append_display_section(&mut x, config);
     append_redaction_section(&mut x, config);
-    append_capture_section(&mut x, config);
     append_execution_section(&mut x, config);
     append_db_section(&mut x, config);
     append_debug_section(&mut x, config);
@@ -1612,7 +1611,7 @@ fn append_provider_section(x: &mut String, config: &Config) {
         "default",
         &config.provider.default,
         "Active LLM provider",
-        Some("openrouter,anthropic,openai,ollama,gemini"),
+        Some("openrouter,anthropic,openai,ollama,gemini,requesty,martllm,opper"),
     );
     opt(
         x,
@@ -1714,7 +1713,7 @@ fn append_context_section(x: &mut String, config: &Config) {
         x,
         "retention_days",
         &config.context.retention_days.to_string(),
-        "Days to retain command history",
+        "nsh doctor deletes commands and conversations that are older than this many days",
         None,
     );
     opt(
@@ -1865,25 +1864,6 @@ fn append_redaction_section(x: &mut String, config: &Config) {
     x.push_str("  </section>\n");
 }
 
-fn append_capture_section(x: &mut String, config: &Config) {
-    x.push_str("  <section name=\"capture\">\n");
-    opt(
-        x,
-        "mode",
-        config.capture.mode.as_str(),
-        "Terminal capture mode",
-        Some("vt100"),
-    );
-    opt(
-        x,
-        "alt_screen",
-        config.capture.alt_screen.as_str(),
-        "How to handle alternate screen (TUI apps)",
-        Some("drop,snapshot"),
-    );
-    x.push_str("  </section>\n");
-}
-
 fn append_execution_section(x: &mut String, config: &Config) {
     x.push_str("  <section name=\"execution\">\n");
     opt(
@@ -1915,7 +1895,28 @@ fn append_execution_section(x: &mut String, config: &Config) {
         x,
         "tool_timeout_seconds",
         &config.execution.tool_timeout_seconds.to_string(),
-        "Timeout for individual tool calls in seconds",
+        "Limit for run_command in seconds, at least 30; then nsh asks the user whether to wait",
+        None,
+    );
+    opt(
+        x,
+        "tool_timeout_extension_seconds",
+        &config.execution.tool_timeout_extension_seconds.to_string(),
+        "How much longer nsh waits when the user agrees",
+        None,
+    );
+    opt(
+        x,
+        "max_query_duration_seconds",
+        &config.execution.max_query_duration_seconds.to_string(),
+        "nsh asks whether to go on when a query takes longer than this",
+        None,
+    );
+    opt(
+        x,
+        "stall_timeout_seconds",
+        &config.execution.stall_timeout_seconds.to_string(),
+        "How long a command of the coding agent can be without output, at least 30",
         None,
     );
     opt(
@@ -2008,13 +2009,10 @@ fn append_installed_skills(x: &mut String, skills: &[crate::skills::Skill]) {
 
 fn append_memory_section(x: &mut String, config: &Config) {
     x.push_str("  <section name=\"memory\">\n");
-    opt(
-        x,
-        "enabled",
-        &config.memory.enabled.to_string(),
-        "Enable/disable persistent memory system",
-        Some("true,false"),
-    );
+    x.push_str(&format!(
+        "    <option key=\"enabled\" value=\"{}\" description=\"Enable/disable persistent memory system\" protected=\"true\" />\n",
+        config.memory.enabled
+    ));
     opt(
         x,
         "inject_prompt",
@@ -2054,13 +2052,6 @@ fn append_memory_section(x: &mut String, config: &Config) {
         "Number of episodic events before triggering reflection",
         None,
     );
-    opt(
-        x,
-        "reflection_interval_hours",
-        &config.memory.reflection_interval_hours.to_string(),
-        "Hours between automatic reflection runs",
-        None,
-    );
     x.push_str(&format!(
         "    <option key=\"ignore_paths\" value=\"({} patterns)\" description=\"Glob patterns for directories excluded from memory\" protected=\"true\" />\n",
         config.memory.ignore_paths.len()
@@ -2070,13 +2061,10 @@ fn append_memory_section(x: &mut String, config: &Config) {
 
 fn append_remote_section(x: &mut String, config: &Config) {
     x.push_str("  <section name=\"remote\">\n");
-    opt(
-        x,
-        "enabled",
-        &config.remote.enabled.to_string(),
-        "Enable iroh-based remote access for nsh mobile app",
-        Some("true,false"),
-    );
+    x.push_str(&format!(
+        "    <option key=\"enabled\" value=\"{}\" description=\"Enable iroh-based remote access for nsh mobile app\" protected=\"true\" />\n",
+        config.remote.enabled
+    ));
     x.push_str(&format!(
         "    <option key=\"allowed_keys\" value=\"({} keys)\" \
          description=\"Ed25519 public keys allowed to connect remotely\" \
@@ -3990,7 +3978,6 @@ model = "gpt-4"
             "web_search",
             "display",
             "redaction",
-            "capture",
             "execution",
             "db",
             "memory",
@@ -4003,6 +3990,13 @@ model = "gpt-4"
         }
         assert!(xml.contains("<mcp_servers"));
         assert!(xml.contains("<installed_skills"));
+        for key in ["memory.enabled", "remote.enabled"] {
+            assert!(is_setting_protected(key));
+            let section = format!("name=\"{}\"", key.split_once('.').unwrap().0);
+            let options = xml.split_once(&section).unwrap().1;
+            let enabled = options.lines().find(|line| line.contains("key=\"enabled\""));
+            assert!(enabled.unwrap().contains("protected=\"true\""), "{key}");
+        }
     }
 
     #[test]

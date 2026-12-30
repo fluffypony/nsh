@@ -44,8 +44,8 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "expected_timeout_seconds": {
                         "type": "integer",
-                        "description": "Your estimated time for this command to complete. Use this for long-running operations like installs, builds, or downloads. Default: 120.",
-                        "default": 120
+                        "description": "Your estimated time for this command to complete. Use this for long-running operations like installs, builds, or downloads. Default: 300.",
+                        "default": 300
                     }
                 },
                 "required": ["command", "explanation"]
@@ -280,8 +280,8 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "expected_timeout_seconds": {
                         "type": "integer",
-                        "description": "Expected maximum duration in seconds. Default: 30.",
-                        "default": 30
+                        "description": "Expected maximum duration in seconds. Default: 45.",
+                        "default": 45
                     }
                 },
                 "required": ["query"]
@@ -322,8 +322,8 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "expected_timeout_seconds": {
                         "type": "integer",
-                        "description": "Expected maximum duration in seconds. Default: 30.",
-                        "default": 30
+                        "description": "Expected maximum duration in seconds. Default: 45.",
+                        "default": 45
                     }
                 },
                 "required": ["action", "repo"]
