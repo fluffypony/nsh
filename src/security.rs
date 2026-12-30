@@ -110,7 +110,7 @@ fn split_unquoted(cmd: &str, separator: impl Fn(&[u8], Option<char>) -> usize) -
 
 /// Splits where the shell starts another pipeline: `;`, `&`, `&&`, `||`, a newline
 /// or a closing parenthesis (end of a subshell, a `case` pattern or `f()`).
-fn split_on_shell_operators(cmd: &str) -> Vec<String> {
+pub(crate) fn split_on_shell_operators(cmd: &str) -> Vec<String> {
     split_unquoted(cmd, |ahead, previous| match ahead {
         [b';' | b'\n' | b')', ..] => 1,
         [b'&', b'&', ..] | [b'|', b'|', ..] => 2,
@@ -121,7 +121,7 @@ fn split_on_shell_operators(cmd: &str) -> Vec<String> {
     })
 }
 
-fn split_on_pipes(pipeline: &str) -> Vec<String> {
+pub(crate) fn split_on_pipes(pipeline: &str) -> Vec<String> {
     split_unquoted(pipeline, |ahead, previous| match ahead {
         [b'|', b'&', ..] => 2,
         [b'|', ..] if previous != Some('>') => 1,
@@ -217,7 +217,7 @@ fn program_name(word: &str) -> String {
 /// The commands that `argv` can start: itself and, behind wrappers such as
 /// `sudo -u root` or `nice -n 5`, the command they run. A wrapper option may take
 /// the next word as its value, so that word and the one after it are both tried.
-fn started_commands<'a>(argv: &'a [&'a str]) -> Vec<&'a [&'a str]> {
+pub(crate) fn started_commands<'a>(argv: &'a [&'a str]) -> Vec<&'a [&'a str]> {
     let Some(start) = argv
         .iter()
         .position(|word| !is_env_assignment(word) && !SHELL_KEYWORDS.contains(word))

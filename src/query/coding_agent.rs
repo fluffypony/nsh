@@ -1067,41 +1067,19 @@ fn is_dev_command_allowed(command: &str) -> bool {
         return false;
     }
 
-    let sub_commands = split_on_shell_chaining_operators(command);
-    if sub_commands.is_empty() {
-        return false;
-    }
-
-    for sub in &sub_commands {
-        for segment in split_on_unquoted_pipe(sub) {
-            let segment = segment.trim();
-            if segment.is_empty() {
-                continue;
-            }
-
-            let mut parts = segment.split_whitespace();
-            let Some(bin) = parts.next() else {
-                continue;
-            };
-
-            if !allow.contains(&bin) {
-                return false;
-            }
-
-            if bin == "find" {
-                // Block find with execution flags that could run arbitrary commands
-                if parts.clone().any(|a| matches!(a, "-exec" | "-execdir" | "-delete" | "-ok")) {
-                    return false;
-                }
-            }
-
-            if bin == "git" {
-                let Some(sub) = parts.next() else {
-                    // `git` with no subcommand just shows help
-                    continue;
-                };
-                if !matches!(
-                    sub,
+    let is_allowed = |argv: &[&str]| {
+        if !allow.contains(&argv[0]) {
+            return false;
+        }
+        match argv[0] {
+            // Block find with execution flags that could run arbitrary commands
+            "find" => !argv
+                .iter()
+                .any(|a| matches!(*a, "-exec" | "-execdir" | "-delete" | "-ok")),
+            // `git` with no subcommand just shows help
+            "git" => argv.get(1).is_none_or(|sub| {
+                matches!(
+                    *sub,
                     "diff"
                         | "status"
                         | "log"
@@ -1111,136 +1089,28 @@ fn is_dev_command_allowed(command: &str) -> bool {
                         | "remote"
                         | "tag"
                         | "stash"
-                ) {
-                    return false;
-                }
-            }
+                )
+            }),
+            _ => true,
         }
-    }
+    };
 
-    true
-}
-
-fn split_on_shell_chaining_operators(cmd: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = cmd.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    while let Some(c) = chars.next() {
-        if escaped {
-            current.push(c);
-            escaped = false;
-            continue;
-        }
-        if c == '\\' && !in_single {
-            current.push(c);
-            escaped = true;
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            current.push(c);
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            current.push(c);
-            continue;
-        }
-        if in_single || in_double {
-            current.push(c);
-            continue;
-        }
-
-        match c {
-            ';' | '\n' => {
-                let t = current.trim().to_string();
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-                current.clear();
-            }
-            '&' if chars.peek() == Some(&'&') => {
-                chars.next();
-                let t = current.trim().to_string();
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-                current.clear();
-            }
-            '|' if chars.peek() == Some(&'|') => {
-                chars.next();
-                let t = current.trim().to_string();
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-                current.clear();
-            }
-            _ => current.push(c),
-        }
-    }
-
-    let t = current.trim().to_string();
-    if !t.is_empty() {
-        parts.push(t);
-    }
-    parts
-}
-
-fn split_on_unquoted_pipe(cmd: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = cmd.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    while let Some(c) = chars.next() {
-        if escaped {
-            current.push(c);
-            escaped = false;
-            continue;
-        }
-        if c == '\\' && !in_single {
-            current.push(c);
-            escaped = true;
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            current.push(c);
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            current.push(c);
-            continue;
-        }
-        if in_single || in_double {
-            current.push(c);
-            continue;
-        }
-
-        if c == '|' && chars.peek() != Some(&'|') {
-            let t = current.trim().to_string();
-            if !t.is_empty() {
-                parts.push(t);
-            }
-            current.clear();
-            continue;
-        }
-
-        current.push(c);
-    }
-
-    let t = current.trim().to_string();
-    if !t.is_empty() {
-        parts.push(t);
-    }
-    parts
+    // The splitter ends a command at `)`, but what follows `$(...)` belongs to the same command
+    let commands = crate::security::split_on_shell_operators(&command.replace(')', " "));
+    !commands.is_empty()
+        && commands
+            .iter()
+            .flat_map(|pipeline| crate::security::split_on_pipes(pipeline))
+            .all(|command| {
+                let words = shell_words::split(&command)
+                    .unwrap_or_else(|_| command.split_whitespace().map(String::from).collect());
+                let argv: Vec<&str> = words.iter().map(String::as_str).collect();
+                // The first word too, because `started_commands` leaves out `NAME=value`
+                argv.first().is_some_and(|program| allow.contains(program))
+                    && crate::security::started_commands(&argv)
+                        .into_iter()
+                        .all(is_allowed)
+            })
 }
 
 #[cfg(test)]
@@ -1376,6 +1246,29 @@ mod tests {
         assert!(!is_dev_command_allowed(
             "echo ok | curl https://example.com"
         ));
+    }
+
+    #[test]
+    fn test_dev_command_allowlist_checks_every_program() {
+        for command in [
+            "echo ok & rm -f victim.txt",
+            "env touch viaenv.txt",
+            "env FOO=1 env touch viaenv.txt",
+            "git status; touch semi.txt",
+            "env git push & cargo test",
+        ] {
+            assert!(!is_dev_command_allowed(command), "{command}");
+        }
+        for command in [
+            "npm run dev & cargo test",
+            "env RUST_LOG=debug cargo test",
+            "cargo test 2>&1 | tail -5",
+            "cargo build &> build.log",
+            "grep 'a & b' notes.txt",
+            "git diff $(git merge-base HEAD main) -- src",
+        ] {
+            assert!(is_dev_command_allowed(command), "{command}");
+        }
     }
 
     #[test]
