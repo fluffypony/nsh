@@ -677,19 +677,10 @@ fn update_sidecar() {
 /// How long the daemon runs without local clients.
 const IDLE_LIMIT: Duration = Duration::from_secs(300);
 
-/// The settings as they are in the file now, because the daemon runs for days. None while
-/// the file has a mistake: `Config::load` then gives the defaults, which can name another
-/// provider, lack the user's redaction patterns and have remote access off.
-fn reload_config() -> Option<crate::config::Config> {
-    let text = std::fs::read_to_string(crate::config::Config::path()).unwrap_or_default();
-    toml::from_str::<toml::Table>(&text).ok()?;
-    crate::config::Config::load().ok()
-}
-
 /// Remote access keeps an idle daemon up, because nothing on this machine would start
 /// it again for a remote device. The user can switch it off while the daemon runs.
 fn remote_access_is_on() -> bool {
-    cfg!(feature = "remote") && reload_config().is_none_or(|config| config.remote.enabled)
+    cfg!(feature = "remote") && crate::config::Config::reload().is_none_or(|config| config.remote.enabled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -819,7 +810,7 @@ fn spawn_final_memory_flush(
     config: crate::config::Config,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let config = reload_config().unwrap_or(config);
+        let config = crate::config::Config::reload().unwrap_or(config);
         let flushed = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1089,7 +1080,7 @@ fn run_memory_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if let Some(current) = reload_config() {
+        if let Some(current) = crate::config::Config::reload() {
             config = current;
         }
         let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);

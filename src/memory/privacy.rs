@@ -1,4 +1,5 @@
 use crate::memory::types::ShellEvent;
+use std::sync::{Mutex, PoisonError};
 
 /// A pattern that names a folder also covers everything below that folder.
 pub fn is_ignored_path(path: &str, patterns: &[String]) -> bool {
@@ -30,9 +31,14 @@ pub fn load_ignore_patterns() -> Vec<String> {
     }
 }
 
-/// The settings of the user as they are now: the daemon runs for days.
+/// The settings of the user as they are now, or as they were before a mistake in the file.
 pub fn redaction_settings() -> crate::config::RedactionConfig {
-    crate::config::Config::load().unwrap_or_default().redaction
+    static LAST: Mutex<Option<crate::config::RedactionConfig>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(config) = crate::config::Config::reload() {
+        *last = Some(config.redaction);
+    }
+    last.clone().unwrap_or_default()
 }
 
 pub fn redact_secrets_for_memory(text: &str) -> String {
@@ -202,11 +208,15 @@ mod tests {
 
         // The daemon keeps running when the user changes the settings.
         let config = home.path().join(".nsh/config.toml");
-        std::fs::write(config, "[redaction]\npatterns = ['EMCA-\\d+']\n").unwrap();
-        let events = [event("open EMCA-9", 0, None), event("open EMCA-9", 1, None)];
-        let prompts = all_prompts(&memory, &events).await;
-        assert!(prompts.contains("open [REDACTED]"), "{prompts}");
-        assert!(!prompts.contains("EMCA-9"), "{prompts}");
+        // A mistake in the file leaves the last valid settings in place.
+        for text in ["[redaction]\npatterns = ['EMCA-\\d+']\n", "[redaction"] {
+            std::fs::write(&config, text).unwrap();
+            let memory = MemorySystem::open_in_memory().unwrap();
+            let events = [event("open EMCA-9", 0, None), event("open EMCA-9", 1, None)];
+            let prompts = all_prompts(&memory, &events).await;
+            assert!(prompts.contains("open [REDACTED]"), "{prompts}");
+            assert!(!prompts.contains("EMCA-9"), "{prompts}");
+        }
     }
 
     /// The prompt shows a marker in place of a secret, and the model can copy only that.

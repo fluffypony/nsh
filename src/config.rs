@@ -1467,6 +1467,15 @@ impl Config {
         Ok(config)
     }
 
+    /// The settings as they are in the file now, for the daemon, which runs for days. None
+    /// while the file has a mistake: `load` then gives the defaults, which can name another
+    /// provider, lack the user's redaction patterns and have remote access off.
+    pub fn reload() -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
+        toml::from_str::<toml::Table>(&text).ok()?;
+        Self::load().ok()
+    }
+
     pub fn path() -> PathBuf {
         #[cfg(windows)]
         {
