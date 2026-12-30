@@ -341,19 +341,6 @@ fn restart_marker_path() -> std::path::PathBuf {
     crate::config::Config::nsh_dir().join("nshd_restart_pending")
 }
 
-fn apply_restart_cooldown(restart_marker: &std::path::Path) {
-    if let Ok(content) = std::fs::read_to_string(restart_marker) {
-        if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(content.trim()) {
-            let age = chrono::Utc::now().signed_duration_since(timestamp);
-            if age.num_seconds() < 5 {
-                let wait = 5 - age.num_seconds();
-                std::thread::sleep(Duration::from_secs(wait as u64));
-            }
-        }
-        let _ = std::fs::remove_file(restart_marker);
-    }
-}
-
 fn acquire_global_daemon_lock() -> anyhow::Result<Option<std::fs::File>> {
     let lock_path = crate::daemon::global_daemon_lock_path();
     let lock_file = std::fs::OpenOptions::new()
@@ -690,7 +677,6 @@ fn run_global_accept_loop(
     restart_pending: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     idle_limit: Option<Duration>,
-    drain_limit: Duration,
     state_bus: Arc<crate::runtime::state_bus::StateBus>,
 ) -> anyhow::Result<()> {
     const MAX_GLOBAL_CONNS: usize = 32;
@@ -701,8 +687,6 @@ fn run_global_accept_loop(
         let hup_flag = Arc::clone(&restart_pending);
         signal_hook::flag::register(signal_hook::consts::SIGHUP, hup_flag)?;
     }
-
-    let mut restart_requested_at: Option<Instant> = None;
 
     loop {
         if stop_requested.load(Ordering::Relaxed) {
@@ -741,32 +725,8 @@ fn run_global_accept_loop(
                     break;
                 }
                 if restart_pending.load(Ordering::Relaxed) {
-                    if restart_requested_at.is_none() {
-                        restart_requested_at = Some(Instant::now());
-                        log_daemon(
-                            "server.lifecycle",
-                            "restart requested, draining connections...",
-                        );
-                        std::thread::sleep(Duration::from_secs(2));
-                    }
-                    let drained = active_conns.load(Ordering::Relaxed) == 0;
-                    let timed_out = restart_requested_at
-                        .map(|started| started.elapsed() > drain_limit)
-                        .unwrap_or(false);
-                    if drained || timed_out {
-                        if !drained {
-                            log_daemon(
-                                "server.lifecycle",
-                                "drain timeout, force exiting for restart",
-                            );
-                        } else {
-                            log_daemon(
-                                "server.lifecycle",
-                                "all connections drained, exiting for restart",
-                            );
-                        }
-                        break;
-                    }
+                    log_daemon("server.lifecycle", "restart requested");
+                    break;
                 }
                 // Deleting the marker makes it ask for one restart, not for one after another.
                 if std::fs::remove_file(restart_marker_path()).is_ok() {
@@ -841,13 +801,13 @@ fn spawn_final_memory_flush(
     })
 }
 
-fn maybe_reexec_global_daemon(
-    restart_pending: &Arc<AtomicBool>,
-    restart_cooldown_marker: &std::path::Path,
-) {
+fn maybe_reexec_global_daemon(restart_pending: &Arc<AtomicBool>) {
     if !restart_pending.load(Ordering::Relaxed) {
         return;
     }
+    // An installer may still be writing the new program, and one restart must not follow
+    // another without a pause. A client that needs a daemon now starts one itself.
+    std::thread::sleep(Duration::from_secs(2));
 
     let args: Vec<String> = std::env::args().collect();
     let core_path = crate::config::Config::nsh_dir()
@@ -869,7 +829,6 @@ fn maybe_reexec_global_daemon(
             return;
         }
     };
-    let _ = std::fs::write(restart_cooldown_marker, chrono::Utc::now().to_rfc3339());
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(&target).args(&args[1..]).exec();
     tracing::info!("nshd re-exec failed: {err}");
@@ -877,8 +836,6 @@ fn maybe_reexec_global_daemon(
 
 pub fn run_global_daemon() -> anyhow::Result<()> {
     log_daemon("server.lifecycle", "starting global daemon");
-    let restart_cooldown_marker = crate::config::Config::nsh_dir().join("nshd-restart-at");
-    apply_restart_cooldown(&restart_cooldown_marker);
 
     let lock_file = match acquire_global_daemon_lock()? {
         Some(lock_file) => lock_file,
@@ -963,7 +920,6 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Arc::clone(&restart_pending),
         stop_requested,
         idle_limit(&config),
-        Duration::from_secs(10),
         Arc::clone(&state_bus),
     )?;
 
@@ -977,9 +933,11 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     drop(write_tx);
     drop(read_tx);
     drop(memory_tx);
+    // The writer ends when the last open request has its answer.
+    let restarting = restart_pending.load(Ordering::Relaxed);
+    let patience = Duration::from_secs(if restarting { 10 } else { 2 });
+    wait_for_thread(&write_thread, Instant::now() + patience);
     let deadline = Instant::now() + Duration::from_secs(5);
-    // An open connection keeps the writer alive. Leave time for the flush.
-    wait_for_thread(&write_thread, deadline - Duration::from_secs(3));
     wait_for_thread(&spawn_final_memory_flush(memory, config.clone()), deadline);
     wait_for_thread(&memory_thread, deadline);
     for thread in &read_threads {
@@ -987,7 +945,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     }
     log_daemon("server.lifecycle", "stopped global daemon");
 
-    maybe_reexec_global_daemon(&restart_pending, &restart_cooldown_marker);
+    maybe_reexec_global_daemon(&restart_pending);
     Ok(())
 }
 
@@ -2511,7 +2469,7 @@ pub(crate) mod tests_lifecycle {
         }
     }
 
-    fn start_accept_loop(idle_limit: Option<Duration>, drain_limit: Duration) -> RunningLoop {
+    fn start_accept_loop(idle_limit: Option<Duration>) -> RunningLoop {
         let (_, listener) = bind_global_listener().expect("bind");
         let active_conns = Arc::new(AtomicUsize::new(0));
         let restart_pending = Arc::new(AtomicBool::new(false));
@@ -2532,7 +2490,6 @@ pub(crate) mod tests_lifecycle {
                 restart,
                 stop,
                 idle_limit,
-                drain_limit,
                 Arc::default(),
             )
             .expect("accept loop");
@@ -2627,7 +2584,7 @@ pub(crate) mod tests_lifecycle {
     #[serial]
     fn restart_goes_ahead_although_a_connection_stays_open() {
         let _home = temp_home();
-        let running = start_accept_loop(None, Duration::from_secs(3));
+        let running = start_accept_loop(None);
         let _open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
             running.active_conns.load(Ordering::Relaxed) == 1
@@ -2652,7 +2609,7 @@ pub(crate) mod tests_lifecycle {
         let marker = crate::config::Config::nsh_dir().join("nshd_restart_pending");
         std::fs::write(&marker, "").unwrap();
 
-        let running = start_accept_loop(None, Duration::from_secs(3));
+        let running = start_accept_loop(None);
 
         assert!(running.ended.recv_timeout(Duration::from_secs(10)).is_ok());
         assert!(running.restart_pending.load(Ordering::Relaxed));
@@ -2683,9 +2640,9 @@ pub(crate) mod tests_lifecycle {
         config.remote.enabled = true;
         assert_eq!(idle_limit(&config), None);
 
-        let running = start_accept_loop(Some(Duration::from_millis(200)), Duration::ZERO);
+        let running = start_accept_loop(Some(Duration::from_millis(200)));
         assert!(running.ended.recv_timeout(Duration::from_secs(5)).is_ok());
-        let running = start_accept_loop(None, Duration::ZERO);
+        let running = start_accept_loop(None);
         assert!(running.ended.recv_timeout(Duration::from_millis(600)).is_err());
     }
 
@@ -2836,7 +2793,7 @@ pub(crate) mod tests_lifecycle {
         old.signal(libc::SIGHUP);
 
         assert!(
-            wait_until(Duration::from_secs(6), || {
+            wait_until(Duration::from_secs(1), || {
                 !crate::daemon::global_daemon_socket_path().exists()
             }),
             "clients still go to the daemon that is about to exit"
@@ -2849,6 +2806,52 @@ pub(crate) mod tests_lifecycle {
             }),
             "remembered: {:?}",
             remembered_commands()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn restart_makes_room_at_once_and_still_answers_an_open_request() {
+        let _home = temp_home();
+        let old = DaemonProcess::start(1);
+        let socket = crate::daemon::global_daemon_socket_path();
+        let mut open = UnixStream::connect(&socket).expect("connect");
+        open.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Time for the daemon to accept it.
+        std::thread::sleep(Duration::from_millis(500));
+
+        old.signal(libc::SIGHUP);
+
+        assert!(
+            wait_until(Duration::from_secs(1), || !socket.exists()),
+            "clients still go to the daemon that is about to exit"
+        );
+        // Fails if the old daemon still holds the lock.
+        let _new = DaemonProcess::start(1);
+        nsh_proto::sync_framing::write_message(&mut open, &DaemonRequest::Status).unwrap();
+        let answer = nsh_proto::sync_framing::read_message(&mut open).expect("answer");
+        let DaemonResponse::Ok { data: Some(status) } = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(status["pid"], old.0.id());
+    }
+
+    #[test]
+    #[serial]
+    fn restarted_daemon_is_back_soon() {
+        let _home = temp_home();
+        let daemon = DaemonProcess::start(1);
+        let socket = crate::daemon::global_daemon_socket_path();
+
+        daemon.signal(libc::SIGHUP);
+
+        let start = Instant::now();
+        assert!(wait_until(Duration::from_secs(4), || !socket.exists()));
+        assert!(
+            wait_until(Duration::from_secs(6).saturating_sub(start.elapsed()), || {
+                ask_daemon(&DaemonRequest::Status).is_some()
+            }),
+            "a client gives up before the daemon is back"
         );
     }
 
