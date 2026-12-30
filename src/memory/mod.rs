@@ -263,9 +263,13 @@ impl MemorySystem {
         self.maintenance().bootstrap_scan(llm).await
     }
 
-    /// Also forgets the commands that still wait for the model.
-    pub fn clear_all(&self) -> anyhow::Result<()> {
+    /// Forgets the commands that still wait for the model.
+    pub fn forget_waiting_commands(&self) {
         self.ingestion_buffer.lock().unwrap().flush();
+    }
+
+    pub fn clear_all(&self) -> anyhow::Result<()> {
+        self.forget_waiting_commands();
         let conn = self.db.lock().unwrap();
         store::access::MemoryStoreAccess::new(&conn).clear_all()
     }
@@ -707,6 +711,68 @@ mod tests {
             !mem.should_flush_ingestion(),
             "should not flush with empty buffer"
         );
+    }
+
+    /// The user clears the memories through another daemon before this model answers.
+    struct ClearedMeanwhile {
+        other_daemon: MemorySystem,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl llm_adapter::MemoryLlmClient for ClearedMeanwhile {
+        async fn complete_json(&self, prompt: &str) -> anyhow::Result<serde_json::Value> {
+            self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.other_daemon.clear_all()?;
+            if prompt.starts_with("Summarize this config file") {
+                return Ok(serde_json::json!({"summary": "edits with vim", "keywords": "vim"}));
+            }
+            Ok(serde_json::json!([
+                {"op": "CoreAppend", "label": "human", "content": "has a secret plan"},
+                {"op": "SemanticInsert", "name": "plan", "category": "work",
+                 "summary": "a secret plan", "details": null, "search_keywords": "plan"}
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_model_that_answers_after_a_clear_brings_nothing_back() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        for name in [".zshrc", ".bashrc"] {
+            std::fs::write(home.path().join(name), "export EDITOR=vim\n").unwrap();
+        }
+        let file = home.path().join("nsh.db");
+        let mem = MemorySystem::open(test_config(), file.clone()).unwrap();
+        let llm = ClearedMeanwhile {
+            other_daemon: MemorySystem::open(test_config(), file).unwrap(),
+            requests: Default::default(),
+        };
+        let left = || {
+            let mut left = mem.export_all().unwrap();
+            left["core"].as_array_mut().unwrap().retain(|block| block["value"] != "");
+            left.as_object_mut().unwrap().retain(|_, rows| rows != &serde_json::json!([]));
+            left
+        };
+        let requests = || llm.requests.load(std::sync::atomic::Ordering::Relaxed);
+
+        mem.record_event(ingestion::make_test_event("ls", 0));
+        mem.record_event(ingestion::make_test_event("make plan", 1));
+        mem.flush_ingestion(&llm).await.unwrap();
+        assert_eq!((requests(), left()), (1, serde_json::json!({})), "commands");
+
+        let event = ingestion::fast_path_episodic(&ingestion::make_test_event("make plan", 1));
+        store::episodic::insert(&mem.db.lock().unwrap(), &event).unwrap();
+        mem.run_reflection(&llm).await.unwrap();
+        assert_eq!((requests(), left()), (2, serde_json::json!({})), "reflection");
+
+        mem.bootstrap_scan(&llm).await.unwrap();
+        assert_eq!((requests(), left()), (3, serde_json::json!({})), "scan");
+        assert!(mem.has_bootstrapped(), "the next start would scan again");
+
+        mem.bootstrap_scan(&MockLlm).await.unwrap();
+        assert_eq!(left()["resource"].as_array().unwrap().len(), 2, "a scan after the clear");
     }
 
     #[test]

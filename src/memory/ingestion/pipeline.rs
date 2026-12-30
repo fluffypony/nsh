@@ -70,6 +70,8 @@ impl<'a> MemoryIngestionPipeline<'a> {
         if !self.is_recording() {
             return Ok(());
         }
+        // Read before the events leave the buffer, because a clear empties only the buffer.
+        let clears = self.clears()?;
         let events = {
             let mut buffer = self.buffer.lock().unwrap();
             if buffer.is_empty() {
@@ -77,13 +79,27 @@ impl<'a> MemoryIngestionPipeline<'a> {
             }
             buffer.flush()
         };
-        self.ingest_batch(&events, llm).await?;
+        self.ingest(&events, clears, llm).await?;
         Ok(())
     }
 
     pub async fn ingest_batch(
         &self,
         events: &[ShellEvent],
+        llm: &dyn MemoryLlmClient,
+    ) -> anyhow::Result<Vec<MemoryOp>> {
+        self.ingest(events, self.clears()?, llm).await
+    }
+
+    fn clears(&self) -> anyhow::Result<i64> {
+        MemoryStoreAccess::new(&self.db.lock().unwrap()).clears()
+    }
+
+    /// Stores nothing more if the user has cleared memories since `clears` was read.
+    async fn ingest(
+        &self,
+        events: &[ShellEvent],
+        clears: i64,
         llm: &dyn MemoryLlmClient,
     ) -> anyhow::Result<Vec<MemoryOp>> {
         if !self.is_recording() {
@@ -101,10 +117,11 @@ impl<'a> MemoryIngestionPipeline<'a> {
             let decision = crate::memory::ingestion::router::route(&event);
             if ingestion::can_fast_path(&event) && decision.only_episodic() {
                 let episodic = ingestion::fast_path_episodic(&event);
-                let merge_id = {
-                    let conn = self.db.lock().unwrap();
-                    ingestion::consolidator::find_merge_candidate(&conn, &episodic, 30)?
+                let conn = self.db.lock().unwrap();
+                let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)? else {
+                    return Ok(all_ops);
                 };
+                let merge_id = ingestion::consolidator::find_merge_candidate(&tx, &episodic, 30)?;
                 let op = if let Some(target_id) = merge_id {
                     MemoryOp::EpisodicMerge {
                         target_id,
@@ -115,8 +132,8 @@ impl<'a> MemoryIngestionPipeline<'a> {
                 } else {
                     MemoryOp::EpisodicInsert { event: episodic }
                 };
-                let conn = self.db.lock().unwrap();
-                MemoryStoreAccess::new(&conn).apply_op(&op)?;
+                MemoryStoreAccess::new(&tx).apply_op(&op)?;
+                tx.commit()?;
                 all_ops.push(op);
             } else {
                 complex_events.push(event);
@@ -137,7 +154,10 @@ impl<'a> MemoryIngestionPipeline<'a> {
             // Until it answers, plain episodes hold the place of these events.
             let placeholders = {
                 let conn = self.db.lock().unwrap();
-                complex_events
+                let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)? else {
+                    return Ok(all_ops);
+                };
+                let placeholders = complex_events
                     .iter()
                     .map(|event| {
                         let mut event = event.clone();
@@ -146,9 +166,11 @@ impl<'a> MemoryIngestionPipeline<'a> {
                             .as_deref()
                             .map(crate::memory::privacy::redact_secrets_for_memory);
                         let episode = ingestion::fast_path_episodic(&event);
-                        crate::memory::store::episodic::insert(&conn, &episode)
+                        crate::memory::store::episodic::insert(&tx, &episode)
                     })
-                    .collect::<anyhow::Result<Vec<_>>>()?
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                tx.commit()?;
+                placeholders
             };
 
             let ops = ingestion::extractor::extract_memory_ops(
@@ -162,11 +184,18 @@ impl<'a> MemoryIngestionPipeline<'a> {
             .await?;
 
             let conn = self.db.lock().unwrap();
-            let store = MemoryStoreAccess::new(&conn);
-            for op in &ops {
-                store.apply_op(op)?;
-            }
-            crate::memory::store::episodic::delete(&conn, &placeholders)?;
+            let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)? else {
+                return Ok(all_ops);
+            };
+            let store = MemoryStoreAccess::new(&tx);
+            let stored = ops
+                .iter()
+                .try_for_each(|op| store.apply_op(op))
+                .and_then(|()| crate::memory::store::episodic::delete(&tx, &placeholders));
+            // What came before a failure stays.
+            let committed = tx.commit();
+            stored?;
+            committed?;
             all_ops.extend(ops);
         }
 
@@ -179,10 +208,10 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::memory::ingestion::IngestionBuffer;
-    use crate::memory::test_support::{setup_memory, MockLlm};
+    use crate::memory::test_support::{setup_memory, MockLlm, RecordingLlm};
     use crate::memory::types::{MemoryOp, ShellEvent, ShellEventType};
 
-    use super::MemoryIngestionPipeline;
+    use super::{MemoryIngestionPipeline, MemoryStoreAccess};
 
     fn make_event(cmd: &str, exit_code: i32) -> ShellEvent {
         crate::memory::ingestion::make_test_event(cmd, exit_code)
@@ -412,6 +441,24 @@ mod tests {
         let saved = episodes(&db);
         assert_eq!(saved.len(), 1, "{saved:?}");
         assert_eq!(saved[0].summary, "Publishing failed: not logged in");
+    }
+
+    /// The clear comes when the events have left the buffer and nobody has asked the model yet.
+    #[tokio::test]
+    async fn commands_on_their_way_to_the_model_are_cleared_too() {
+        let (db, config) = setup_memory();
+        let buffer = Mutex::new(IngestionBuffer::new(15, 60));
+        let pipeline = MemoryIngestionPipeline::new(&db, &config, &buffer, &[]);
+        let clears = pipeline.clears().unwrap();
+        MemoryStoreAccess::new(&db.lock().unwrap()).clear_all().unwrap();
+        let llm = RecordingLlm::default();
+
+        for event in [make_event("ls", 0), make_event("cargo publish", 101)] {
+            assert!(pipeline.ingest(&[event], clears, &llm).await.unwrap().is_empty());
+        }
+
+        assert_eq!(*llm.prompts.lock().unwrap(), Vec::<String>::new());
+        assert!(episodes(&db).is_empty(), "{:?}", episodes(&db));
     }
 
     #[test]

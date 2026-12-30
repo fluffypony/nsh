@@ -30,8 +30,9 @@ impl<'a> MemoryMaintenance<'a> {
         &self,
         llm: &dyn MemoryLlmClient,
     ) -> anyhow::Result<ReflectionReport> {
-        let (unconsolidated, core, semantic, procedural) = {
+        let (clears, unconsolidated, core, semantic, procedural) = {
             let conn = self.db.lock().unwrap();
+            let clears = MemoryStoreAccess::new(&conn).clears()?;
             let unconsolidated = crate::memory::store::episodic::list_unconsolidated(&conn, 100)?;
             if unconsolidated.is_empty() {
                 return Ok(ReflectionReport::default());
@@ -39,7 +40,7 @@ impl<'a> MemoryMaintenance<'a> {
             let core = crate::memory::store::core::get_all(&conn)?;
             let semantic = crate::memory::store::semantic::list_all(&conn)?;
             let procedural = crate::memory::store::procedural::list_all(&conn)?;
-            (unconsolidated, core, semantic, procedural)
+            (clears, unconsolidated, core, semantic, procedural)
         };
 
         let prompt =
@@ -85,7 +86,10 @@ impl<'a> MemoryMaintenance<'a> {
         let mut report = ReflectionReport::default();
         let ids: Vec<String> = unconsolidated.iter().map(|event| event.id.clone()).collect();
         let conn = self.db.lock().unwrap();
-        let store = MemoryStoreAccess::new(&conn);
+        let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)? else {
+            return Ok(report);
+        };
+        let store = MemoryStoreAccess::new(&tx);
         for op in &ops {
             if store.apply_op(op).is_ok() {
                 report.ops_applied += 1;
@@ -96,18 +100,19 @@ impl<'a> MemoryMaintenance<'a> {
         // Only mark events as consolidated when all ops succeeded (or LLM
         // returned an empty ops list, meaning nothing needed consolidation).
         if report.ops_failed == 0 {
-            crate::memory::store::episodic::mark_consolidated(&conn, &ids)?;
+            crate::memory::store::episodic::mark_consolidated(&tx, &ids)?;
         }
-        let _ = conn.execute(
+        let _ = tx.execute(
             "INSERT INTO memory_config(key, value) VALUES('last_reflection_at', datetime('now')) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![],
         );
-        let _ = conn.execute(
+        let _ = tx.execute(
             "INSERT INTO memory_config(key, value) VALUES('reflection_runs', '1') \
              ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
             rusqlite::params![],
         );
+        tx.commit()?;
         Ok(report)
     }
 
@@ -126,6 +131,7 @@ impl<'a> MemoryMaintenance<'a> {
         ];
 
         let mut report = BootstrapReport::default();
+        let clears = MemoryStoreAccess::new(&self.db.lock().unwrap()).clears()?;
 
         for (filename, description) in &config_files {
             let path = home.join(filename);
@@ -162,8 +168,11 @@ impl<'a> MemoryMaintenance<'a> {
                 let path_str = path.to_string_lossy().to_string();
                 let hash = crate::memory::bootstrap::compute_hash(&content);
                 let conn = self.db.lock().unwrap();
+                let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)? else {
+                    break;
+                };
                 crate::memory::store::resource::store(
-                    &conn,
+                    &tx,
                     &crate::memory::store::resource::ResourceWrite {
                         resource_type: "config",
                         file_path: Some(&path_str),
@@ -174,22 +183,26 @@ impl<'a> MemoryMaintenance<'a> {
                         search_keywords: &keywords,
                     },
                 )?;
+                tx.commit()?;
                 report.files_scanned += 1;
             }
         }
 
         let tools = crate::memory::bootstrap::detect_installed_tools();
-        if !tools.is_empty() {
+        let conn = self.db.lock().unwrap();
+        if !tools.is_empty()
+            && let Some(tx) = MemoryStoreAccess::new(&conn).begin_unless_cleared(clears)?
+        {
             let env_text = format!("Installed tools: {}", tools.join(", "));
-            let conn = self.db.lock().unwrap();
             crate::memory::store::core::append(
-                &conn,
+                &tx,
                 crate::memory::types::CoreLabel::Environment,
                 &env_text,
             )?;
+            tx.commit()?;
         }
 
-        let conn = self.db.lock().unwrap();
+        // Also after a clear, or the next start of the daemon would scan again.
         conn.execute(
             "INSERT OR REPLACE INTO memory_config (key, value) VALUES ('last_bootstrap_at', datetime('now'))",
             [],

@@ -1852,9 +1852,15 @@ fn try_execute_write(
                 )));
             }
             audit_sensitive_daemon_action(&caller, "memory_clear_by_type", memory_type.as_str())?;
+            if memory_type == crate::memory::types::MemoryType::Episodic {
+                memory.forget_waiting_commands();
+            }
+            let tx = db.conn.unchecked_transaction()?;
+            crate::memory::store::access::MemoryStoreAccess::new(&tx).count_clear()?;
             db.clear_memories_by_type(memory_type).with_context(|| {
                 format!("failed to clear {} memory records", memory_type.as_str())
             })?;
+            tx.commit()?;
             Ok(DaemonResponse::ok())
         }
         DaemonRequest::RunDoctor {
@@ -2741,6 +2747,21 @@ pub(crate) mod tests_lifecycle {
             }
         }
 
+        /// For the database in the HOME of the current test.
+        fn on_disk() -> Self {
+            let db = crate::db::Db::open().expect("open db");
+            let file = crate::config::Config::nsh_dir().join("nsh.db");
+            let memory = crate::memory::MemorySystem::open(Default::default(), file);
+            Self { db, memory: memory.expect("open memory") }
+        }
+
+        fn clear(&self, memory_type: crate::memory::types::MemoryType) {
+            let caller = Default::default();
+            let request = DaemonRequest::MemoryClearByType { memory_type, confirmed: true, caller };
+            let response = self.execute(request);
+            assert!(matches!(response, DaemonResponse::Ok { .. }), "{response:?}");
+        }
+
         fn execute(&self, request: DaemonRequest) -> DaemonResponse {
             let (memory_tx, _memory_rx) = mpsc::channel();
             execute_write(
@@ -2765,6 +2786,42 @@ pub(crate) mod tests_lifecycle {
             self.0.lock().unwrap().push(prompt.to_string());
             Ok(serde_json::json!([]))
         }
+    }
+
+    /// The user clears the semantic memories before this model answers.
+    struct ClearedMeanwhile;
+
+    #[async_trait::async_trait]
+    impl crate::memory::llm_adapter::MemoryLlmClient for ClearedMeanwhile {
+        async fn complete_json(&self, _prompt: &str) -> anyhow::Result<serde_json::Value> {
+            Writer::on_disk().clear(crate::memory::types::MemoryType::Semantic);
+            Ok(serde_json::json!([{
+                "op": "SemanticInsert", "name": "plan", "category": "work",
+                "summary": "a secret plan", "details": null, "search_keywords": "plan"
+            }]))
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn clearing_one_type_of_memories_brings_none_of_them_back() {
+        let _home = temp_home();
+        let writer = Writer::on_disk();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let counts = || {
+            let stats = writer.memory.stats().unwrap();
+            (stats.episodic_count, stats.semantic_count)
+        };
+
+        writer.execute(failed_command("make plan"));
+        runtime.block_on(writer.memory.flush_ingestion(&ClearedMeanwhile)).unwrap();
+        assert_eq!(counts(), (1, 0), "only the command itself stays");
+
+        writer.execute(failed_command("make other"));
+        writer.clear(crate::memory::types::MemoryType::Episodic);
+        let llm = RecordingLlm::default();
+        runtime.block_on(writer.memory.flush_ingestion(&llm)).unwrap();
+        assert_eq!((counts(), llm.0.lock().unwrap().len()), ((0, 0), 0));
     }
 
     #[test]

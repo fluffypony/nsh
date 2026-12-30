@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 
 use crate::memory::search;
@@ -94,10 +94,42 @@ impl<'a> MemoryStoreAccess<'a> {
         })
     }
 
+    /// How often the user has cleared memories.
+    pub fn clears(&self) -> anyhow::Result<i64> {
+        let clears = self
+            .conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM memory_config WHERE key = 'clears'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(clears.unwrap_or(0))
+    }
+
+    /// Belongs to each clear, in the same transaction.
+    pub fn count_clear(&self) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO memory_config (key, value) VALUES ('clears', '1') \
+             ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// A transaction to store what a model made of older data. None if the user has cleared
+    /// memories since `clears` was read, also when that went through another daemon.
+    pub fn begin_unless_cleared(&self, clears: i64) -> anyhow::Result<Option<Transaction<'a>>> {
+        let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Immediate)?;
+        Ok((self.clears()? == clears).then_some(tx))
+    }
+
     /// The mark of the first scan stays. Without it, the next start of the daemon would fill the
     /// memory from the user's config files again.
     pub fn clear_all(&self) -> anyhow::Result<()> {
-        self.conn.execute_batch(
+        let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Immediate)?;
+        self.count_clear()?;
+        tx.execute_batch(
             "DELETE FROM episodic_memory;
              DELETE FROM semantic_memory;
              DELETE FROM procedural_memory;
@@ -106,6 +138,7 @@ impl<'a> MemoryStoreAccess<'a> {
              UPDATE core_memory SET value = '', updated_at = datetime('now');
              DELETE FROM memory_config WHERE key IN ('last_decay_at', 'last_reflection_at');",
         )?;
+        tx.commit()?;
         Ok(())
     }
 
