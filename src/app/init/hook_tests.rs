@@ -110,6 +110,7 @@ struct Shell {
     terminal: OwnedFd,
     display: vt100::Parser,
     output: Vec<u8>,
+    answers_status_requests: bool,
 }
 
 impl Shell {
@@ -165,6 +166,7 @@ impl Shell {
             terminal: pty.master,
             display: vt100::Parser::new(size.ws_row, size.ws_col, 0),
             output: Vec::new(),
+            answers_status_requests: true,
         }
     }
 
@@ -193,6 +195,9 @@ impl Shell {
         if new.contains("\x1b[6n") {
             let (row, column) = self.display.screen().cursor_position();
             self.send(&format!("\x1b[{};{}R", row + 1, column + 1));
+        }
+        if self.answers_status_requests && new.contains("\x1b[5n") {
+            self.send("\x1b[0n");
         }
         true
     }
@@ -541,6 +546,41 @@ fn bash_records_on_after_a_reload() {
         assert_eq!(shell.text("status"), "0\n0\n1\n0\n");
         assert_eq!(shell.exit("exit"), Some(0));
         assert_eq!(shell.called("session end").len(), 1);
+    }
+}
+
+/// Writes `a\tb\c`, `"x y"`, `;` and `é` with one command and `two` with a second one.
+const SUGGESTION: &str =
+    "printf '%s|' 'a\\tb\\c' \"\\\"x y\\\"\" \\; 'é' > ~/out\necho two >> ~/out";
+const SUGGESTION_RESULT: &str = "a\\tb\\c|\"x y\"|;|é|two\n";
+
+fn confirm_suggestion(shell: &mut Shell) {
+    shell.wait("suggestion", |shell| {
+        shell.screen().contains("two >> ~/out")
+    });
+    assert!(!shell.path("out").exists(), "ran without a confirmation");
+    shell.line("");
+    assert_eq!(shell.text("out"), SUGGESTION_RESULT, "{}", shell.screen());
+}
+
+#[test]
+fn bash_offers_a_suggestion_at_the_prompt() {
+    for program in installed("bash") {
+        for mode in ["set -o emacs", "set -o vi"] {
+            let mut shell = Shell::open(&program, mode, "");
+            shell.suggest(SUGGESTION, false);
+            confirm_suggestion(&mut shell);
+        }
+        // A terminal that does not answer: the arrow key finds the command
+        let mut shell = Shell::open(&program, "", "");
+        shell.answers_status_requests = false;
+        shell.suggest("echo two >> ~/out", false);
+        shell.send("\x1b[A");
+        shell.wait("suggestion", |shell| {
+            shell.screen().contains("ready> echo two")
+        });
+        shell.line("");
+        assert_eq!(shell.text("out"), "two\n");
     }
 }
 

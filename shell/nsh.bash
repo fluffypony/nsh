@@ -109,8 +109,10 @@ nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pen
 : ${__nsh_histcmd:=""}
 : ${__nsh_history:=""}
 : ${__nsh_history_text:=""}
-: ${__nsh_first_command:=""} # of the newest history entry
+: ${__nsh_first_command:=""} # of the newest history entry, "?" for a suggestion that has not run
 : ${__nsh_trap_seen:=""}
+: ${__nsh_prefill:=""}
+: ${__nsh_reply_keys:=""}
 
 # Newest history entry: whole in __nsh_history, without its number in __nsh_history_text
 __nsh_read_history() {
@@ -144,7 +146,11 @@ __nsh_is_same_line() {
         *dups*|*both*|*"&"*) ;;
         *) return 1 ;; # bash adds every line that it does not hide
     esac
-    [[ "$BASH_COMMAND" == "$__nsh_first_command" ]] || return 1
+    if [[ "$__nsh_first_command" == "?" ]]; then
+        [[ "$__nsh_history_text" == *"${BASH_COMMAND%%[[:space:]]*}"* ]] || return 1
+    else
+        [[ "$BASH_COMMAND" == "$__nsh_first_command" ]] || return 1
+    fi
     # A signal trap that runs while readline waits for a key sees the old $BASH_COMMAND
     [[ "$(stty -a 2>/dev/null </dev/tty)" != *-icanon* ]]
 }
@@ -183,13 +189,13 @@ __nsh_command_start() {
     printf '\033]133;C\007'
 }
 
-# Bash runs this before every simple command, also for prompt functions and completions. Only the
-# first one after the prompt starts a command line of the user, or the first one of the next line.
-# Bash 3.2 has no useful $HISTCMD, but shows a prompt before each line.
+# Bash runs this before every simple command, also for prompt functions, completions and key
+# bindings. Only the first one after the prompt starts a command line of the user, or the first one
+# of the next line. Bash 3.2 has no useful $HISTCMD, but shows a prompt before each line.
 __nsh_debug_trap() {
     __nsh_trap_seen=1
     if [[ -n "$__nsh_at_prompt" || (-n "$__nsh_cmd" && "$HISTCMD" != "$__nsh_histcmd") ]] &&
-        [[ -z "${COMP_LINE+x}" && "$BASH_SUBSHELL" == 0 ]] &&
+        [[ -z "${COMP_LINE+x}${READLINE_LINE+x}" && "$BASH_SUBSHELL" == 0 ]] &&
         [[ "$BASH_COMMAND" != __nsh_* && "${FUNCNAME[1]:-}" != __nsh_* ]] && ! __nsh_is_prompt_entry; then
         __nsh_command_start
     fi
@@ -244,6 +250,7 @@ declare -ft __nsh_add_debug_trap __nsh_prompt_done
 
 __nsh_prompt_ready() {
     __nsh_trap_seen=""
+    [[ -z "$__nsh_prefill" ]] || __nsh_offer_prefill
     # Redact-next-command mechanism. Done here and not in the DEBUG trap, because that does not run
     # for a line that is only a subshell.
     local redact_next="$HOME/.nsh/redact_next_${NSH_SESSION_ID}"
@@ -295,6 +302,8 @@ __nsh_prompt_command() {
         command rm -f "$HOME/.nsh/redact_active_${NSH_SESSION_ID}" 2>/dev/null
     fi
     __nsh_at_prompt=""
+    # A late answer to the prefill request must not change this prompt's line
+    [[ -z "$__nsh_reply_keys" ]] || __nsh_bind_reply ""
 
     # Synchronous CWD persist — atomic tmp+mv, no subprocess
     if [[ -n "$NSH_TTY" ]]; then
@@ -406,6 +415,62 @@ __nsh_prompt_command() {
     return $exit_code
 }
 
+# ── Prefill ─────────────────────────────────────────────
+# Bash cannot fill in the next command line. So the text is bound to the terminal's answer to a
+# status request (ESC [ 5 n, answered with ESC [ 0 n), as if the user typed it.
+__nsh_bind_reply() {
+    local map
+    __nsh_reply_keys="$1"
+    for map in emacs-standard vi-insert; do
+        bind -m "$map" '"\C-x\C-^": kill-whole-line'
+        bind -m "$map" '"\C-x\C-]": quoted-insert'
+        bind -m "$map" "\"\\e[0n\": \"$1\""
+    done 2>/dev/null
+}
+
+# The keys that type a text. Each character follows quoted-insert, so that a newline does not run
+# the line, a tab does not complete, and no key binding of the user acts.
+__nsh_quote_keys() {
+    local LC_ALL=C
+    local text="$1" keys="" char i
+    for ((i = 0; i < ${#text}; i++)); do
+        char="${text:i:1}"
+        case "$char" in
+            [\\\"]) keys+="\\C-x\\C-]\\$char" ;;
+            [' '-'~']) keys+="\\C-x\\C-]$char" ;;
+            [$'\001'-$'\037'$'\177'])
+                printf -v char '\\%03o' "'$char"
+                keys+="\\C-x\\C-]$char"
+                ;;
+            *) keys+="$char" ;; # a byte of a multibyte character
+        esac
+    done
+    printf '%s' "$keys"
+}
+
+__nsh_offer_prefill() {
+    local text="$__nsh_prefill" i
+    local HISTCONTROL="" HISTIGNORE=""
+    __nsh_prefill=""
+    # For terminals that do not answer: the up arrow finds the command
+    history -s -- "$text"
+    __nsh_read_history
+    __nsh_first_command="?"
+    [[ -o emacs || -o vi ]] || return 0
+    __nsh_bind_reply "\\C-x\\C-^$(__nsh_quote_keys "$text")"
+    # Ask when readline has taken over the terminal. Before that, the answer would be printed.
+    {
+        for i in {1..200}; do
+            if [[ "$(stty -a)" == *-icanon* ]]; then
+                printf '\033[5n'
+                break
+            fi
+            sleep 0.02
+        done
+    } </dev/tty >/dev/tty 2>/dev/null &
+    disown $! 2>/dev/null
+}
+
 # ── Check for pending commands from nsh query ───────────
 __nsh_check_pending() {
     local exit_code=$?
@@ -430,9 +495,8 @@ __nsh_check_pending() {
                 builtin eval -- "$cmd"
                 return
             fi
-            printf '\x1b[2m  nsh: next step from previous task — Enter to continue, edit to modify, Ctrl-C to cancel\x1b[0m\n' >&2
-            READLINE_LINE="$cmd"
-            READLINE_POINT=${#cmd}
+            printf '\x1b[2m  nsh: next step from previous task — Enter to continue, edit to modify, Ctrl-C to cancel, up arrow to get it back\x1b[0m\n' >&2
+            __nsh_prefill="$cmd"
         fi
     fi
     # Time-based hook version check (~60s cooldown)
@@ -489,6 +553,8 @@ case "${PROMPT_COMMAND[*]:-}" in
 esac
 # A reload runs inside a prompt function, where the DEBUG trap cannot be seen
 [[ -n "${_NSH_RELOADING:-}" ]] || __nsh_add_debug_trap
+# Earlier hooks left these set, which looks like a running key binding to __nsh_debug_trap
+unset READLINE_LINE READLINE_POINT
 
 # ── Session init (ONE TIME ONLY) ────────────────────────
 if [[ -z "${NSH_SESSION_ID:-}" ]]; then
