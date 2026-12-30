@@ -68,7 +68,7 @@ impl Mark {
             // prompt can have a part at the right margin
             let (prompt, _) = places.find(|(prompt, rest)| {
                 let right = &rest[command.len()..];
-                prompt.ends_with(char::is_whitespace)
+                prompt.ends_with(|c: char| !c.is_alphanumeric())
                     && (right.trim().is_empty() || right.starts_with("  "))
             })?;
             Some((below, prompt.len()))
@@ -2156,6 +2156,23 @@ mod tests {
             eng.process(b"the second output\r\n");
             let output = eng.output_of("ls", &started, 65536).unwrap();
             assert_eq!(output, "the second output", "{first:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_record_gets_its_output_at_a_prompt_that_ends_without_a_space() {
+        let mut eng = engine_with_earlier_output(5);
+        let started = started(0);
+        let commands = [("ls", "Cargo.toml"), ("make tools", "built"), ("pwd", "/tmp")];
+        for (command, output) in commands {
+            eng.process(format!("~%{command}\r\n").as_bytes());
+            eng.keep_output(65536);
+            eng.mark();
+            eng.process(format!("{output}\r\n").as_bytes());
+        }
+        for (command, output) in commands.into_iter().rev() {
+            let stored = eng.output_of(command, &started, 65536).unwrap();
+            assert_eq!(stored.lines().next(), Some(output), "{command}");
         }
     }
 
