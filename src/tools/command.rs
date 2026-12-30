@@ -1619,10 +1619,7 @@ mod tests {
 
     #[test]
     fn test_reject_reason_for_generated_command_valid_command() {
-        let reason = reject_reason_for_generated_command(
-            "ssh root@135.181.128.145",
-            "ssh root@135.181.128.145",
-        );
+        let reason = reject_reason_for_generated_command("ls -la", "ls -la");
         assert_eq!(reason, None);
     }
 

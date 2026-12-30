@@ -403,8 +403,9 @@ mod tests {
                 tv_nsec: 20_000_000,
             };
             let mut buf = [0; 4096];
-            let n = match poll(&mut polled, Some(&wait)).unwrap() {
-                0 => 0,
+            let n = match poll(&mut polled, Some(&wait)) {
+                // A signal for another test
+                Ok(0) | Err(rustix::io::Errno::INTR) => 0,
                 _ => rustix::io::read(&terminal.master, &mut buf).unwrap(),
             };
             shown.extend_from_slice(&buf[..n]);
