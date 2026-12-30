@@ -21,30 +21,24 @@ pub const GEMINI_3_PRO_OPENROUTER: &str = "google/gemini-3-pro";
 
 const OPENROUTER_MAIN: &[&str] = &[
     "google/gemini-3-flash-preview",
-    "google/gemini-3.1-flash-lite-preview",
+    "google/gemini-3.5-flash-lite",
     "anthropic/claude-sonnet-4.6",
 ];
-const OPENROUTER_FAST: &[&str] = &[
-    "google/gemini-3.1-flash-lite-preview",
-    "anthropic/claude-haiku-4.5",
-];
+const OPENROUTER_FAST: &[&str] = &["google/gemini-3.5-flash-lite", "anthropic/claude-haiku-4.5"];
 const OPENROUTER_CODING: &[&str] = &["anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6"];
 
-const ANTHROPIC_MAIN: &[&str] = &["claude-sonnet-4.6"];
-const ANTHROPIC_FAST: &[&str] = &["claude-haiku-4.5"];
-const ANTHROPIC_CODING: &[&str] = &["claude-opus-4.6", "claude-sonnet-4.6"];
+// Anthropic's own API spells versions with hyphens; OpenRouter uses dots.
+const ANTHROPIC_MAIN: &[&str] = &["claude-sonnet-4-6"];
+const ANTHROPIC_FAST: &[&str] = &["claude-haiku-4-5"];
+const ANTHROPIC_CODING: &[&str] = &["claude-opus-4-6", "claude-sonnet-4-6"];
 
-const OPENAI_MAIN: &[&str] = &["gpt-5.2", "gpt-5.1"];
-const OPENAI_FAST: &[&str] = &["gpt-5.1-codex-mini"];
-const OPENAI_CODING: &[&str] = &["gpt-5.2-codex", "gpt-5.1-codex"];
+const OPENAI_MAIN: &[&str] = &["gpt-5.2", "gpt-5.4"];
+const OPENAI_FAST: &[&str] = &["gpt-5.4-mini"];
+const OPENAI_CODING: &[&str] = &["gpt-5.4", "gpt-5.2"];
 
-const GEMINI_MAIN: &[&str] = &["gemini-3.1-flash-lite-preview", "gemini-3-flash-preview"];
-const GEMINI_FAST: &[&str] = &["gemini-3.1-flash-lite-preview"];
-const GEMINI_CODING: &[&str] = &[
-    "gemini-3.1-pro-preview",
-    "gemini-3-pro-preview",
-    "gemini-2.5-flash",
-];
+const GEMINI_MAIN: &[&str] = &["gemini-3.5-flash-lite", "gemini-3-flash-preview"];
+const GEMINI_FAST: &[&str] = &["gemini-3.5-flash-lite"];
+const GEMINI_CODING: &[&str] = &["gemini-3.1-pro-preview", "gemini-3-flash-preview"];
 
 const OPENROUTER_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
     default_model: "google/gemini-3-flash-preview",
@@ -54,7 +48,7 @@ const OPENROUTER_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
 };
 
 const ANTHROPIC_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
-    default_model: "claude-sonnet-4.6",
+    default_model: "claude-sonnet-4-6",
     main: ANTHROPIC_MAIN,
     fast: ANTHROPIC_FAST,
     coding: ANTHROPIC_CODING,
@@ -68,7 +62,7 @@ const OPENAI_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
 };
 
 const GEMINI_DEFAULTS: ProviderModelDefaults = ProviderModelDefaults {
-    default_model: "gemini-3.1-flash-lite-preview",
+    default_model: "gemini-3.5-flash-lite",
     main: GEMINI_MAIN,
     fast: GEMINI_FAST,
     coding: GEMINI_CODING,
@@ -79,14 +73,14 @@ pub fn builtin_provider_models(provider: &str) -> Option<ProviderModelDefaults> 
     match provider {
         "openrouter" => Some(OPENROUTER_DEFAULTS),
         "anthropic" => Some(ANTHROPIC_DEFAULTS),
-pub fn provider_models(provider: &str) -> ProviderModelDefaults {
-    builtin_provider_models(provider).unwrap_or(OPENAI_DEFAULTS)
-}
-
         "openai" => Some(OPENAI_DEFAULTS),
         "gemini" => Some(GEMINI_DEFAULTS),
         _ => None,
     }
+}
+
+pub fn provider_models(provider: &str) -> ProviderModelDefaults {
+    builtin_provider_models(provider).unwrap_or(OPENAI_DEFAULTS)
 }
 
 pub fn to_vec(models: &[&str]) -> Vec<String> {
@@ -96,6 +90,22 @@ pub fn to_vec(models: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{OPENAI_DEFAULTS, provider_models};
+
+    #[test]
+    fn every_default_model_leads_its_main_chain() {
+        for provider in ["openrouter", "anthropic", "openai", "gemini"] {
+            let defaults = provider_models(provider);
+            assert_eq!(defaults.main.first(), Some(&defaults.default_model));
+        }
+    }
+
+    #[test]
+    fn anthropic_ids_use_hyphens() {
+        let defaults = provider_models("anthropic");
+        for model in [defaults.main, defaults.fast, defaults.coding].concat() {
+            assert!(!model.contains('.'), "{model} is an OpenRouter id");
+        }
+    }
 
     #[test]
     fn provider_models_fall_back_to_openai_for_unknown_provider() {
