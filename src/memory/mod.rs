@@ -115,7 +115,16 @@ impl MemorySystem {
              PRAGMA busy_timeout = 5000;",
         )?;
 
-        schema::create_memory_tables(&conn)?;
+        // `Db::open` has created the tables. Doing it again would need the write lock, and the
+        // daemon must start also while the database is read-only or another program has it locked.
+        let has_tables: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'memory_config'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_tables {
+            schema::create_memory_tables(&conn)?;
+        }
 
         let ignore_patterns = privacy::load_ignore_patterns();
 
@@ -354,6 +363,33 @@ mod tests {
         let stats = mem.stats().unwrap();
         assert_eq!(stats.core_count, 3);
         assert_eq!(stats.episodic_count, 0);
+    }
+
+    #[test]
+    fn a_locked_database_can_be_read_and_reports_what_it_cannot_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nsh.db");
+        let before = MemorySystem::open(test_config(), file.clone()).unwrap();
+        before
+            .update_core_block(CoreLabel::Human, CoreOp::Append, "likes coffee")
+            .unwrap();
+        let other_program = Connection::open(&file).unwrap();
+        other_program.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let mem = MemorySystem::open(test_config(), file).unwrap();
+        mem.db.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        let human = || {
+            let blocks = mem.core_memory().unwrap();
+            blocks.into_iter().find(|b| b.label == CoreLabel::Human).unwrap().value
+        };
+        assert_eq!(human(), "likes coffee");
+        assert!(mem.update_core_block(CoreLabel::Human, CoreOp::Append, "and tea").is_err());
+        assert!(mem.clear_all().is_err());
+        assert_eq!(human(), "likes coffee");
+
+        other_program.execute_batch("ROLLBACK").unwrap();
+        mem.clear_all().unwrap();
+        assert_eq!(human(), "");
     }
 
     #[test]

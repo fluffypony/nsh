@@ -431,12 +431,8 @@ fn start_memory_runtime() -> anyhow::Result<MemoryRuntimeParts> {
     let db_path = crate::config::Config::nsh_dir().join("nsh.db");
     let memory_queue_guards = MemoryQueueGuards::new();
     let memory_task_tracker = MemoryTaskTracker::default();
-    let mut memory =
-        crate::memory::MemorySystem::open(config.memory.clone(), db_path).unwrap_or_else(|e| {
-            log_daemon("memory.init.error", &e.to_string());
-            crate::memory::MemorySystem::open(config.memory.clone(), ":memory:".into())
-                .expect("in-memory MemorySystem must succeed")
-        });
+    let mut memory = crate::memory::MemorySystem::open(config.memory.clone(), db_path.clone())
+        .with_context(|| format!("cannot open {}", db_path.display()))?;
     memory.follow_config_file(crate::config::Config::path());
     let memory = Arc::new(memory);
 
@@ -870,14 +866,14 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     let pid_path = write_global_pid_file()?;
     // For its clients, a daemon that listens is one that works.
     let (write_db, read_dbs) = open_daemon_datastores()?;
+    let (config, memory, memory_queue_guards, memory_task_tracker, memory_tx, memory_thread) =
+        start_memory_runtime()?;
     let (socket_path, listener) = bind_global_listener()?;
     silence_stderr();
     // These can take a while. Requests wait for them.
     let _ = write_db.cleanup_orphaned_sessions();
     crate::history_import::import_if_needed(&write_db);
     let _ = write_db.backfill_command_entities_if_needed();
-    let (config, memory, memory_queue_guards, memory_task_tracker, memory_tx, memory_thread) =
-        start_memory_runtime()?;
     // For the daemon's own requests to the provider. A query asks for the sidecar itself.
     // A sidecar that runs already can still have the API key that all installations shared.
     if crate::provider::bootstrap::needs_sidecar(&config)
@@ -3127,6 +3123,18 @@ pub(crate) mod tests_lifecycle {
         assert_eq!(tasks_at_start(|_| ()), ["bootstrap_scan", "run_decay"]);
         assert_eq!(tasks_at_start(|config| config.enabled = false), ["run_decay"]);
         assert_eq!(tasks_at_start(|config| config.incognito = true), ["run_decay"]);
+    }
+
+    #[test]
+    #[serial]
+    fn a_database_that_cannot_be_opened_has_no_substitute() {
+        let _home = temp_home();
+        let database = crate::config::Config::nsh_dir().join("nsh.db");
+        std::fs::create_dir(&database).unwrap();
+
+        let error = start_memory_runtime().err().expect("the daemon starts without its database");
+
+        assert!(error.to_string().contains(&*database.to_string_lossy()), "{error:#}");
     }
 
     #[test]
