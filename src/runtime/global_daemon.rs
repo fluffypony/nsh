@@ -384,6 +384,11 @@ fn detach_global_daemon() {
     unsafe {
         libc::setsid();
     }
+    // A shell hook starts the daemon from any directory. Staying in it would, for
+    // example, keep the user from ejecting a disk.
+    if let Some(home) = dirs::home_dir() {
+        let _ = std::env::set_current_dir(home);
+    }
 }
 
 fn write_global_pid_file() -> anyhow::Result<std::path::PathBuf> {
@@ -2542,7 +2547,7 @@ pub(crate) mod tests_lifecycle {
     }
 
     /// Asks the daemon of the current HOME, without the patience of the real client.
-    fn ask_daemon(request: &DaemonRequest) -> Option<DaemonResponse> {
+    pub(crate) fn ask_daemon(request: &DaemonRequest) -> Option<DaemonResponse> {
         let mut stream =
             UnixStream::connect(crate::daemon::global_daemon_socket_path()).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
@@ -2550,26 +2555,39 @@ pub(crate) mod tests_lifecycle {
         nsh_proto::sync_framing::read_message(&mut stream).ok()
     }
 
-    const RUN_DAEMON: &str = "NSH_TEST_RUN_DAEMON";
+    pub(crate) const RUN_DAEMON: &str = "NSH_TEST_RUN_DAEMON";
 
-    /// The real daemon in a child process: this test binary, told to run only
-    /// `daemon_process`. It uses the HOME of the current test.
+    /// Not a test on its own. `<this binary> nshd` runs only the tests with "nshd" in
+    /// their name, so with `RUN_DAEMON` set it is a daemon, just like `nsh-core nshd`.
+    /// Serial, because a test may set `RUN_DAEMON` for the daemon that nsh starts.
+    #[test]
+    #[serial]
+    fn nshd_in_a_child_process() {
+        if std::env::var_os(RUN_DAEMON).is_some() {
+            run_global_daemon().expect("daemon");
+        }
+    }
+
+    /// For a daemon with a model server at this port on this machine.
+    pub(crate) fn write_config(model_port: u16) {
+        std::fs::write(
+            crate::config::Config::path(),
+            format!(
+                "[provider]\ndefault = \"ollama\"\nmodel = \"m\"\n\
+                 [provider.ollama]\nbase_url = \"http://127.0.0.1:{model_port}/v1\"\n"
+            ),
+        )
+        .expect("write config");
+    }
+
+    /// The real daemon in a child process. It uses the HOME of the current test.
     struct DaemonProcess(std::process::Child);
 
     impl DaemonProcess {
-        /// `model_port` is the port of a model server on this machine.
         fn start(model_port: u16) -> Self {
-            std::fs::write(
-                crate::config::Config::path(),
-                format!(
-                    "[provider]\ndefault = \"ollama\"\nmodel = \"m\"\n\
-                     [provider.ollama]\nbase_url = \"http://127.0.0.1:{model_port}/v1\"\n"
-                ),
-            )
-            .expect("write config");
-            let (_, module) = module_path!().split_once("::").expect("module path");
+            write_config(model_port);
             let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args(["--exact", &format!("{module}::daemon_process")])
+                .arg("nshd")
                 .env(RUN_DAEMON, "1")
                 .env("NSH_DEBUG_LLM_IO", "1")
                 .stdin(std::process::Stdio::null())
@@ -2602,14 +2620,6 @@ pub(crate) mod tests_lifecycle {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
-        }
-    }
-
-    /// Not a test on its own: `DaemonProcess` runs it in a child process.
-    #[test]
-    fn daemon_process() {
-        if std::env::var_os(RUN_DAEMON).is_some() {
-            run_global_daemon().expect("daemon");
         }
     }
 

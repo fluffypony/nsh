@@ -101,7 +101,22 @@ pub(super) fn handle_daemon_send_command(action: DaemonSendAction) -> anyhow::Re
         DaemonSendAction::CheckUpdates => crate::daemon::DaemonRequest::CheckForUpdates,
     };
 
-    match crate::daemon_client::try_send_request(&session_id, &request) {
+    // The global daemon ends when nsh is idle for a while. Nothing else starts it again
+    // for a shell that only records, so its commands would be lost.
+    if matches!(
+        &action,
+        DaemonSendAction::Record { .. } | DaemonSendAction::Heartbeat { .. }
+    ) {
+        let _ = crate::daemon_client::ensure_global_daemon_running();
+    }
+
+    let response = crate::daemon_client::try_send_request(&session_id, &request).filter(|response| {
+        // The wrapper soon gives up on a daemon that is still starting. This is as good as
+        // no answer: the way below waits longer.
+        !matches!(response, crate::daemon::DaemonResponse::Error { message }
+            if message.starts_with("global daemon unavailable"))
+    });
+    match response {
         Some(response) => {
             if let crate::daemon::DaemonResponse::Error { message } = response {
                 eprintln!("nsh: daemon error: {message}");
@@ -194,7 +209,8 @@ pub(super) fn handle_daemon_read_command(action: DaemonReadAction) -> anyhow::Re
 mod tests {
     use super::*;
     use crate::daemon::{DaemonRequest, DaemonResponse, daemon_socket_path};
-    use crate::global_daemon::tests_lifecycle::temp_home;
+    use crate::global_daemon::tests_lifecycle::{RUN_DAEMON, ask_daemon, temp_home, write_config};
+    use crate::test_support::EnvVarGuard;
     use serial_test::serial;
     use std::sync::mpsc;
 
@@ -212,34 +228,138 @@ mod tests {
         }
     }
 
-    /// Gives the same answer to every request on `socket`, and reports the requests.
-    fn serve(socket: std::path::PathBuf, answer: DaemonResponse) -> mpsc::Receiver<DaemonRequest> {
+    /// Answers the requests on `socket`, each in a thread of its own, and reports them.
+    fn serve(
+        socket: std::path::PathBuf,
+        answer: fn(&DaemonRequest) -> DaemonResponse,
+    ) -> mpsc::Receiver<DaemonRequest> {
         let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind socket");
         let (requests, received) = mpsc::channel();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                // Nothing to read: somebody only looked whether the socket is in use.
-                let Ok(request) = nsh_proto::sync_framing::read_message(&mut stream) else {
-                    continue;
-                };
-                let _ = requests.send(request);
-                let _ = nsh_proto::sync_framing::write_message(&mut stream, &answer);
+                let requests = requests.clone();
+                std::thread::spawn(move || {
+                    // Nothing to read: somebody only looked whether the socket is in use.
+                    let Ok(request) = nsh_proto::sync_framing::read_message(&mut stream) else {
+                        return;
+                    };
+                    let answer = answer(&request);
+                    let _ = nsh_proto::sync_framing::write_message(&mut stream, &answer);
+                    let _ = requests.send(request);
+                });
             }
         });
         received
+    }
+
+    /// What the wrapper of every open shell does with a request for the global daemon.
+    fn forward(request: &DaemonRequest) -> DaemonResponse {
+        crate::daemon_client::send_to_global(request)
+            .unwrap_or_else(|e| DaemonResponse::error(format!("global daemon unavailable: {e}")))
     }
 
     #[test]
     #[serial]
     fn project_switch_marker_is_not_sent() {
         let _home = temp_home();
-        let wrapper = serve(daemon_socket_path("s1"), DaemonResponse::ok());
+        let wrapper = serve(daemon_socket_path("s1"), |_| DaemonResponse::ok());
 
         handle_daemon_send_command(record("__nsh_project_switch")).unwrap();
 
         assert!(
             wrapper.try_recv().is_err(),
             "the wrapper gives the output of the real command away with it"
+        );
+    }
+
+    /// Lets nsh start daemons, and ends the last one.
+    struct Daemons {
+        _run_daemon: EnvVarGuard,
+    }
+
+    impl Daemons {
+        fn allow() -> Self {
+            write_config(1);
+            Self {
+                _run_daemon: EnvVarGuard::set(RUN_DAEMON, "1"),
+            }
+        }
+    }
+
+    impl Drop for Daemons {
+        fn drop(&mut self) {
+            if let Ok(pid) = std::fs::read_to_string(crate::daemon::global_daemon_pid_path()) {
+                // SAFETY: the pid file is in the HOME of this test, so it names our daemon.
+                unsafe { libc::kill(pid.trim().parse().expect("pid"), libc::SIGKILL) };
+            }
+        }
+    }
+
+    fn recorded_commands() -> Vec<String> {
+        let found = ask_daemon(&DaemonRequest::RecentCommandsWithSummaries {
+            session: "s1".into(),
+            limit: 10,
+            caller: crate::daemon::CallerContext {
+                session: Some("s1".into()),
+                ..Default::default()
+            },
+        });
+        let Some(DaemonResponse::Ok { data: Some(data) }) = found else {
+            panic!("no daemon answers: {found:?}");
+        };
+        data["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .map(|command| command["command"].as_str().expect("command").to_string())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn recording_starts_the_daemon_again() {
+        for wrapped in [false, true] {
+            let _home = temp_home();
+            let _daemons = Daemons::allow();
+            if wrapped {
+                serve(daemon_socket_path("s1"), forward);
+            }
+
+            handle_daemon_send_command(record("make all")).unwrap();
+
+            assert_eq!(recorded_commands(), ["make all"], "wrapped: {wrapped}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn heartbeat_starts_the_daemon_again() {
+        let _home = temp_home();
+        let _daemons = Daemons::allow();
+
+        let session = "s1".to_string();
+        handle_daemon_send_command(DaemonSendAction::Heartbeat { session }).unwrap();
+
+        assert!(ask_daemon(&DaemonRequest::Status).is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn command_is_recorded_although_the_wrapper_reaches_no_daemon() {
+        let _home = temp_home();
+        serve(daemon_socket_path("s1"), |_| {
+            DaemonResponse::error("global daemon unavailable: No such file or directory")
+        });
+        let daemon = serve(crate::daemon::global_daemon_socket_path(), |_| {
+            DaemonResponse::ok()
+        });
+
+        handle_daemon_send_command(record("make all")).unwrap();
+
+        let received = daemon.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&received, Ok(DaemonRequest::Record { command, .. }) if command == "make all"),
+            "{received:?}"
         );
     }
 }
