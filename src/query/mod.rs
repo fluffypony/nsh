@@ -296,8 +296,12 @@ const MAX_THINKING_REPLY_TOKENS: u32 = 16384;
 
 struct QueryLoopState {
     tool_health: tool_health::ToolHealthTracker,
-    query_start: std::time::Instant,
+    /// The time limit counts from here.
+    limit_start: std::time::Instant,
     max_query_duration: std::time::Duration,
+    warned_of_limit: bool,
+    /// The user has ended the query, so the next reply is the last one.
+    last_reply: bool,
     deferred_chat_renders: Vec<String>,
     repeat_guard: RepeatGuard,
     abort_tool_loop: bool,
@@ -310,10 +314,12 @@ impl QueryLoopState {
     fn new(config: &Config) -> Self {
         Self {
             tool_health: tool_health::ToolHealthTracker::new(),
-            query_start: std::time::Instant::now(),
+            limit_start: std::time::Instant::now(),
             max_query_duration: std::time::Duration::from_secs(
                 config.execution.max_query_duration_seconds,
             ),
+            warned_of_limit: false,
+            last_reply: false,
             deferred_chat_renders: Vec::new(),
             repeat_guard: RepeatGuard::default(),
             abort_tool_loop: false,
@@ -591,51 +597,40 @@ enum IterationDecision {
     Response(crate::stream_consumer::Reply),
 }
 
-fn update_time_budget(
-    session: &mut QuerySession<'_>,
-    loop_state: &QueryLoopState,
-    iteration: usize,
-) {
-    let elapsed = loop_state.query_start.elapsed();
-    if loop_state.max_query_duration.as_secs() == 0 {
+/// Tells the model when little of the time limit is left, and asks the user once it is over.
+fn update_time_budget(session: &mut QuerySession<'_>, loop_state: &mut QueryLoopState) {
+    let limit = loop_state.max_query_duration;
+    let unattended = session.opts.force_autorun || session.opts.json_output;
+    if limit.is_zero() || unattended {
         return;
     }
-
-    let total = loop_state.max_query_duration.as_secs().max(1);
-    let remaining_pct = 100u64.saturating_sub(elapsed.as_secs() * 100 / total);
-    if remaining_pct <= 20 && remaining_pct > 0 && iteration > 0 {
-        eprintln!(
-            "\x1b[2m  ⏱ {}% of time budget remaining\x1b[0m",
-            remaining_pct
-        );
-        session.prompt.messages.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: format!(
-                    "[SYSTEM: You have approximately {}s remaining in your time budget. Wrap up your current approach. If incomplete, summarize progress and remaining steps.]",
-                    (loop_state.max_query_duration.as_secs() as f64 * remaining_pct as f64
-                        / 100.0) as u64,
-                ),
-            }],
-        });
-    } else if elapsed >= loop_state.max_query_duration && !session.opts.force_autorun {
-        eprintln!(
-            "\x1b[33mnsh: time budget of {}s reached\x1b[0m",
-            loop_state.max_query_duration.as_secs()
-        );
+    let left = limit.saturating_sub(loop_state.limit_start.elapsed());
+    let note = if left.is_zero() {
+        eprintln!("\x1b[33mnsh: time budget of {}s reached\x1b[0m", limit.as_secs());
         eprint!("\x1b[33mContinue? [Y/n] \x1b[0m");
         let _ = std::io::Write::flush(&mut std::io::stderr());
-        if !crate::tools::read_tty_confirmation_default_yes() {
-            session.prompt.messages.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text:
-                        "Time budget exceeded. Respond NOW with 'chat' tool summarizing progress and remaining steps."
-                            .into(),
-                }],
-            });
+        if crate::tools::read_tty_confirmation_default_yes() {
+            loop_state.limit_start = std::time::Instant::now();
+            loop_state.warned_of_limit = false;
+            return;
         }
-    }
+        loop_state.last_reply = true;
+        "Time budget exceeded. Respond NOW with 'chat' tool summarizing progress and remaining steps."
+            .to_string()
+    } else if left <= limit / 5 && !loop_state.warned_of_limit {
+        loop_state.warned_of_limit = true;
+        let left = left.as_secs();
+        eprintln!("\x1b[2m  ⏱ {left}s of the time budget left\x1b[0m");
+        format!(
+            "[SYSTEM: You have approximately {left}s remaining in your time budget. Wrap up your current approach. If incomplete, summarize progress and remaining steps.]"
+        )
+    } else {
+        return;
+    };
+    session.prompt.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: note }],
+    });
 }
 
 fn ensure_query_not_cancelled(session: &QuerySession<'_>) -> anyhow::Result<()> {
@@ -868,10 +863,13 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
     if opts.think && provider.reasoning_params(&model, true).is_none() {
         eprintln!("\x1b[2mnsh: thinking mode has no effect for {model}\x1b[0m");
     }
-    for iteration in 0..max_iterations {
+    for _ in 0..max_iterations {
         loop_state.flush_deferred_chat_renders(session)?;
+        if loop_state.last_reply {
+            return Ok(());
+        }
 
-        update_time_budget(session, &loop_state, iteration);
+        update_time_budget(session, &mut loop_state);
         if let Err(error) = ensure_query_not_cancelled(session) {
             mcp_client.lock().await.shutdown().await;
             return Err(error);
