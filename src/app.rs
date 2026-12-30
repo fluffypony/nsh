@@ -91,6 +91,16 @@ pub fn main_inner() -> anyhow::Result<()> {
         tracing::debug!("apply_pending_update failed: {error}");
     }
 
+    // These start a runtime of their own, which is not possible inside another one.
+    match cli.command {
+        Commands::Autoconfigure { interactive } => {
+            return handle_autoconfigure_command(interactive);
+        }
+        #[cfg(feature = "remote")]
+        Commands::Remote { action } => return remote::handle_remote_command(action),
+        _ => {}
+    }
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -101,6 +111,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Commands::Nshd => unreachable!(),
         Commands::CliProxy { .. } => unreachable!(),
+        Commands::Autoconfigure { .. } => unreachable!(),
+        #[cfg(feature = "remote")]
+        Commands::Remote { .. } => unreachable!(),
         Commands::Init { shell, hash } => handle_init_command(shell, hash)?,
         Commands::Query {
             words,
@@ -148,7 +161,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Heartbeat { session } => handle_heartbeat_command(session),
         Commands::RedactNext => handle_redact_next_command()?,
         Commands::Restart => handle_restart_command()?,
-        Commands::Autoconfigure { interactive } => handle_autoconfigure_command(interactive)?,
         Commands::Update => handle_update_command().await?,
         Commands::Memory { action } => handle_memory_command(action)?,
         Commands::DaemonSend { action } => handle_daemon_send_command(action)?,
@@ -169,8 +181,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             }
         }
-        #[cfg(feature = "remote")]
-        Commands::Remote { action } => remote::handle_remote_command(action)?,
     }
 
     Ok(())
