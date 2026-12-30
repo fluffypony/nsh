@@ -43,7 +43,11 @@ $global:NshDir = if ($IsWindows -or $PSEdition -eq 'Desktop') { Join-Path $env:L
 # A reload must not record the last command a second time
 if (-not (Test-Path variable:global:NshLastHistoryId)) { $global:NshLastHistoryId = -1 }
 function global:prompt {
-    $ec = if ($LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+    # Read both first, every command below changes them. $LASTEXITCODE is that of the last program,
+    # which can be older than the last command.
+    $ok = $?
+    $programExitCode = $global:LASTEXITCODE
+    $ec = if ($ok) { 0 } elseif ($programExitCode) { $programExitCode } else { 1 }
 
     # OSC 133;D — command finished with exit code
     [Console]::Write("`e]133;D;$ec`a")
@@ -70,6 +74,7 @@ function global:prompt {
                     if ($parsed.autorun -eq $true) {
                         # Without Out-Host the output would become the prompt
                         Invoke-Expression $parsed.command | Out-Host
+                        $programExitCode = $global:LASTEXITCODE
                     } else {
                         Write-Host "  nsh: next step from previous task - Enter to continue, edit to modify, Ctrl-C to cancel" -ForegroundColor DarkGray
                         # PSReadLine empties its line when it starts to read, so insert the text
@@ -110,6 +115,7 @@ function global:prompt {
             # Leave notice in place so reload is retried on next prompt
         }
     }
+    $global:LASTEXITCODE = $programExitCode
     "PS $pwd> "
 }
 

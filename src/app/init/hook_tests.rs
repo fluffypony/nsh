@@ -279,6 +279,30 @@ impl Shell {
         calls.filter(|call| call.starts_with(words)).collect()
     }
 
+    /// Waits until exactly these commands and exit codes are recorded. The order is that of the
+    /// alphabet, because background processes record them.
+    fn assert_recorded(&mut self, expected: &[(&str, &str)]) {
+        let records = |shell: &Self| {
+            let calls = shell.calls().into_iter();
+            let mut records: Vec<_> = calls
+                .filter(|call| call[..2] == ["daemon-send", "record"])
+                .map(|call| (call[5].clone(), call[9].clone()))
+                .collect();
+            records.sort();
+            records
+        };
+        let mut expected: Vec<_> = expected
+            .iter()
+            .map(|(command, code)| (command.to_string(), code.to_string()))
+            .collect();
+        expected.sort();
+        let end = Instant::now() + Duration::from_secs(20);
+        while records(self) != expected && Instant::now() < end {
+            self.read();
+        }
+        assert_eq!(records(self), expected, "{}", self.screen());
+    }
+
     /// Lets the next prompt find a command from nsh.
     fn suggest(&mut self, command: &str, autorun: bool) {
         std::fs::write(self.path("command"), command).unwrap();
@@ -356,5 +380,25 @@ fn powershell_shows_the_answer_to_a_question() {
         }
         let questions = ["query -- it's 'a' question", "query --think -- $HOME; ls"];
         assert_eq!(shell.called("query"), questions);
+    }
+}
+
+#[test]
+fn powershell_keeps_and_records_exit_codes() {
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, "", "");
+        for line in [
+            "Get-Item /none",
+            "sh -c 'exit 42'",
+            "$LASTEXITCODE > ~/code",
+        ] {
+            shell.line(line);
+        }
+        assert_eq!(shell.text("code"), "42\n");
+        shell.assert_recorded(&[
+            ("Get-Item /none", "1"),
+            ("sh -c 'exit 42'", "42"),
+            ("$LASTEXITCODE > ~/code", "0"),
+        ]);
     }
 }
