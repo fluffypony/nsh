@@ -43,19 +43,10 @@ function __nsh_is_suppressed_exit_code --argument code
 end
 
 function __nsh_query_ignore_exit_code
-    if test (count $argv) -lt 1
-        return 1
-    end
-    if test "$argv[1]" != "ignore"
-        return 1
-    end
-
-    set -l code ""
-    if test (count $argv) -ge 2
-        if string match -qr '^[0-9]+$' -- $argv[2]
-            set code $argv[2]
-        end
-    end
+    # Only `ignore` and `ignore <number>`; anything else is a question
+    set -l match (string match -r '^ignore(?: ([0-9]+))?$' -- "$argv")
+    or return 1
+    set -l code $match[2]
     if test -z "$code"
         if set -q NSH_LAST_FAILED_EXIT_CODE
             set code $NSH_LAST_FAILED_EXIT_CODE

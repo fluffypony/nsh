@@ -398,6 +398,31 @@ fn a_shell_that_starts_in_a_folder_stays_there() {
 }
 
 #[test]
+fn only_a_number_can_follow_ignore() {
+    for name in ["bash", "zsh", "fish"] {
+        for program in installed(name) {
+            let mut shell = Shell::open(&program, "", "");
+            shell.line("sh -c 'exit 4'");
+            for line in ["? ignore", "? ignore 9", "? ignore spaces in my diff"] {
+                shell.line(line);
+            }
+            let ignored = shell.called("session ignore-exit-code");
+            let command = "session ignore-exit-code --code";
+            assert_eq!(
+                ignored,
+                [format!("{command} 4"), format!("{command} 9")],
+                "{name}"
+            );
+            assert_eq!(
+                shell.called("query"),
+                ["query -- ignore spaces in my diff"],
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));

@@ -46,16 +46,15 @@ __nsh_is_suppressed_exit_code() {
 }
 
 __nsh_query_ignore_exit_code() {
-    local code=""
-    if [[ "${1:-}" == "ignore" ]]; then
-        if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
-            code="$2"
-        else
-            code="${NSH_LAST_FAILED_EXIT_CODE:-}"
-        fi
-    else
-        return 1
-    fi
+    # Only `ignore` and `ignore <number>`; anything else is a question
+    local IFS=' '
+    local question="$*" code=""
+    case "$question" in
+        ignore) code="${NSH_LAST_FAILED_EXIT_CODE:-}" ;;
+        "ignore "|"ignore "*[!0-9]*) return 1 ;;
+        "ignore "*) code="${question#ignore }" ;;
+        *) return 1 ;;
+    esac
 
     if [[ -z "$code" || "$code" == "0" ]]; then
         printf '\x1b[2m  nsh: no recent failed exit code to ignore\x1b[0m\n' >&2
