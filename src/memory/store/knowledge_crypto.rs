@@ -45,53 +45,30 @@ fn read_existing_key(key_path: &std::path::Path) -> anyhow::Result<[u8; 32]> {
 }
 
 fn get_or_create_key() -> anyhow::Result<[u8; 32]> {
-    let key_path = crate::config::Config::nsh_dir().join("vault.key");
+    let dir = crate::config::Config::nsh_dir();
+    let key_path = dir.join("vault.key");
     if key_path.exists() {
         return read_existing_key(&key_path);
     }
 
     use aes_gcm::aead::rand_core::RngCore;
+    use std::io::Write;
     let mut key = [0u8; 32];
     let mut rng = OsRng;
     rng.fill_bytes(&mut key);
 
-    // Use create_new (O_EXCL) to prevent race conditions.
-    // If another process created the file first, read their key instead.
-    let create_result = {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&key_path)
-                .and_then(|mut f| f.write_all(&key))
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::Write;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&key_path)
-                .and_then(|mut f| {
-                    f.write_all(&key)?;
-                    let mut perms = std::fs::metadata(&key_path)?.permissions();
-                    perms.set_readonly(true);
-                    std::fs::set_permissions(&key_path, perms)
-                })
-        }
-    };
-
-    match create_result {
-        Ok(()) => Ok(key),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+    // The key appears under its name in one step, complete: another process that
+    // starts now must not read a half-written key. Temp files are private (0600).
+    std::fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(&key)?;
+    match file.persist_noclobber(&key_path) {
+        Ok(_) => Ok(key),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
             // Another process created the key first — use theirs
             read_existing_key(&key_path)
         }
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e.error.into()),
     }
 }
 
@@ -138,6 +115,36 @@ mod tests {
 
         assert_eq!(std::fs::read(&key_path).unwrap(), key);
         assert_eq!(decrypt_secret(&ciphertext).unwrap(), "seeded-key");
+    }
+
+    // Two nsh processes can store their first secret at the same moment.
+    #[test]
+    #[serial]
+    fn concurrent_first_use_agrees_on_one_private_key() {
+        for _ in 0..20 {
+            let (home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
+            let start = std::sync::Barrier::new(8);
+            let secrets: Vec<String> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            encrypt_secret("s").unwrap()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for secret in secrets {
+                assert_eq!(decrypt_secret(&secret).unwrap(), "s");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let key = std::fs::metadata(home.path().join(".nsh/vault.key")).unwrap();
+                assert_eq!(key.permissions().mode() & 0o777, 0o600);
+            }
+        }
     }
 
     #[test]
