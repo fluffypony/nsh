@@ -642,6 +642,42 @@ fn test_list_project_files_fallback_skips_git_dir() {
     );
 }
 
+fn project_with_git_internals() -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let objects = tmp.path().join(".git/objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    for i in 0..150 {
+        std::fs::write(objects.join(format!("{i:03}")), "").unwrap();
+    }
+    std::fs::write(tmp.path().join(".gitignore"), "target\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("src/deep")).unwrap();
+    std::fs::write(tmp.path().join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(tmp.path().join("src/deep/mod.rs"), "").unwrap();
+    tmp
+}
+
+#[test]
+fn test_list_project_files_leaves_out_git_internals() {
+    let tmp = project_with_git_internals();
+    let files = list_project_files(tmp.path().to_str().unwrap(), 100);
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [".gitignore", "src", "src/deep", "src/deep/mod.rs", "src/main.rs"]
+    );
+}
+
+#[test]
+fn test_collect_cwd_listing_does_not_open_the_git_folder() {
+    let tmp = project_with_git_internals();
+    let entries = collect_cwd_listing(tmp.path().to_str().unwrap(), 100);
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [".git", ".gitignore", "src", "src/deep", "src/main.rs", "src/deep/mod.rs"]
+    );
+}
+
 #[test]
 fn test_list_project_files_respects_limit() {
     let tmp = tempfile::TempDir::new().unwrap();

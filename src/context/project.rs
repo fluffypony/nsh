@@ -194,6 +194,7 @@ pub(crate) fn list_project_files_with_ignore(
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
+        .filter_entry(|entry| entry.file_name() != ".git")
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
 
@@ -374,7 +375,7 @@ pub(crate) fn collect_cwd_listing(cwd: &str, max_entries: usize) -> Vec<CwdListi
                 kind: kind.to_string(),
             });
 
-            if recurse {
+            if recurse && entry.file_name() != ".git" {
                 queue.push_back(path);
             }
         }
