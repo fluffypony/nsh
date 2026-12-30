@@ -150,15 +150,33 @@ impl Db {
         write!(out, "  Shell hooks... ")?;
         let shell = std::env::var("SHELL").unwrap_or_default();
         let shell_name = shell.rsplit('/').next().unwrap_or("");
-        let rc_files: &[&str] = match shell_name {
-            "zsh" => &[".zshrc"],
-            "bash" => &[".bashrc", ".bash_profile", ".profile"],
-            // Also on macOS, which has its config folder elsewhere.
-            "fish" => &[".config/fish/conf.d/nsh.fish", ".config/fish/config.fish"],
-            _ => &[],
-        };
         let home = dirs::home_dir().unwrap_or_default();
-        let has_nsh = rc_files.iter().map(|file| home.join(file)).find(|path| {
+        let folder = |variable: &str, default: &str| {
+            std::env::var_os(variable).map_or_else(|| home.join(default), std::path::PathBuf::from)
+        };
+        let rc_files = match shell_name {
+            "zsh" => vec![folder("ZDOTDIR", "").join(".zshrc")],
+            "bash" => {
+                let login_files = [".bash_profile", ".bash_login", ".profile"];
+                let login_files = login_files.map(|file| home.join(file));
+                // A login shell reads only the first of these. Terminal on macOS starts those
+                let login = login_files.iter().find(|path| path.exists());
+                let login = login.unwrap_or(&login_files[0]).clone();
+                let reads_bashrc = std::fs::read_to_string(&login)
+                    .is_ok_and(|content| content.contains("bashrc"));
+                if reads_bashrc || !cfg!(target_os = "macos") {
+                    vec![home.join(".bashrc"), login]
+                } else {
+                    vec![login]
+                }
+            }
+            // Also on macOS, which has its config folder elsewhere.
+            "fish" => ["conf.d/nsh.fish", "config.fish"]
+                .map(|file| folder("XDG_CONFIG_HOME", ".config").join("fish").join(file))
+                .to_vec(),
+            _ => vec![],
+        };
+        let has_nsh = rc_files.iter().find(|path| {
             let content = std::fs::read_to_string(path).unwrap_or_default();
             content.contains("nsh init") || content.contains("nsh wrap")
         });
@@ -167,7 +185,8 @@ impl Db {
         } else if rc_files.is_empty() {
             writeln!(out, "unknown shell: {shell_name}")?;
         } else {
-            writeln!(out, "MISSING: no nsh init in ~/{}", rc_files.join(" or ~/"))?;
+            let rc_files: Vec<_> = rc_files.iter().map(|path| path.display().to_string()).collect();
+            writeln!(out, "MISSING: no nsh init in {}", rc_files.join(" or "))?;
         }
 
         // 3. DB size report

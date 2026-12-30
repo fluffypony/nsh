@@ -8219,10 +8219,12 @@ use rusqlite::params;
             db.run_doctor(30, true, true, &crate::config::Config::default()).unwrap().text
         };
         std::fs::write(home.path().join(".bashrc"), "alias ll='ls -l'\n").unwrap();
+        let _zdotdir = EnvVarGuard::set("ZDOTDIR", home.path().join("dotfiles"));
 
         for (shell, file) in [
-            ("/bin/zsh", ".zshrc"),
+            ("/bin/zsh", "dotfiles/.zshrc"),
             ("/bin/bash", ".bash_profile"),
+            ("/bin/bash", ".profile"),
             ("/opt/homebrew/bin/fish", ".config/fish/conf.d/nsh.fish"),
             ("/usr/bin/fish", ".config/fish/config.fish"),
         ] {
@@ -8235,6 +8237,15 @@ use rusqlite::params;
             std::fs::remove_file(path).unwrap();
         }
         assert!(report("/bin/tcsh").contains("unknown shell: tcsh"));
+
+        // A login shell reads .bashrc only when its own start-up file says so
+        std::fs::write(home.path().join(".bashrc"), "eval \"$(nsh init bash)\"\n").unwrap();
+        assert_eq!(
+            report("/bin/bash").contains("Shell hooks... OK"),
+            !cfg!(target_os = "macos")
+        );
+        std::fs::write(home.path().join(".bash_profile"), ". ~/.bashrc\n").unwrap();
+        assert!(report("/bin/bash").contains("Shell hooks... OK"));
     }
 
     #[test]
