@@ -29,9 +29,13 @@ pub(super) fn handle_session_command(action: SessionAction) -> anyhow::Result<()
         SessionAction::End { session } => {
             let end_json = serde_json::json!({"session_id": session}).to_string();
             crate::debug_io::daemon_log("daemon.log", "session_end", &end_json);
-            let _ = send_to_global_or_fallback(&crate::daemon::DaemonRequest::EndSession {
-                session: session.clone(),
-            });
+            // The shell waits for this when it exits, so do not try again and again to reach
+            // a daemon that does not run.
+            if crate::daemon_client::is_global_daemon_running() {
+                let _ = send_to_global_or_fallback(&crate::daemon::DaemonRequest::EndSession {
+                    session: session.clone(),
+                });
+            }
             super::shell_hooks::cleanup_pending_files(&session);
         }
         SessionAction::Label { label, session } => {
@@ -125,6 +129,18 @@ pub(super) fn handle_redact_next_command() -> anyhow::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use crate::daemon::{DaemonRequest, DaemonResponse};
+
+    #[test]
+    #[serial_test::serial]
+    fn a_session_ends_at_once_without_a_daemon() {
+        let _home = crate::test_support::temp_home();
+        let start = std::time::Instant::now();
+        let session = "s1".to_string();
+
+        super::handle_session_command(super::SessionAction::End { session }).unwrap();
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     #[serial_test::serial]
