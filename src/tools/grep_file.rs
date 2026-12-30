@@ -1,8 +1,10 @@
 use crate::config::{RedactionConfig, SensitiveFileAccess};
 use crate::tools::ToolInvocationOutcome;
 use regex::Regex;
+use std::cell::LazyCell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
+use std::rc::Rc;
 
 /// Redact this much text at a time. A secret can cover several lines, and a log
 /// can be too large to hold in memory.
@@ -71,11 +73,15 @@ fn handle(
     )
 }
 
-/// The lines of the file, each as it is and redacted.
-fn redacted_lines(
+type RedactedLine<'a> = Box<dyn Fn() -> String + 'a>;
+
+/// The lines of the file, each with a function that gives the redacted line.
+/// Redaction takes 50 times longer than the search, so only a block with a line
+/// to print is redacted.
+fn redacted_lines<'a>(
     reader: &mut impl BufRead,
-    redaction: &RedactionConfig,
-) -> impl Iterator<Item = std::io::Result<(String, String)>> {
+    redaction: &'a RedactionConfig,
+) -> impl Iterator<Item = std::io::Result<(String, RedactedLine<'a>)>> {
     let read_block = move || {
         let mut block = String::new();
         let mut error = None;
@@ -86,12 +92,22 @@ fn redacted_lines(
                 Err(e) => error = Some(e),
             }
         }
-        let redacted = crate::redact::redact_secrets(&block, redaction);
-        let line = |line: &str| line.trim_end_matches('\r').to_string();
-        let mut lines: Vec<_> = block
-            .lines()
-            .zip(redacted.lines())
-            .map(|(original, redacted)| Ok((line(original), line(redacted))))
+        let split = |text: &str| -> Vec<String> {
+            let lines = text.lines().map(|line| line.trim_end_matches('\r'));
+            lines.map(str::to_string).collect()
+        };
+        let originals = split(&block);
+        let redacted = Rc::new(LazyCell::new(move || {
+            split(&crate::redact::redact_secrets(&block, redaction))
+        }));
+        let mut lines: Vec<_> = originals
+            .into_iter()
+            .enumerate()
+            .map(|(i, original)| {
+                let redacted = Rc::clone(&redacted);
+                let line = move || redacted.get(i).cloned().unwrap_or_default();
+                Ok((original, Box::new(line) as RedactedLine))
+            })
             .collect();
         lines.extend(error.map(Err));
         (!lines.is_empty()).then_some(lines)
@@ -119,12 +135,12 @@ fn grep_matches(
 
     let mut result = String::new();
     let mut output_lines = 0;
-    let mut before = VecDeque::<(usize, String)>::new();
+    let mut before = VecDeque::<(usize, RedactedLine)>::new();
     let mut after_remaining = 0usize;
     let mut last_emitted_line: Option<usize> = None;
 
     for (line_no, line) in (1..).zip(redacted_lines(reader, redaction)) {
-        let (original, line_str) = match line {
+        let (original, redacted) = match line {
             Ok(line) => line,
             Err(error) => return Ok(crate::tools::read_failure(path, error)),
         };
@@ -139,7 +155,7 @@ fn grep_matches(
                     result.push_str("\n[... truncated]\n");
                     return Ok(ToolInvocationOutcome::success(result));
                 }
-                result.push_str(&format!("    {ctx_no:>4}: {ctx_line}\n"));
+                result.push_str(&format!("    {ctx_no:>4}: {}\n", ctx_line()));
                 output_lines += 1;
                 last_emitted_line = Some(*ctx_no);
             }
@@ -149,7 +165,7 @@ fn grep_matches(
                     result.push_str("\n[... truncated]\n");
                     return Ok(ToolInvocationOutcome::success(result));
                 }
-                result.push_str(&format!(">>> {line_no:>4}: {line_str}\n"));
+                result.push_str(&format!(">>> {line_no:>4}: {}\n", redacted()));
                 output_lines += 1;
                 last_emitted_line = Some(line_no);
             }
@@ -162,7 +178,7 @@ fn grep_matches(
                     result.push_str("\n[... truncated]\n");
                     return Ok(ToolInvocationOutcome::success(result));
                 }
-                result.push_str(&format!("    {line_no:>4}: {line_str}\n"));
+                result.push_str(&format!("    {line_no:>4}: {}\n", redacted()));
                 output_lines += 1;
                 last_emitted_line = Some(line_no);
             }
@@ -170,7 +186,7 @@ fn grep_matches(
         }
 
         if context_lines > 0 {
-            before.push_back((line_no, line_str));
+            before.push_back((line_no, redacted));
             while before.len() > context_lines {
                 before.pop_front();
             }
