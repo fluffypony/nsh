@@ -709,22 +709,17 @@ async fn stream_iteration_response(
         }
     };
 
-    let stream_timeout =
-        std::time::Duration::from_secs(session.config.provider.timeout_seconds * 5);
-    let response = match tokio::time::timeout(
-        stream_timeout,
-        session
-            .display
-            .consume_stream(&mut rx, &session.llm.cancelled),
-    )
-    .await
+    let response = match session
+        .display
+        .consume_stream(&mut rx, &session.llm.cancelled)
+        .await
     {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) if error.to_string() == "interrupted" => {
+        Ok(response) => response,
+        Err(error) if error.to_string() == "interrupted" => {
             eprintln!("\nnsh: interrupted");
             return Err(error);
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             eprintln!("\x1b[33mnsh: stream error: {}\x1b[0m", error);
             if iteration < max_iterations - 1 {
                 eprintln!("  Retrying...");
@@ -732,17 +727,6 @@ async fn stream_iteration_response(
                 return Ok(IterationDecision::Continue);
             }
             return Err(error);
-        }
-        Err(_) => {
-            eprintln!(
-                "\x1b[33mnsh: LLM response stream timed out after {}s\x1b[0m",
-                stream_timeout.as_secs()
-            );
-            if iteration < max_iterations - 1 {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                return Ok(IterationDecision::Continue);
-            }
-            anyhow::bail!("LLM response timed out");
         }
     };
 

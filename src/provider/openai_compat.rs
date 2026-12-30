@@ -12,6 +12,7 @@ type ThoughtSignatures = Arc<Mutex<HashMap<String, serde_json::Value>>>;
 
 pub struct OpenAICompatProvider {
     client: Client,
+    timeout: std::time::Duration,
     api_key: Zeroizing<String>,
     base_url: String,
     strip_provider_prefix: bool,
@@ -38,10 +39,10 @@ struct OpenAITransportResponse {
 
 impl OpenAICompatProvider {
     pub fn new(config: OpenAICompatProviderConfig) -> anyhow::Result<Self> {
+        let timeout = std::time::Duration::from_secs(config.timeout_seconds);
         Ok(Self {
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(config.timeout_seconds))
-                .build()?,
+            client: http_client(timeout)?,
+            timeout,
             api_key: config.api_key,
             base_url: config.base_url,
             strip_provider_prefix: config.strip_provider_prefix,
@@ -180,6 +181,9 @@ impl OpenAICompatProvider {
             .post(format!("{}/chat/completions", self.base_url))
             .header("Authorization", header_val)
             .json(body);
+        if body["stream"] != true {
+            req = req.timeout(self.timeout);
+        }
         for (k, v) in &self.extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -2770,6 +2774,47 @@ mod tests {
         let first = error.find("main is down").expect("the first error");
         assert!(error[first..].contains("no other"), "{error}");
     }
+
+    #[tokio::test]
+    async fn timeout_counts_silence_and_not_the_length_of_a_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Eight pieces in 1.6 s, then nothing.
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes()).await;
+            for _ in 0..8 {
+                let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+                let _ = socket.write_all(piece.as_bytes()).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        });
+        let provider = OpenAICompatProvider::new(OpenAICompatProviderConfig {
+            api_key: Zeroizing::new("key".into()),
+            base_url: url,
+            strip_provider_prefix: false,
+            fallback_model: None,
+            extra_headers: vec![],
+            timeout_seconds: 1,
+            debug_provider_name: "test".into(),
+        })
+        .unwrap();
+        let request = make_chat_request("m", "", vec![], vec![], ToolChoice::Auto, None);
+        let mut rx = provider.stream(request).await.unwrap();
+        let mut pieces = 0;
+        loop {
+            match rx.recv().await.expect("an error for the silence") {
+                StreamEvent::TextDelta(_) => pieces += 1,
+                StreamEvent::Error(_) => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(pieces, 8);
+    }
 }
 
 pub fn spawn_openai_stream(
@@ -2786,18 +2831,22 @@ pub fn spawn_openai_stream(
         let mut seen_tool_ids = HashSet::new();
         let mut done_sent = false;
         let mut generation_id: Option<String> = None;
-        // Add timeout bounds to detect stalled SSE connections (300s for thinking models)
-        while let Ok(maybe_event) =
-            tokio::time::timeout(std::time::Duration::from_secs(300), stream.next()).await
-        {
-            let Some(event) = maybe_event else { break };
-            let event = match event {
-                Ok(e) => e,
-                Err(e) => {
-                    let _ = tx.send(StreamEvent::Error(e.to_string())).await;
+        // Comments keep a stalled stream open, so events have a limit of their own
+        // (300s for thinking models).
+        let limit = std::time::Duration::from_secs(300);
+        loop {
+            let event = match tokio::time::timeout(limit, stream.next()).await {
+                Ok(Some(Ok(event))) => event,
+                Ok(None) => break,
+                broken => {
+                    let error = match broken {
+                        Ok(Some(Err(e))) => e.to_string(),
+                        _ => format!("no data for {}s", limit.as_secs()),
+                    };
                     if let Some(path) = &debug_path {
-                        crate::debug_io::append(path, "raw_provider_response", &e.to_string());
+                        crate::debug_io::append(path, "raw_provider_response", &error);
                     }
+                    let _ = tx.send(StreamEvent::Error(error)).await;
                     break;
                 }
             };

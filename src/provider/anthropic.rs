@@ -7,6 +7,7 @@ use crate::provider::*;
 
 pub struct AnthropicProvider {
     client: Client,
+    timeout: std::time::Duration,
     api_key: Zeroizing<String>,
     base_url: String,
 }
@@ -17,10 +18,10 @@ impl AnthropicProvider {
             .anthropic
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Anthropic not configured"))?;
+        let timeout = std::time::Duration::from_secs(provider.timeout_seconds);
         Ok(Self {
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(provider.timeout_seconds))
-                .build()?,
+            client: http_client(timeout)?,
+            timeout,
             api_key: auth.resolve_api_key("anthropic")?,
             base_url: auth
                 .base_url
@@ -146,6 +147,7 @@ impl LlmProvider for AnthropicProvider {
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
             .json(&body)
+            .timeout(self.timeout)
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1227,6 +1229,7 @@ mod tests {
     fn make_provider_with_base_url(base_url: &str) -> AnthropicProvider {
         AnthropicProvider {
             client: reqwest::Client::new(),
+            timeout: std::time::Duration::from_secs(10),
             api_key: Zeroizing::new("test-key".into()),
             base_url: base_url.to_string(),
         }

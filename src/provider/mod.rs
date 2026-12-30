@@ -138,6 +138,15 @@ pub trait LlmProvider: Send + Sync {
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamEvent>>;
 }
 
+/// The client limits connecting and silence, not the length of a stream that still
+/// brings data. A request without streaming needs its own total limit.
+fn http_client(timeout: std::time::Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .build()
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderFactoryConfig {
     pub default: String,
