@@ -33,7 +33,7 @@ pub fn truncate_output(output: &str, exit_code: Option<i32>, budget_chars: usize
     result.push_str(&tail.join("\n"));
 
     if result.len() > budget_chars {
-        result.truncate(budget_chars);
+        result.truncate(crate::util::truncate_bytes(&result, budget_chars).len());
         result.push_str("\n[truncated]");
     }
 
@@ -156,6 +156,18 @@ mod tests {
             result.len() <= 1100,
             "should respect budget with small overhead"
         );
+    }
+
+    #[test]
+    fn truncate_cuts_multibyte_output_at_a_character() {
+        // A box-drawing character has three bytes. The one- and two-character
+        // prefixes make sure that the budget also ends inside one of them.
+        for prefix in ["", "x", "xx"] {
+            let output = format!("{prefix}{}", vec!["─".repeat(80); 60].join("\n"));
+            let result = truncate_output(&output, Some(1), 2000);
+            assert!(result.ends_with("─\n[truncated]"), "{prefix:?}: {result}");
+            assert!(result.len() <= 2000 + "\n[truncated]".len());
+        }
     }
 
     #[test]
