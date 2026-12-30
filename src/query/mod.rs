@@ -1412,8 +1412,12 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
             for (id, name, input) in parallel_calls {
                 input_map.insert(id.clone(), input.clone());
-                let status = describe_tool_action(&name, &input);
-                crate::tui::tool_status(&crate::util::visible_line(status));
+                let memory_refusal = refused_memory_call(&name, config, opts.private);
+                // The line would say that a memory is stored
+                if memory_refusal.is_none() {
+                    let status = describe_tool_action(&name, &input);
+                    crate::tui::tool_status(&crate::util::visible_line(status));
+                }
                 match name.as_str() {
                     "search_history" => {
                         let outcome = match tools::search_history::invoke(&input, &public_tool_ctx)
@@ -1499,15 +1503,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     | "core_memory_rewrite"
                     | "store_memory"
                     | "retrieve_secret" => {
-                        let only_reads = matches!(name.as_str(), "search_memory" | "retrieve_secret");
-                        let refusal = if !config.memory.enabled || config.memory.incognito {
-                            Some("Memory system is disabled or in incognito mode")
-                        } else if opts.private && !only_reads {
-                            Some("Nothing is stored in private mode")
-                        } else {
-                            None
-                        };
-                        if let Some(refusal) = refusal {
+                        if let Some(refusal) = memory_refusal {
                             let wrapped =
                                 crate::security::wrap_tool_result(&name, refusal, boundary);
                             tool_results.push(ContentBlock::ToolResult {
@@ -1939,6 +1935,19 @@ fn execute_sync_tool_outcome(
         unknown => Ok(tools::ToolInvocationOutcome::failure(format!(
             "Unknown tool: {unknown}"
         ))),
+    }
+}
+
+/// Why a memory tool must not run, for the model.
+fn refused_memory_call(name: &str, config: &Config, private: bool) -> Option<&'static str> {
+    let stores = matches!(name, "core_memory_append" | "core_memory_rewrite" | "store_memory");
+    let reads = matches!(name, "search_memory" | "retrieve_secret");
+    if (stores || reads) && (!config.memory.enabled || config.memory.incognito) {
+        Some("Memory system is disabled or in incognito mode")
+    } else if stores && private {
+        Some("Nothing is stored in private mode")
+    } else {
+        None
     }
 }
 
@@ -2449,16 +2458,21 @@ mod query_loop_tests {
     async fn a_private_query_stores_no_memories() {
         let append = serde_json::json!({"label": "human", "content": "likes quince jam"});
         let calls = [("core_memory_append", append)];
-        for (private, stored) in [(true, false), (false, true)] {
+        for (private, incognito) in [(true, false), (false, true), (false, false)] {
+            let stored = !private && !incognito;
             let db = crate::db::Db::open_in_memory().unwrap();
-            let config = Config::default();
+            let mut config = Config::default();
+            config.memory.incognito = incognito;
             let streams = vec![tool_events(&calls), done_tool_events("finished")];
             let mut session = build_test_session(&config, &db, "s1", streams);
             session.opts.private = private;
+            crate::json_display::TEST_STDERR.take();
             run_agent_tool_loop(&mut session).await.unwrap();
 
             let core = format!("{:?}", db.core_memory().unwrap());
             assert_eq!(core.contains("quince"), stored, "{core}");
+            let shown = crate::json_display::TEST_STDERR.take();
+            assert_eq!(shown.contains("appending to core memory"), stored, "{shown}");
         }
     }
 
