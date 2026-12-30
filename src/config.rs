@@ -1748,7 +1748,7 @@ fn append_web_search_section(x: &mut String, config: &Config) {
         x,
         "provider",
         &config.web_search.provider,
-        "Provider for web search queries",
+        "Provider for web search queries (\"parallel\" needs no API key and ignores model)",
         None,
     );
     opt(

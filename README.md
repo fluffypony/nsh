@@ -90,7 +90,7 @@ nsh: [launches coding agent] -> [reads existing code] -> [writes changes]
 | `read_file` | Read file contents with line numbers |
 | `list_directory` | List directory contents with metadata |
 | `glob` | Find files by glob pattern |
-| `web_search` | Search the web via Perplexity/Sonar |
+| `web_search` | Search the web via Perplexity Sonar, or via Parallel without an API key |
 | `github` | Fetch READMEs, file trees, or specific files from GitHub repos |
 | `run_command` | Execute safe, allowlisted commands silently |
 | `ask_user` | Ask a clarifying question while keeping the loop active |
@@ -691,7 +691,7 @@ run_command_allowlist = [
 sensitive_file_access = "block"  # block | ask | allow
 
 [web_search]
-provider = "openrouter"
+provider = "openrouter"  # or "parallel": no API key, rate limited, ignores model
 model = "perplexity/sonar"
 
 [display]

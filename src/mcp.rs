@@ -283,6 +283,29 @@ impl McpServer {
     }
 }
 
+/// Call one tool on an HTTP server that has no `[mcp.servers]` entry.
+/// Nothing from the config is sent: no headers, no token.
+pub async fn call_http_tool(
+    url: &str,
+    timeout: Duration,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> anyhow::Result<String> {
+    let mut server = McpServer {
+        transport: McpTransport::Http {
+            client: reqwest::Client::builder().timeout(timeout).build()?,
+            url: url.to_string(),
+            session_id: None,
+            headers: vec![],
+        },
+        tools: vec![],
+        next_id: 1,
+        timeout,
+    };
+    McpClient::initialize_protocol(&mut server).await?;
+    server.call_tool(tool, arguments).await
+}
+
 async fn read_stdio_response(
     stdout: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: u64,
@@ -602,11 +625,50 @@ impl Drop for McpClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_event_boundary, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+        call_http_tool, find_event_boundary, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
         McpClient, McpServer, McpToolInfo, McpTransport, MCP_PROTOCOL_VERSION,
     };
     use serde_json::json;
     use std::time::Duration;
+
+    /// An MCP server that answers `initialize`, and every tool call with `reply`.
+    async fn mock_server(reply: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        use wiremock::{matchers::body_partial_json, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(body_partial_json(json!({"method": "initialize"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(body_partial_json(json!({"method": "tools/call"})))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn failed_tool_calls_are_errors() {
+        use wiremock::ResponseTemplate;
+        let result = json!({"isError": true, "content": [{"type": "text", "text": "no such row"}]});
+        let refused = ResponseTemplate::new(200)
+            .set_body_json(json!({"jsonrpc": "2.0", "id": 2, "result": result}));
+        let slow = refused.clone().set_delay(Duration::from_secs(5));
+
+        for (reply, timeout, expected) in [
+            (refused, Duration::from_secs(5), "no such row"),
+            (ResponseTemplate::new(429), Duration::from_secs(5), "429"),
+            (slow, Duration::from_millis(200), "timed out"),
+        ] {
+            let server = mock_server(reply).await;
+            let err = call_http_tool(&server.uri(), timeout, "lookup", json!({}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{expected}: {err}");
+        }
+    }
 
     #[test]
     fn find_event_boundary_crlf() {
