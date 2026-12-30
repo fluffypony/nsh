@@ -1105,12 +1105,7 @@ fn default_mcp_timeout() -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub struct ModelCapabilities {
     pub supports_web_search: bool,
-    pub supports_json_mode: bool,
-    /// Provider-native JSON Schema enforcement (`response_format.type = "json_schema"`).
-    /// True for OpenAI gpt-4o+, gpt-5+, Gemini gemini-3+. False for Anthropic.
-    pub supports_structured_output: bool,
     /// Whether to attempt strict-mode normalization on tool schemas.
-    /// Decoupled from `supports_structured_output` (which gates `response_format`).
     pub supports_strict_tool_schemas: bool,
     /// Use `max_completion_tokens` instead of `max_tokens` in the request body.
     /// Required for OpenAI o-series and gpt-5+ models which reject `max_tokens`.
@@ -1134,18 +1129,12 @@ pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
     let m = model.to_lowercase();
     let p = provider.to_lowercase();
 
-    // Defaults assume json works; web search disabled unless explicitly known
+    // Web search is disabled unless explicitly known
     let mut caps = ModelCapabilities {
         supports_web_search: false,
-        supports_json_mode: true,
-        supports_structured_output: false,
         supports_strict_tool_schemas: false,
         uses_max_completion_tokens: false,
     };
-
-    if m.contains("codex") {
-        caps.supports_json_mode = false; // conservative
-    }
 
     // OpenAI native web search support
     if p == "openai" && !m.contains("codex") && m.starts_with("gpt-5") {
@@ -1156,7 +1145,7 @@ pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
         caps.supports_web_search = true;
     }
 
-    // OpenAI gpt-4o+ and gpt-5+ support strict JSON Schema response_format
+    // OpenAI gpt-4o+ and gpt-5+ support strict tool schemas
     if (p == "openai" || p == "openrouter")
         && (model_segment_matches(&m, "gpt-4o")
             || m.contains("gpt-5")
@@ -1165,13 +1154,11 @@ pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
             || model_segment_matches(&m, "o4"))
         && !m.contains("codex")
     {
-        caps.supports_structured_output = true;
         caps.supports_strict_tool_schemas = true;
     }
 
-    // Gemini 2+ models support structured output
+    // Gemini 2+ models support strict tool schemas
     if m.contains("gemini-2") || m.contains("gemini-3") {
-        caps.supports_structured_output = true;
         caps.supports_strict_tool_schemas = true;
     }
 
@@ -1185,12 +1172,6 @@ pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
         caps.uses_max_completion_tokens = true;
     }
 
-    // Anthropic supports tools, but not OpenAI JSON mode flag or structured output
-    if p == "anthropic" {
-        caps.supports_json_mode = false;
-        caps.supports_structured_output = false;
-    }
-
     caps
 }
 
@@ -1199,23 +1180,15 @@ mod tests_model_capabilities {
     use super::model_capabilities;
 
     #[test]
-    fn codex_models_disable_json() {
+    fn codex_models_have_no_web_search() {
         let caps = model_capabilities("openai", "gpt-5.2-codex");
-        assert!(!caps.supports_json_mode);
         assert!(!caps.supports_web_search);
     }
 
     #[test]
-    fn openai_gpt_52_supports_json_and_maybe_websearch() {
+    fn openai_gpt_52_has_web_search() {
         let caps = model_capabilities("openai", "gpt-5.2");
-        assert!(caps.supports_json_mode);
         assert!(caps.supports_web_search); // heuristic: true for gpt-5.2/openai
-    }
-
-    #[test]
-    fn anthropic_supports_tools_but_not_openai_json_mode() {
-        let caps = model_capabilities("anthropic", "claude-3.5-sonnet");
-        assert!(!caps.supports_json_mode);
     }
 }
 

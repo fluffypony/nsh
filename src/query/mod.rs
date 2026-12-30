@@ -254,15 +254,7 @@ impl<'a> QuerySession<'a> {
             .unwrap_or_else(|| self.config.provider.model.clone())
     }
 
-    fn model_capabilities(&self) -> crate::config::ModelCapabilities {
-        crate::config::model_capabilities(&self.config.provider.default, &self.primary_model())
-    }
-
-    fn build_request(
-        &self,
-        tool_defs: &[tools::ToolDefinition],
-        extra_body: Option<serde_json::Value>,
-    ) -> ChatRequest {
+    fn build_request(&self, tool_defs: &[tools::ToolDefinition]) -> ChatRequest {
         ChatRequest {
             model: self.primary_model(),
             system: self.prompt.system.clone(),
@@ -271,7 +263,7 @@ impl<'a> QuerySession<'a> {
             tool_choice: ToolChoice::Required,
             max_tokens: 4096,
             stream: true,
-            extra_body,
+            extra_body: None,
             response_format: None,
         }
     }
@@ -285,12 +277,10 @@ struct QueryLoopState {
     tool_health: tool_health::ToolHealthTracker,
     query_start: std::time::Instant,
     max_query_duration: std::time::Duration,
-    force_json_next: bool,
-    json_retry_count: u32,
     deferred_chat_renders: Vec<String>,
     repeat_guard: RepeatGuard,
     abort_tool_loop: bool,
-    no_tool_call_streak: u32,
+    empty_replies: u32,
 }
 
 impl QueryLoopState {
@@ -301,12 +291,10 @@ impl QueryLoopState {
             max_query_duration: std::time::Duration::from_secs(
                 config.execution.max_query_duration_seconds,
             ),
-            force_json_next: false,
-            json_retry_count: 0,
             deferred_chat_renders: Vec::new(),
             repeat_guard: RepeatGuard::default(),
             abort_tool_loop: false,
-            no_tool_call_streak: 0,
+            empty_replies: 0,
         }
     }
 
@@ -637,21 +625,13 @@ fn ensure_query_not_cancelled(session: &QuerySession<'_>) -> anyhow::Result<()> 
 async fn stream_iteration_response(
     session: &mut QuerySession<'_>,
     tool_defs: &[tools::ToolDefinition],
-    loop_state: &mut QueryLoopState,
     iteration: usize,
     max_iterations: usize,
 ) -> anyhow::Result<IterationDecision> {
-    let extra_body = if loop_state.force_json_next {
-        loop_state.force_json_next = false;
-        Some(serde_json::json!({"response_format": {"type": "json_object"}}))
-    } else {
-        None
-    };
-
     let request = session
         .llm
         .provider
-        .prepare_request(session.build_request(tool_defs, extra_body));
+        .prepare_request(session.build_request(tool_defs));
 
     let _spinner = session.display.spinner_guard();
     let chain_result = chain::call_chain_with_fallback_think(
@@ -729,133 +709,26 @@ async fn stream_iteration_response(
     Ok(IterationDecision::Response(response))
 }
 
-async fn normalize_iteration_response(
-    session: &QuerySession<'_>,
-    response: Message,
-    tool_defs: &[tools::ToolDefinition],
-    loop_state: &mut QueryLoopState,
-) -> Message {
-    let has_tool_calls = response
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
-    if has_tool_calls {
-        return response;
-    }
-
-    let caps = session.model_capabilities();
-    if !loop_state.force_json_next && loop_state.json_retry_count < 3 {
-        loop_state.force_json_next = true;
-        loop_state.json_retry_count += 1;
+/// Some models write a tool call as JSON text. JSON that names no offered tool, or lacks
+/// a field that the tool needs, is part of an answer.
+fn tool_call_from_text(text: &str, tool_defs: &[tools::ToolDefinition]) -> Option<ContentBlock> {
+    let json = crate::json_extract::extract_json(text)?;
+    let (name, input) = if let Some(name) = json.get("tool").or(json.get("name")) {
+        let input = json.get("input").or(json.get("arguments")).unwrap_or(&json);
+        (name.as_str()?, input)
+    } else if json.get("command").is_some() {
+        ("command", &json)
+    } else if json["response"].is_string() {
+        ("chat", &json)
     } else {
-        loop_state.force_json_next = false;
-    }
-
-    let text_content = crate::provider::message_text_content(&response);
-    let required = [
-        crate::json_extract::RequiredKeyPath::new(&["tool"]),
-        crate::json_extract::RequiredKeyPath::new(&["input"]),
-    ];
-
-    if let Ok(json) = crate::json_extract::extract_and_validate(&text_content, &required) {
-        return message_from_loose_tool_json(json).unwrap_or(response);
-    }
-
-    let retry_request = crate::provider::ChatRequest {
-        model: session
-            .llm
-            .provider
-            .effective_model_name(&session.primary_model()),
-        system: session.prompt.system.clone(),
-        messages: session.prompt.messages.clone(),
-        tools: tool_defs.to_vec(),
-        tool_choice: crate::provider::ToolChoice::None,
-        max_tokens: 1024,
-        stream: false,
-        extra_body: None,
-        response_format: if caps.supports_structured_output {
-            // Use provider-native JSON Schema enforcement for stronger guarantees
-            Some(serde_json::json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "tool_call",
-                    "strict": true,
-                    "schema": {
-                        "type": "object",
-                        "properties": {
-                            "tool": {"type": "string"},
-                            "input": {"type": "object"}
-                        },
-                        "required": ["tool", "input"],
-                        "additionalProperties": false
-                    }
-                }
-            }))
-        } else if caps.supports_json_mode {
-            Some(serde_json::json!({"type": "json_object"}))
-        } else {
-            None
-        },
+        return None;
     };
-    let retry_request = session.llm.provider.prepare_request(retry_request);
-
-    if let Ok(json) = crate::json_extract::extract_with_retry(
-        session.llm.provider.provider(),
-        retry_request,
-        &required,
-        2,
-    )
-    .await
-    {
-        return message_from_loose_tool_json(json).unwrap_or(response);
-    }
-
-    crate::json_extract::extract_json(&text_content)
-        .and_then(message_from_loose_tool_json)
-        .unwrap_or(response)
-}
-
-fn message_from_loose_tool_json(json: serde_json::Value) -> Option<Message> {
-    if let Some(name) = json
-        .get("tool")
-        .or(json.get("name"))
-        .and_then(|value| value.as_str())
-    {
-        let input = json
-            .get("input")
-            .or(json.get("arguments"))
-            .cloned()
-            .unwrap_or_else(|| json.clone());
-        return Some(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.to_string(),
-                input,
-            }],
-        });
-    }
-    if json.get("command").is_some() {
-        return Some(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "command".to_string(),
-                input: json,
-            }],
-        });
-    }
-    if json.get("response").is_some() {
-        return Some(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "chat".to_string(),
-                input: json,
-            }],
-        });
-    }
-    None
+    let offered = tool_defs.iter().any(|tool| tool.name == name);
+    (offered && validate_tool_input(name, input).is_ok()).then(|| ContentBlock::ToolUse {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        input: input.clone(),
+    })
 }
 
 async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<()> {
@@ -896,10 +769,9 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
         let current_tool_defs = session.tools.tool_defs.clone();
 
-        let response = match stream_iteration_response(
+        let mut response = match stream_iteration_response(
             session,
             &current_tool_defs,
-            &mut loop_state,
             iteration,
             max_iterations,
         )
@@ -908,31 +780,38 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             IterationDecision::Continue => continue,
             IterationDecision::Response(response) => response,
         };
-        let response =
-            normalize_iteration_response(session, response, &current_tool_defs, &mut loop_state)
-                .await;
         let messages = &mut session.prompt.messages;
 
+        let has_tool_call = response
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+        if !has_tool_call {
+            let text = message_text_content(&response);
+            if let Some(call) = tool_call_from_text(&text, &current_tool_defs) {
+                response.content = vec![call];
+            } else if !text.trim().is_empty() {
+                // The user saw this answer while it arrived.
+                let answer = serde_json::json!({"response": text});
+                tools::chat::invoke(&answer, &public_tool_ctx.with_render_output(false))?;
+                return Ok(());
+            } else {
+                loop_state.empty_replies += 1;
+                if loop_state.empty_replies >= 8 {
+                    anyhow::bail!("the model sent {} empty replies", loop_state.empty_replies);
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Your response was empty. Please respond with a tool call or explanation.".into(),
+                    }],
+                });
+                continue;
+            }
+        }
+        loop_state.empty_replies = 0;
         messages.push(response.clone());
 
-        // Detect empty or meaningless responses (no tool calls, only whitespace text)
-        let has_meaningful_content = response.content.iter().any(|b| match b {
-            ContentBlock::Text { text } => !text.trim().is_empty(),
-            ContentBlock::ToolUse { .. } => true,
-            _ => false,
-        });
-        if !has_meaningful_content {
-            messages.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text:
-                        "Your response was empty. Please respond with a tool call or explanation."
-                            .into(),
-                }],
-            });
-            loop_state.no_tool_call_streak = loop_state.no_tool_call_streak.saturating_add(1);
-            continue;
-        }
         // ── Classify tool calls ────────────────────────
         let mut has_terminal_tool = false;
         let mut tool_results = ToolResults {
@@ -1659,28 +1538,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             push_wrapped_tool_result(&mut tool_results, id, &name, &finalized, is_error, boundary);
         }
 
-        if tool_results.blocks.is_empty() {
-            if loop_state.force_json_next {
-                continue;
-            }
-            loop_state.no_tool_call_streak = loop_state.no_tool_call_streak.saturating_add(1);
-            if loop_state.no_tool_call_streak >= 5 {
-                loop_state.force_json_next = false;
-                eprintln!("\x1b[2mnsh: model unable to produce tool calls after 5 attempts\x1b[0m");
-                messages.push(Message { role: Role::User, content: vec![ContentBlock::Text { text: "You have failed to produce tool calls multiple times. Use the 'chat' tool NOW to provide your best answer, or use 'command' to suggest a shell command. This is your last chance.".to_string() }] });
-                if loop_state.no_tool_call_streak >= 8 {
-                    anyhow::bail!("the model did not answer");
-                }
-                continue;
-            }
-            messages.push(Message { role: Role::User, content: vec![ContentBlock::Text { text: format!(
-                "You must respond with a tool call. Iteration {}/{} — you have {} attempts remaining. Use 'chat' for explanations or 'command' for actions. Plain text outside tool calls is discarded.",
-                iteration + 1, max_iterations, max_iterations - iteration - 1) }] });
-            continue;
-        } else {
-            loop_state.no_tool_call_streak = 0;
-        }
-
         messages.push(Message {
             role: Role::Tool,
             content: tool_results.blocks,
@@ -2360,6 +2217,7 @@ mod query_loop_tests {
         let mut session = build_test_session(&config, db, "s1", vec![]);
         session.opts.json_output = false;
         session.opts.force_autorun = true;
+        session.tools.tool_defs = crate::tools::all_tool_definitions();
         session.display = streaming::StreamDisplay::new(&config.display, false);
         session.llm.provider = ActiveProvider::new(
             Box::new(
@@ -2406,6 +2264,65 @@ mod query_loop_tests {
         let message = result.unwrap_err().to_string();
         assert!(message.contains("10 steps"), "{message}");
         assert_eq!(requests.len(), 10);
+    }
+
+    /// Checks what providers demand of a history: one result for each tool call, no
+    /// empty assistant message, and no assistant message at the end.
+    fn check_history(request: &serde_json::Value) {
+        let messages = request["messages"].as_array().unwrap();
+        assert_ne!(messages.last().unwrap()["role"], "assistant");
+        for (at, message) in messages.iter().enumerate() {
+            if message["role"] != "assistant" {
+                continue;
+            }
+            let calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
+            assert!(!calls.is_empty() || message["content"].is_string());
+            let mut results: Vec<_> = messages[at + 1..]
+                .iter()
+                .take_while(|m| m["role"] == "tool")
+                .map(|m| m["tool_call_id"].as_str().unwrap())
+                .collect();
+            let mut calls: Vec<_> = calls.iter().map(|c| c["id"].as_str().unwrap()).collect();
+            calls.sort();
+            results.sort();
+            assert_eq!(calls, results, "message {at} of {}", messages.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn text_without_a_tool_call_is_the_answer() {
+        // The JSON is part of the answer: no tool has the name `demo`.
+        for text in ["Paris.", "Write {\"name\": \"demo\", \"input\": {}} there."] {
+            let db = test_db();
+            let (result, requests) = run_script(&db, vec![reply(text, &[], "stop")]).await;
+            result.unwrap();
+            assert_eq!(requests.len(), 1, "{text}");
+            let stored = db.get_conversations("s1", 10).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].response_type, "chat");
+            assert_eq!(stored[0].response, text);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_in_json_text_still_runs() {
+        let db = test_db();
+        let call = r#"```json {"tool": "chat", "input": {"response": "hi"}} ```"#;
+        let done = reply("", &[("done", r#"{"result":"ok"}"#)], "tool_calls");
+        let (result, requests) = run_script(&db, vec![reply(call, &[], "stop"), done]).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(db.get_conversations("s1", 10).unwrap()[0].response, "hi");
+    }
+
+    #[tokio::test]
+    async fn empty_replies_end_the_query_at_the_limit() {
+        let (result, requests) = run_script(&test_db(), vec![reply("", &[], "stop")]).await;
+        result.unwrap_err();
+        assert_eq!(requests.len(), 8);
+        for request in &requests {
+            check_history(request);
+        }
     }
 }
 
