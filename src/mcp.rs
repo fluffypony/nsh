@@ -9,6 +9,8 @@ use tokio::process::{Child, Command};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_MCP_BUFFER_SIZE: usize = 10 * 1024 * 1024;
+/// Ends the tool list of a server that always names a next page.
+const MAX_MCP_TOOL_PAGES: usize = 50;
 
 #[derive(Serialize)]
 struct JsonRpcRequest {
@@ -524,8 +526,19 @@ impl McpClient {
     }
 
     async fn discover_tools(server: &mut McpServer) -> anyhow::Result<()> {
-        let tools_result = server.send_request("tools/list", None).await?;
+        let mut params = None;
+        for _ in 0..MAX_MCP_TOOL_PAGES {
+            let page = server.send_request("tools/list", params).await?;
+            Self::add_tools(server, &page);
+            match page["nextCursor"].as_str() {
+                Some(cursor) if !cursor.is_empty() => params = Some(json!({"cursor": cursor})),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
 
+    fn add_tools(server: &mut McpServer, tools_result: &serde_json::Value) {
         if let Some(tools) = tools_result.get("tools").and_then(|t| t.as_array()) {
             for tool in tools {
                 let tool_name = tool
@@ -543,7 +556,9 @@ impl McpClient {
                     .cloned()
                     .unwrap_or(json!({"type": "object", "properties": {}}));
 
-                if !tool_name.is_empty() {
+                // Providers refuse a request that names a tool twice.
+                let is_known = server.tools.iter().any(|t| t.name == tool_name);
+                if !tool_name.is_empty() && !is_known {
                     server.tools.push(McpToolInfo {
                         name: tool_name,
                         description,
@@ -552,8 +567,6 @@ impl McpClient {
                 }
             }
         }
-
-        Ok(())
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -864,6 +877,30 @@ mod tests {
         .await;
 
         assert_eq!(tool_names(&client), ["mcp_srv_zones"]);
+    }
+
+    #[tokio::test]
+    async fn every_page_of_the_tool_list_is_read() {
+        use wiremock::{matchers::body_partial_json, Mock, ResponseTemplate};
+        let server = mock_server(text_reply("ok")).await;
+        // Its last page names itself as the next one, so the list never ends.
+        for (cursor, name) in [("p2", "get"), ("p3", "put")] {
+            let page = json!({"tools": [{"name": name}, {"name": "list"}], "nextCursor": "p3"});
+            Mock::given(body_partial_json(json!({"params": {"cursor": cursor}})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"jsonrpc": "2.0", "id": 2, "result": page})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let first = json!({"tools": [{"name": "list"}], "nextCursor": "p2"});
+        let client = start_client(&server, first, "").await;
+
+        assert_eq!(
+            tool_names(&client),
+            ["mcp_srv_get", "mcp_srv_list", "mcp_srv_put"]
+        );
     }
 
     #[tokio::test]
