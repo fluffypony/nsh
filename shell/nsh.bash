@@ -119,12 +119,13 @@ nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pen
 : ${__nsh_prefill:=""}
 : ${__nsh_reply_keys:=""}
 
-# Newest history entry: whole in __nsh_history, without its number in __nsh_history_text
+# Newest history entry: whole in __nsh_history, without number and indentation in __nsh_history_text
 __nsh_read_history() {
     __nsh_history="$(HISTTIMEFORMAT='' builtin history 1)"
     local text="${__nsh_history#"${__nsh_history%%[0-9]*}"}"
     text="${text#"${text%%[!0-9]*}"}"
-    __nsh_history_text="${text#??}"
+    text="${text#??}"
+    __nsh_history_text="${text#"${text%%[![:space:]]*}"}"
 }
 
 # Whether the command that is about to run is an entry in PROMPT_COMMAND. Bash prints commands with

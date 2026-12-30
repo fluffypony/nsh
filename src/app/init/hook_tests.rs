@@ -517,6 +517,17 @@ fn bash_records_each_command_with_its_own_exit_code() {
 }
 
 #[test]
+fn bash_records_a_command_without_the_spaces_before_it() {
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, "", "");
+        let output = shell.line("  test -e missing");
+        assert!(!output.contains("? fix"), "{output}");
+        shell.line("  (exit 7)");
+        shell.assert_recorded(&[("test -e missing", "1"), ("(exit 7)", "7")]);
+    }
+}
+
+#[test]
 fn bash_redacts_only_the_command_after_redact_next() {
     let is_active = "[ -e ~/.nsh/redact_active_test ] && echo active";
     let active = |output: String| output.lines().any(|line| line.trim() == "active");
