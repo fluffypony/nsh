@@ -677,6 +677,15 @@ fn update_sidecar() {
 /// How long the daemon runs without local clients.
 const IDLE_LIMIT: Duration = Duration::from_secs(300);
 
+/// The settings as they are in the file now, because the daemon runs for days. None while
+/// the file has a mistake: `Config::load` then gives the defaults, which can name another
+/// provider and lack the user's redaction patterns.
+fn reload_config() -> Option<crate::config::Config> {
+    let text = std::fs::read_to_string(crate::config::Config::path()).unwrap_or_default();
+    toml::from_str::<toml::Table>(&text).ok()?;
+    crate::config::Config::load().ok()
+}
+
 /// Remote access keeps an idle daemon up, because nothing on this machine would start
 /// it again for a remote device. The user can switch it off while the daemon runs.
 fn remote_access_is_on() -> bool {
@@ -811,6 +820,7 @@ fn spawn_final_memory_flush(
     config: crate::config::Config,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let config = reload_config().unwrap_or(config);
         let flushed = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1047,7 +1057,7 @@ fn run_write_thread(
 fn run_memory_thread(
     memory: Arc<crate::memory::MemorySystem>,
     rx: mpsc::Receiver<MemoryTask>,
-    config: crate::config::Config,
+    mut config: crate::config::Config,
     queue_guards: MemoryQueueGuards,
     memory_task_tracker: MemoryTaskTracker,
 ) {
@@ -1065,7 +1075,6 @@ fn run_memory_thread(
         }
     };
 
-    let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
     let buffer_age = Duration::from_secs(config.memory.ingestion_buffer_age_secs.max(1));
 
     // Process tasks: recv_timeout() blocks this thread until a task arrives (or channel closes).
@@ -1081,6 +1090,10 @@ fn run_memory_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if let Some(current) = reload_config() {
+            config = current;
+        }
+        let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
         let task_kind = MemoryTaskKind::from_task(&task);
         let task_name = task_kind.status_key();
         memory_task_tracker.mark_running(task_kind);
@@ -3125,14 +3138,18 @@ pub(crate) mod tests_lifecycle {
             Self { runtime, server }
         }
 
-        fn summary_requests(&self) -> Vec<String> {
+        fn requests_with(&self, text: &str) -> Vec<String> {
             self.runtime
                 .block_on(self.server.received_requests())
                 .expect("requests")
                 .iter()
                 .map(|request| String::from_utf8_lossy(&request.body).into_owned())
-                .filter(|body| body.contains("Summarize this shell command"))
+                .filter(|body| body.contains(text))
                 .collect()
+        }
+
+        fn summary_requests(&self) -> Vec<String> {
+            self.requests_with("Summarize this shell command")
         }
     }
 
@@ -3224,6 +3241,28 @@ pub(crate) mod tests_lifecycle {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("something"), "{requests:?}");
         assert!(!requests[0].contains("went wrong"), "{requests:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn prompts_go_to_the_provider_that_the_user_changed_to() {
+        let _home = temp_home();
+        let (old, new) = (Model::start(), Model::start());
+        let _daemon = DaemonProcess::start(old.server.address().port());
+
+        write_config(new.server.address().port());
+        ask_daemon(&failed_command("make first")).expect("record");
+        flush_memory();
+        // A mistake in the file must not bring back the old provider or the default one.
+        std::fs::write(crate::config::Config::path(), "[provider").unwrap();
+        ask_daemon(&failed_command("make second")).expect("record");
+        flush_memory();
+
+        for command in ["make first", "make second"] {
+            assert_eq!(old.requests_with(command), Vec::<String>::new());
+            // One for the memory and one for the summary.
+            assert_eq!(new.requests_with(command).len(), 2, "{command}");
+        }
     }
 
     #[test]

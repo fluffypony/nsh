@@ -77,11 +77,6 @@ pub async fn generate_llm_summary(
 /// go on waiting: most failures, like a missing connection, pass.
 pub async fn backfill_llm_summaries(config: &crate::config::Config) -> anyhow::Result<()> {
     use crate::daemon_db::DbAccess;
-    // The daemon runs for days, and the user can have added a pattern since its start.
-    let config = &crate::config::Config {
-        redaction: crate::config::Config::load().unwrap_or_default().redaction,
-        ..config.clone()
-    };
     let db = crate::daemon_db::DaemonDb::new();
     let mut outcome = Ok(());
     for cmd in db.commands_needing_llm_summary(3)? {
