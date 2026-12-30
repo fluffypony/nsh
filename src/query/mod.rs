@@ -70,6 +70,12 @@ impl<'a> ToolResults<'a> {
         self.blocks.push(result);
     }
 
+    fn has_error(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|result| matches!(result, ContentBlock::ToolResult { is_error: true, .. }))
+    }
+
     /// For `push`, and for the tools that end the loop without a result.
     fn log(&mut self, call_id: &str, is_error: bool) {
         let is_call = |block: &&ContentBlock| {
@@ -875,6 +881,31 @@ fn loses_a_call(reply: &Message) -> bool {
     })
 }
 
+/// Runs a call of the tool `command`. True if it ends the query.
+fn call_command_tool(
+    tool_results: &mut ToolResults<'_>,
+    id: &str,
+    input: &serde_json::Value,
+    boundary: &str,
+) -> bool {
+    let ctx = tool_results.ctx;
+    let (content, is_error) = match tools::command::invoke(input, ctx) {
+        Err(e) => {
+            let err_msg = format!("Command tool error: {e}");
+            display_tool_error(&err_msg, ctx.json_output);
+            (err_msg, true)
+        }
+        Ok(tools::ToolInvocationResult::Terminal) => {
+            tool_results.log(id, false);
+            return true;
+        }
+        Ok(result) => result.into_outcome_or_failure("command").into_parts(),
+    };
+    let finalized = finalize_tool_content(&content, ctx.config);
+    push_wrapped_tool_result(tool_results, id.to_string(), "command", &finalized, is_error, boundary);
+    false
+}
+
 async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<()> {
     let config = session.config;
     let db = session.db;
@@ -1012,6 +1043,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut done_calls: Vec<(String, String)> = Vec::new();
+        let mut last_commands: Vec<(&String, &serde_json::Value)> = Vec::new();
         // A command or skill that failed without an error result
         let mut command_failed = false;
         let mut skill_error: Option<anyhow::Error> = None;
@@ -1077,41 +1109,19 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 loop_state.repeat_guard.reset();
 
                 match name.as_str() {
+                    // It ends the query, so the other calls come first. Only the same
+                    // command can stand behind it.
+                    "command" if input["pending"] != true || !last_commands.is_empty() => {
+                        last_commands.push((id, input));
+                    }
                     // A step that the user did not let run waits there
                     "command" if prompt_is_taken => tool_results.log(id, true),
-                    "command" => match tools::command::invoke(input, &public_tool_ctx) {
-                        Err(e) => {
-                            let err_msg = format!("Command tool error: {e}");
-                            display_tool_error(&err_msg, opts.json_output);
-                            let finalized = finalize_tool_content(&err_msg, config);
-                            push_wrapped_tool_result(
-                                &mut tool_results,
-                                id.clone(),
-                                name,
-                                &finalized,
-                                true,
-                                boundary,
-                            );
-                        }
-                        Ok(tools::ToolInvocationResult::Terminal) => {
+                    "command" => {
+                        if call_command_tool(&mut tool_results, id, input, boundary) {
                             has_terminal_tool = true;
                             prompt_is_taken = !opts.json_output;
-                            tool_results.log(id, false);
                         }
-                        Ok(result) => {
-                            let (content, is_error) =
-                                result.into_outcome_or_failure(name).into_parts();
-                            let finalized = finalize_tool_content(&content, config);
-                            push_wrapped_tool_result(
-                                &mut tool_results,
-                                id.clone(),
-                                name,
-                                &finalized,
-                                is_error,
-                                boundary,
-                            );
-                        }
-                    },
+                    }
                     "chat" => {
                         let chat_ctx = public_tool_ctx.with_render_output(true);
                         tools::chat::invoke(input, &chat_ctx)?;
@@ -1763,13 +1773,32 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             }
         }
 
+        // On a prompt the last command waits for the other calls, so it does the same without one.
+        // When nobody is asked, it does not run after a failure.
+        let unasked =
+            !opts.json_output && (opts.force_autorun || config.execution.mode == "autorun");
+        for (id, input) in last_commands {
+            if prompt_is_taken {
+                tool_results.log(id, true);
+            } else if unasked && (command_failed || tool_results.has_error()) {
+                let note = "Not run: another call of this reply failed. Read its result first.";
+                push_wrapped_tool_result(
+                    &mut tool_results,
+                    id.clone(),
+                    "command",
+                    note,
+                    true,
+                    boundary,
+                );
+            } else if call_command_tool(&mut tool_results, id, input, boundary) {
+                has_terminal_tool = true;
+                prompt_is_taken = !opts.json_output;
+            }
+        }
+
         // The model must see an answer of the user or a failure before it is done.
-        let more_to_do = command_failed
-            || !ask_user_calls.is_empty()
-            || tool_results
-                .blocks
-                .iter()
-                .any(|result| matches!(result, ContentBlock::ToolResult { is_error: true, .. }));
+        let more_to_do =
+            command_failed || !ask_user_calls.is_empty() || tool_results.has_error();
         if !more_to_do && let Some((_, result)) = done_calls.last() {
             for (id, _) in &done_calls {
                 tool_results.log(id, false);
@@ -3010,6 +3039,49 @@ mod query_loop_tests {
         assert_eq!(requests.len(), 1);
         let shown = crate::json_display::TEST_STDERR.take();
         assert_eq!(shown.matches("$ echo last").count(), 1, "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_last_command_waits_for_the_other_calls() {
+        use crate::tools::command::NO_PROMPT;
+        let (home, _guard) = crate::test_support::temp_home();
+        NO_PROMPT.store(true, Ordering::SeqCst);
+        let _reset = scopeguard::guard((), |()| NO_PROMPT.store(false, Ordering::SeqCst));
+        let mut config = Config::default();
+        config.tools.run_command_allowlist = vec!["cp".into()];
+        let [data, copy] = ["data", "copy"].map(|name| home.path().join(name));
+        let last = format!("echo new >> {}", data.display());
+        let last = ("command", json!({"command": last, "explanation": "x"}));
+
+        // The model sends it twice, and it runs once, or not at all without the backup
+        let nowhere = home.path().join("nope/copy");
+        for (target, expected, results) in [(&copy, "oldnew\n", 0), (&nowhere, "old", 3)] {
+            let backup = format!("cp {} {}", data.display(), target.display());
+            for backup in [
+                ("run_command", json!({"command": backup, "reason": "x"})),
+                ("command", json!({"command": backup, "explanation": "x", "pending": true})),
+            ] {
+                std::fs::write(&data, "old").unwrap();
+                let db = test_db();
+                db.create_session("s1", "tty0", "zsh", 1234).unwrap();
+                let calls = [backup, last.clone(), last.clone()];
+                let streams = vec![tool_events(&calls), done_tool_events("finished")];
+                let mut session = build_test_session(&config, &db, "s1", streams);
+                session.opts.json_output = false;
+                session.opts.force_autorun = true;
+                session.display = streaming::StreamDisplay::new(&config.display, false);
+                run_agent_tool_loop(&mut session).await.unwrap();
+
+                assert_eq!(std::fs::read_to_string(&data).unwrap(), expected, "{calls:?}");
+                let copied = std::fs::read_to_string(target).ok();
+                assert_eq!(copied.as_deref(), (target == &copy).then_some("old"), "{calls:?}");
+                let blocks = session.prompt.messages.iter().flat_map(|message| &message.content);
+                let is_result = |block: &&ContentBlock| matches!(block, ContentBlock::ToolResult { .. });
+                assert_eq!(blocks.filter(is_result).count(), results, "{calls:?}");
+            }
+        }
     }
 
     #[cfg(unix)]
