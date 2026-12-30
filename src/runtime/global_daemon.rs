@@ -729,11 +729,13 @@ fn run_global_accept_loop(
                 });
             }
             Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                let idle = last_activity.lock().unwrap().elapsed();
-                if idle > idle_limit && serves_remote && remote_access_is_on() {
+                // `nsh doctor` on a large database can take longer than the idle limit.
+                let idle = active_conns.load(Ordering::Relaxed) == 0
+                    && last_activity.lock().unwrap().elapsed() > idle_limit;
+                if idle && serves_remote && remote_access_is_on() {
                     // Look again after another idle time.
                     *last_activity.lock().unwrap() = Instant::now();
-                } else if idle > idle_limit {
+                } else if idle {
                     tracing::info!("nshd: idle timeout, shutting down");
                     log_daemon("server.lifecycle", "idle timeout reached; shutting down");
                     break;
@@ -2699,6 +2701,18 @@ pub(crate) mod tests_lifecycle {
 
         assert!(!marker.exists());
         assert!(!DaemonProcess::log().contains("restart marker detected"));
+    }
+
+    #[test]
+    #[serial]
+    fn daemon_that_works_on_a_request_is_not_idle() {
+        let _home = temp_home();
+        let running = start_accept_loop(Duration::from_secs(1));
+        let open = UnixStream::connect(crate::daemon::global_daemon_socket_path()).unwrap();
+        assert!(running.ended.recv_timeout(Duration::from_secs(2)).is_err());
+
+        drop(open);
+        assert!(running.ended.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
     #[test]
