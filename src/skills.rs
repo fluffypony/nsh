@@ -307,7 +307,7 @@ fn extract_first_paragraph(body: &str) -> Option<String> {
         let text = lines.join(" ");
         // Truncate to a reasonable description length
         if text.len() > 300 {
-            Some(format!("{}...", &text[..297]))
+            Some(format!("{}...", crate::util::truncate_bytes(&text, 297)))
         } else {
             Some(text)
         }
@@ -703,6 +703,13 @@ fn execute_code_skill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_descriptions_are_cut_between_characters() {
+        let body = format!("x{}", "é".repeat(200));
+        let expected = format!("x{}...", "é".repeat(148));
+        assert_eq!(extract_first_paragraph(&body), Some(expected));
+    }
 
     #[test]
     fn test_validate_param_value_clean() {

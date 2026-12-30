@@ -60,7 +60,7 @@ pub fn build_memory_prompt(memories: &RetrievedMemories) -> String {
             let mut line = format!("[{}] {}", ep.occurred_at, ep.summary);
             if let Some(ref details) = ep.details {
                 let preview = if details.len() > 200 {
-                    format!("{}...", &details[..200])
+                    format!("{}...", crate::util::truncate_bytes(details, 200))
                 } else {
                     details.clone()
                 };
@@ -78,7 +78,7 @@ pub fn build_memory_prompt(memories: &RetrievedMemories) -> String {
             let mut line = format!("• {}: {}", s.name, s.summary);
             if let Some(ref details) = s.details {
                 let preview = if details.len() > 200 {
-                    format!("{}...", &details[..200])
+                    format!("{}...", crate::util::truncate_bytes(details, 200))
                 } else {
                     details.clone()
                 };
@@ -215,6 +215,27 @@ mod tests {
         assert!(prompt.contains("Rust project"));
         assert!(prompt.contains("cargo workspaces"));
         assert!(prompt.contains("<semantic_memory>"));
+    }
+
+    #[test]
+    fn build_prompt_cuts_long_details_between_characters() {
+        let memories = RetrievedMemories {
+            semantic: vec![SemanticItem {
+                id: "sem_1".into(),
+                name: "Rust project".into(),
+                category: "tools".into(),
+                summary: "Uses cargo workspaces".into(),
+                details: Some(format!("x{}", "é".repeat(200))),
+                search_keywords: String::new(),
+                access_count: 0,
+                last_accessed: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            }],
+            ..Default::default()
+        };
+        let prompt = build_memory_prompt(&memories);
+        assert!(prompt.contains(&format!("x{}...", "é".repeat(99))));
     }
 
     #[test]

@@ -407,7 +407,7 @@ async fn initialize_query_session<'a>(
         && !original_query.starts_with("Re-run the last command")
         && !original_query.starts_with("Continue the previous pending");
     if should_search_history {
-        let search_term = &original_query[..original_query.len().min(200)];
+        let search_term = crate::util::truncate_bytes(&original_query, 200);
         let history_hits = db.search_history(search_term, 5).unwrap_or_default();
         if !history_hits.is_empty() {
             relevant_history_xml.push_str("<relevant_history_from_db>\n");
