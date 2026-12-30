@@ -40,6 +40,12 @@ pub fn visible(text: &str) -> String {
         .collect()
 }
 
+/// `text` without the characters that control the terminal, for what the model writes. It can
+/// repeat what a web page or a file told it.
+pub fn without_controls(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "")
+}
+
 /// Like [`visible`], for a name or a path: a line break in it is shown as `\n`.
 pub fn visible_line(text: impl std::fmt::Display) -> String {
     visible(&text.to_string()).replace('\n', "\\n")
@@ -182,6 +188,12 @@ pub fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_of_the_model_does_not_control_the_terminal() {
+        let text = "a\u{1b}]52;c;eA==\u{7}b\r\n\tc\u{9b}8md 👨\u{200d}👩 é";
+        assert_eq!(without_controls(text), "a]52;c;eA==b\n\tc8md 👨\u{200d}👩 é");
+    }
 
     #[test]
     fn hidden_text_becomes_visible() {

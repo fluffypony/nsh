@@ -25,13 +25,23 @@ pub struct StreamDisplay {
 
 impl StreamDisplay {
     pub fn new(config: &crate::config::DisplayConfig, json_output: bool) -> Self {
-        let spinner_frames = config
-            .thinking_indicator
+        // The config of a project can hold these two, so they do not control the terminal
+        let spinner_frames = crate::util::without_controls(&config.thinking_indicator)
             .chars()
             .map(|c| c.to_string())
             .collect::<Vec<_>>();
+        let is_color = |code: &str| {
+            code.strip_suffix('m')
+                .is_some_and(|code| code.chars().all(|c| c.is_ascii_digit() || ";:".contains(c)))
+        };
+        let mut codes = config.chat_color.split("\x1b[");
+        let chat_color = if codes.next() == Some("") && codes.all(is_color) {
+            config.chat_color.clone()
+        } else {
+            String::new()
+        };
         Self {
-            chat_color: config.chat_color.clone(),
+            chat_color,
             spinner_frames: Arc::new(if spinner_frames.is_empty() {
                 default_spinner_frames()
             } else {
@@ -129,7 +139,7 @@ impl StreamDisplay {
                         is_streaming = true;
                         eprint!("{color}");
                     }
-                    eprint!("{text}");
+                    eprint!("{}", crate::util::without_controls(&text));
                     io::stderr().flush().ok();
                 }
                 crate::stream_consumer::DisplayEvent::Done => {
@@ -179,6 +189,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn a_config_sets_a_color_and_nothing_else() {
+        let color = |code: &str| {
+            let config = crate::config::DisplayConfig {
+                chat_color: code.into(),
+                thinking_indicator: "\u{1b}]ab\u{7}".into(),
+            };
+            let display = StreamDisplay::new(&config, false);
+            assert_eq!(*display.spinner_frames, ["]", "a", "b"]);
+            display.chat_color
+        };
+        for code in ["\u{1b}[3;36m", "\u{1b}[38;2;1;2;3m\u{1b}[1m"] {
+            assert_eq!(color(code), code);
+        }
+        for code in ["red", "\u{1b}]52;c;eA==\u{7}", "\u{1b}[2J", "\u{1b}[31mx", "x\u{1b}[31m", ""] {
+            assert_eq!(color(code), "", "{code:?}");
+        }
+    }
 
     #[tokio::test]
     async fn stream_display_instances_track_text_independently() {

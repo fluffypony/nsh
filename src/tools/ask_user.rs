@@ -56,7 +56,7 @@ fn execute(
     // Build content lines for the TUI box
     let mut content = Vec::new();
     content.push(ContentLine {
-        text: question.to_string(),
+        text: crate::util::visible(question),
         dim: false,
     });
     if let Some(opts) = options {
@@ -66,7 +66,7 @@ fn execute(
         });
         for (i, opt) in opts.iter().enumerate() {
             content.push(ContentLine {
-                text: format!("{}) {}", i + 1, opt),
+                text: format!("{}) {}", i + 1, crate::util::visible(opt)),
                 dim: true,
             });
         }
@@ -77,7 +77,7 @@ fn execute(
             dim: true,
         });
         content.push(ContentLine {
-            text: format!("(auto-answer in {}s: {})", timeout, default),
+            text: format!("(auto-answer in {}s: {})", timeout, crate::util::visible(default)),
             dim: true,
         });
     }
@@ -96,7 +96,8 @@ fn execute(
                 .map(|s| s.to_string())
                 .or_else(|| options.and_then(|o| o.first().cloned()))
                 .unwrap_or_else(|| "Proceeding with best judgment".into());
-            eprintln!("\x1b[2m  (timed out, auto-selecting: {})\x1b[0m", response);
+            let shown = crate::util::visible(&response);
+            eprintln!("\x1b[2m  (timed out, auto-selecting: {shown})\x1b[0m");
             Ok(resolve_option_selection(response, options))
         }
     } else {

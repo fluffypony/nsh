@@ -15,7 +15,7 @@ pub fn render_response(response: &str, json_output: bool) -> anyhow::Result<()> 
 
 fn render_response_to(response: &str, output: &mut impl Write) -> anyhow::Result<()> {
     writeln!(output)?;
-    write!(output, "{response}")?;
+    write!(output, "{}", crate::util::without_controls(response))?;
     if !response.ends_with('\n') {
         writeln!(output)?;
     }
