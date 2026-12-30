@@ -900,6 +900,20 @@ fn powershell_shows_the_answer_to_a_question() {
 }
 
 #[test]
+fn powershell_keeps_the_prompt_of_the_user() {
+    let before = r#"function prompt { "$? $LASTEXITCODE" >> ~/prompts; "ready> " }"#;
+    for program in installed("pwsh") {
+        let mut shell = Shell::open(&program, before, "");
+        shell.line("sh -c 'exit 3'");
+        shell.line_with_reload("'a'");
+        shell.line("Get-Item /none");
+        assert!(!shell.screen().contains("PS /"), "{}", shell.screen());
+        let prompts = "True 0\nFalse 3\nTrue 3\nFalse 3\n";
+        assert_eq!(shell.text("prompts"), prompts);
+    }
+}
+
+#[test]
 fn powershell_keeps_and_records_exit_codes() {
     for program in installed("pwsh") {
         let mut shell = Shell::open(&program, "", "");

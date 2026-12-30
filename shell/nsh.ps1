@@ -49,6 +49,8 @@ function global:?! {
 $global:NshDir = if ($IsWindows -or $PSEdition -eq 'Desktop') { Join-Path $env:LOCALAPPDATA 'nsh' } else { Join-Path $HOME '.nsh' }
 # A reload must not record the last command a second time
 if (-not (Test-Path variable:global:NshLastHistoryId)) { $global:NshLastHistoryId = -1 }
+# What the user or another tool shows as the prompt. A reload finds our own function there.
+if (-not (Test-Path variable:global:NshUserPrompt)) { $global:NshUserPrompt = $function:prompt }
 function global:prompt {
     # Read both first, every command below changes them. $LASTEXITCODE is that of the last program,
     # which can be older than the last command.
@@ -124,7 +126,9 @@ function global:prompt {
         }
     }
     $global:LASTEXITCODE = $programExitCode
-    "PS $pwd> "
+    # This is how to set $? for the user's prompt
+    if (-not $ok) { Write-Error '' -ErrorAction Ignore }
+    & $global:NshUserPrompt
 }
 
 if (Get-Command Set-PSReadLineKeyHandler -ErrorAction SilentlyContinue) {
