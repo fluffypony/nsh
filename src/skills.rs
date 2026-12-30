@@ -99,7 +99,21 @@ pub fn load_skills() -> Vec<Skill> {
         load_repo_skills_from_dir(&project_dir, true, &mut skills_by_name);
     }
 
-    skills_by_name.into_values().collect()
+    let mut skills: Vec<Skill> = skills_by_name.into_values().collect();
+    // In the same order each time, so that providers can cache the list of tools. They refuse a
+    // list with a repeated name, and two skills can get the same one.
+    skills.sort_by_key(|skill| (tool_name(skill), !skill.is_project));
+    skills.dedup_by_key(|skill| tool_name(skill));
+    skills
+}
+
+/// The name of the tool for a skill. Providers refuse the whole request when a name in it is longer
+/// or has other characters, and a skill from a repository can have any name.
+pub fn tool_name(skill: &Skill) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let name = skill.name.chars().take(58);
+    let name: String = name.map(|c| if allowed(c) { c } else { '_' }).collect();
+    format!("skill_{name}")
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -422,7 +436,7 @@ pub fn skill_tool_definitions(skills: &[Skill]) -> Vec<ToolDefinition> {
             // Doc-only skills get a single "input" parameter
             if is_doc_only(skill) {
                 return ToolDefinition {
-                    name: format!("skill_{}", skill.name),
+                    name: tool_name(skill),
                     description: skill.description.clone(),
                     parameters: json!({
                         "type": "object",
@@ -452,7 +466,7 @@ pub fn skill_tool_definitions(skills: &[Skill]) -> Vec<ToolDefinition> {
             }
 
             ToolDefinition {
-                name: format!("skill_{}", skill.name),
+                name: tool_name(skill),
                 description: skill.description.clone(),
                 parameters: json!({
                     "type": "object",
@@ -465,11 +479,11 @@ pub fn skill_tool_definitions(skills: &[Skill]) -> Vec<ToolDefinition> {
 }
 
 /// The text of a parameter in the command. Models send numbers and booleans as such.
-fn param_text(value: Option<&serde_json::Value>) -> String {
-    match value {
-        None | Some(serde_json::Value::Null) => String::new(),
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(value) => value.to_string(),
+fn param_text(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => Some(text.clone()),
+        value => Some(value.to_string()),
     }
 }
 
@@ -578,6 +592,7 @@ struct SkillLimit {
     abandoned: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 pub fn execute_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result<String> {
     run_skill(skill, input, None)
 }
@@ -600,7 +615,9 @@ fn run_skill(
         // Shell-command template mode
         let mut command = skill.command.clone();
         for param_name in skill.parameters.keys() {
-            let value = param_text(input.get(param_name));
+            // Without it the command could do more than meant: `rm -r cache/{name}`
+            let value = param_text(input.get(param_name))
+                .ok_or_else(|| anyhow::anyhow!("the parameter '{param_name}' is missing"))?;
             validate_param_value(&value)?;
             command = command.replace(&format!("{{{param_name}}}"), &value);
         }
@@ -807,7 +824,7 @@ mod tests {
             (json!(-0.5), "<-0.5>"),
             (json!(true), "<true>"),
             (json!("text"), "<text>"),
-            (json!(null), "<>"),
+            (json!(""), "<>"),
         ] {
             let output = execute_skill(&skill, &json!({ "n": value })).unwrap();
             assert_eq!(output.trim(), expected);
@@ -960,6 +977,36 @@ mod tests {
             shell.display(),
             child.display()
         ))
+    }
+
+    #[test]
+    fn a_command_does_not_run_without_a_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display();
+        let file: SkillFile = toml::from_str(&format!(
+            "name = \"t\"\ndescription = \"d\"\ncommand = \"touch '{path}/x{{part}}'\"\n\
+             [parameters.part]\ntype = \"string\"\ndescription = \"p\""
+        ))
+        .unwrap();
+        let skill: Skill = file.into();
+        for input in [json!({}), json!({"part": null}), json!({"other": "a"})] {
+            let error = execute_skill(&skill, &input).unwrap_err();
+            assert_eq!(error.to_string(), "the parameter 'part' is missing");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        execute_skill(&skill, &json!({"part": 7})).unwrap();
+        assert!(dir.path().join("x7").exists());
+    }
+
+    #[test]
+    fn a_tool_name_has_only_what_providers_accept() {
+        let named = |name: &str| {
+            let text = format!("name = {name:?}\ndescription = \"d\"\ncommand = \"true\"");
+            tool_name(&toml::from_str::<SkillFile>(&text).unwrap().into())
+        };
+        assert_eq!(named("my-skill_2"), "skill_my-skill_2");
+        assert_eq!(named("Frontend Design (é)"), "skill_Frontend_Design____");
+        assert_eq!(named(&"a".repeat(100)).len(), 64);
     }
 
     #[cfg(unix)]
@@ -1737,7 +1784,7 @@ command = "echo second"
             docs: None,
             source_dir: None,
         };
-        let result = execute_skill(&skill, &serde_json::json!({})).unwrap();
+        let result = execute_skill(&skill, &serde_json::json!({"name": ""})).unwrap();
         assert!(result.contains("hello"));
     }
 

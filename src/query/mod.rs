@@ -1323,25 +1323,22 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     }
                     _ => {
                         // Check for terminal skills
-                        let is_terminal_skill = name.starts_with("skill_") && {
-                            let skill_name = name.strip_prefix("skill_").unwrap_or(name);
-                            skills.iter().any(|s| s.name == skill_name && s.terminal)
-                        };
-
-                        if is_terminal_skill {
+                        let terminal_skill = skills
+                            .iter()
+                            .find(|skill| skill.terminal && crate::skills::tool_name(skill) == *name);
+                        if let Some(skill) = terminal_skill {
                             has_terminal_tool = true;
-                            let skill_name = name.strip_prefix("skill_").unwrap_or(name);
-                            if let Some(skill) = skills.iter().find(|s| s.name == skill_name) {
-                                let result = crate::skills::execute_skill(skill, input);
-                                tool_results.log(id, result.is_err());
-                                match result {
-                                    Ok(output) if output.is_empty() => {}
-                                    Ok(output) if opts.json_output => emit_result(&output),
-                                    Ok(output) => eprintln!("{output}"),
-                                    Err(e) => {
-                                        command_failed = true;
-                                        eprintln!("Skill error: {e}");
-                                    }
+                            let result =
+                                crate::skills::execute_skill_async(skill.clone(), input.clone())
+                                    .await;
+                            tool_results.log(id, result.is_err());
+                            match result {
+                                Ok(output) if output.is_empty() => {}
+                                Ok(output) if opts.json_output => emit_result(&output),
+                                Ok(output) => eprintln!("{output}"),
+                                Err(e) => {
+                                    command_failed = true;
+                                    eprintln!("Skill error: {e}");
                                 }
                             }
                         } else {
@@ -1587,7 +1584,17 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                             let id_ret = id;
                             let name_ret = name;
                             let timeout = tool_timeout(&input, &name_for_exec);
-                            if let Some(skill) = find_matching_skill(&name_for_exec, &skills) {
+                            let skill = find_matching_skill(&name_for_exec, &skills);
+                            if let Some(skill) = &skill
+                                && crate::skills::tool_name(skill) != name_ret
+                            {
+                                // Another skill can do something else, so the model has to decide
+                                let error = format!(
+                                    "Unknown tool: {name_ret}. Did you mean {}?",
+                                    crate::skills::tool_name(skill)
+                                );
+                                futs.push(Box::pin(async move { (id_ret, name_ret, Err(error)) }));
+                            } else if let Some(skill) = skill {
                                 let timeout = tool_timeout(&input, "skill");
                                 let extension_timeout =
                                     config.execution.tool_timeout_extension_seconds;
@@ -1777,8 +1784,8 @@ fn flatten_timeout_result<E: std::fmt::Display>(
     }
 }
 
-/// Match a tool name against installed skills using exact match, suffix
-/// trimming heuristics, substring proximity, and Levenshtein distance.
+/// The skill with this tool name or, if there is none, the one that was probably meant. That uses
+/// suffix trimming heuristics, substring proximity, and Levenshtein distance.
 fn find_matching_skill(
     tool_name: &str,
     skills: &[crate::skills::Skill],
@@ -1786,7 +1793,7 @@ fn find_matching_skill(
     // Try exact match first
     if let Some(skill) = skills
         .iter()
-        .find(|s| format!("skill_{}", s.name) == tool_name)
+        .find(|skill| crate::skills::tool_name(skill) == tool_name)
     {
         return Some(skill.clone());
     }
