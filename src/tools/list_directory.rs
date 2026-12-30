@@ -79,8 +79,16 @@ fn collect_entries(
     queue.push_back(root.to_path_buf());
 
     while let Some(dir) = queue.pop_front() {
-        let read_dir = fs::read_dir(&dir)?;
-        for entry in read_dir {
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(read_dir) => Some(read_dir),
+            Err(error) if dir == root => return Err(error),
+            Err(_) => {
+                let rel_display = relative_display(root, &dir, recursive);
+                out.push(format!("dir   (unreadable)  {rel_display}"));
+                None
+            }
+        };
+        for entry in read_dir.into_iter().flatten() {
             if out.len() >= max_entries {
                 break;
             }
@@ -303,6 +311,31 @@ mod tests {
         let result = execute(&input).unwrap();
         assert!(result.contains("Error reading directory"));
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_list_directory_recursive_goes_on_past_an_unreadable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::create_dir(dir.path().join("open")).unwrap();
+        std::fs::write(dir.path().join("open/file.txt"), "hello").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let input = json!({"path": dir.path().to_str().unwrap(), "recursive": true});
+        let outcome = handle(&input, SensitiveFileAccess::Block);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (listing, is_error) = outcome.unwrap().into_parts();
+        assert!(!is_error, "{listing}");
+        assert!(listing.contains("open/file.txt"), "{listing}");
+        // As root the folder can be read
+        // SAFETY: geteuid is a read-only syscall with no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(listing.contains("(unreadable)"), "{listing}");
+        }
     }
 
     #[test]
