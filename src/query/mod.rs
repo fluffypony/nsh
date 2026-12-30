@@ -955,6 +955,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         let mut parallel_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut ask_user_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut done_calls: Vec<(String, String)> = Vec::new();
+        // A command that failed without an error result
+        let mut command_failed = false;
 
         for block in &response.content {
             if let ContentBlock::ToolUse { id, name, input } = block {
@@ -1615,6 +1617,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     }
                 };
                 loop_state.tool_health.record(&name, !is_error);
+                command_failed |= name == "run_command" && !content.ends_with("[exit code: 0]");
                 let finalized = finalize_tool_content(&content, config);
                 let finalized = crate::util::truncate(&finalized, 32000);
                 let wrapped = crate::security::wrap_tool_result(&name, &finalized, boundary);
@@ -1632,7 +1635,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
         }
 
         // The model must see an answer of the user or a failure before it is done.
-        let more_to_do = !ask_user_calls.is_empty()
+        let more_to_do = command_failed
+            || !ask_user_calls.is_empty()
             || tool_results
                 .blocks
                 .iter()
@@ -2595,16 +2599,20 @@ mod query_loop_tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(db.list_all_semantic().unwrap().len(), 1);
 
-        // A failed call goes back to the model, with one result for each call.
-        let bad = ("read_file", r#"{"path":"/nope/none.txt"}"#);
-        let replies = vec![
-            reply("", &[bad, done], "tool_calls"),
-            reply("", &[done], "tool_calls"),
-        ];
-        let (result, requests) = run_script(&test_db(), replies).await;
-        result.unwrap();
-        assert_eq!(requests.len(), 2);
-        check_history(&requests[1]);
+        // A failed call or command goes back to the model, with one result for each call.
+        for bad in [
+            ("read_file", r#"{"path":"/nope/none.txt"}"#),
+            ("run_command", r#"{"command":"ls /nope/none","reason":"look"}"#),
+        ] {
+            let replies = vec![
+                reply("", &[bad, done], "tool_calls"),
+                reply("", &[done], "tool_calls"),
+            ];
+            let (result, requests) = run_script(&test_db(), replies).await;
+            result.unwrap();
+            assert_eq!(requests.len(), 2, "{bad:?}");
+            check_history(&requests[1]);
+        }
     }
 
     #[tokio::test]
