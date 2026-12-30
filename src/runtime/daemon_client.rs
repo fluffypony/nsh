@@ -75,6 +75,7 @@ fn no_valid_reply(error: std::io::Error) -> std::io::Error {
 
 /// Whether the daemon was not there or ended before it could answer. After a timeout it can
 /// still be at work on the request, and would store a command that comes again twice.
+/// `InvalidInput` means that the path is too long for a socket, so nobody listens there.
 pub fn can_send_again(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
     error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -85,6 +86,7 @@ pub fn can_send_again(error: &anyhow::Error) -> bool {
                 | ErrorKind::ConnectionReset
                 | ErrorKind::BrokenPipe
                 | ErrorKind::UnexpectedEof
+                | ErrorKind::InvalidInput
         )
     })
 }
@@ -594,8 +596,11 @@ mod tests {
         #[serial]
         fn a_request_goes_out_again_only_if_no_daemon_works_on_it() {
             let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
-            let error = send_request("nobody", &DaemonRequest::Status).unwrap_err();
-            assert!(super::super::can_send_again(&error), "{error}");
+            // The second name makes the path too long for a socket
+            for nobody in ["nobody".to_string(), "x".repeat(120)] {
+                let error = send_request(&nobody, &DaemonRequest::Status).unwrap_err();
+                assert!(super::super::can_send_again(&error), "{error}");
+            }
 
             // A daemon that ends before it answers, and then one that answers
             let (_, listener) = daemon_socket_fixture("ends");
