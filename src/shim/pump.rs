@@ -601,12 +601,16 @@ impl CaptureEngine {
     ) -> Option<String> {
         let started = chrono::DateTime::parse_from_rfc3339(started_at).map(SystemTime::from);
         let waiting = self.waiting.iter().map(|(mark, _)| mark).zip(0..);
-        let (_, i) = waiting
+        let marks = waiting
             .filter(|(mark, _)| started.is_ok_and(|started| mark.time >= started))
             // The open output counts in any case, because the clock can have been changed
             .chain(self.mark_state.iter().zip(self.waiting.len()..))
-            .map(|(mark, i)| (mark.command_line(command), i))
-            .min()?;
+            .map(|(mark, i)| (mark.command_line(command), i));
+        let ((below, _), i) = marks.clone().min()?;
+        // No output is better than that of another command
+        if below == usize::MAX && marks.count() > 1 {
+            return None;
+        }
         match self.waiting.remove(i) {
             Some((_, output)) => Some(output),
             None => self.capture_since_mark(max_bytes),
@@ -2247,6 +2251,23 @@ mod tests {
             let output = eng.output_of("(ls) && pwd", &started(0), 65536);
             assert_eq!(output.as_deref(), Some("/tmp"), "{before:?}");
         }
+    }
+
+    // Bash records a loop as one line, which is not what the screen shows.
+    #[test]
+    fn a_command_whose_line_is_not_found_does_not_take_the_output_of_another() {
+        let mut eng = CaptureEngine::new(24, 80, 0, 2, 1000, "vt100".into(), "drop".into());
+        let started = started(0);
+        let command = "for i in 1 2; do echo $i; done";
+        enter(&mut eng, "ls");
+        eng.process(b"Cargo.toml\r\n");
+        enter(&mut eng, "for i in 1 2; do\r\n> echo $i\r\n> done");
+        eng.process(b"1\r\n2\r\n");
+        assert_eq!(eng.output_of(command, &started, 65536), None);
+        let output = eng.output_of("ls", &started, 65536).unwrap();
+        assert_eq!(output.lines().next(), Some("Cargo.toml"));
+        // Now no other command can have the output
+        assert_eq!(eng.output_of(command, &started, 65536).unwrap(), "1\n2");
     }
 
     #[test]
