@@ -107,6 +107,8 @@ end
 
 # ── CWD restore helper (definition only) ────────────────
 function __nsh_restore_last_cwd
+    # A shell that was opened in a chosen folder stays there
+    test "$PWD" = "$HOME"; or test "$PWD" = (builtin realpath "$HOME"); or return
     set -l restore_cwd (command nsh session last-cwd --tty "$NSH_TTY" 2>/dev/null)
     if test -n "$restore_cwd"; and test -d "$restore_cwd"; and test "$PWD" != "$restore_cwd"
         builtin cd -- "$restore_cwd" 2>/dev/null

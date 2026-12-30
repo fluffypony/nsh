@@ -379,6 +379,25 @@ fn scripts_do_not_notice_nsh() {
 }
 
 #[test]
+fn a_shell_that_starts_in_a_folder_stays_there() {
+    for name in ["bash", "zsh", "fish"] {
+        for program in installed(name) {
+            for (folder, expected) in [("", "last"), ("project", "project")] {
+                let (home, mut command) = prepare(&program, "", "");
+                std::fs::create_dir(home.path().join("last")).unwrap();
+                std::fs::create_dir(home.path().join("project")).unwrap();
+                command.current_dir(home.path().join(folder));
+                let mut shell = Shell::spawn((home, command));
+                shell.wait_for_prompt(0);
+                shell.line("pwd > ~/folder");
+                let folder = shell.text("folder");
+                assert_eq!(folder.trim().rsplit('/').next(), Some(expected), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));

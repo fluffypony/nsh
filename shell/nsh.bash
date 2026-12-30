@@ -87,6 +87,8 @@ __nsh_emit_iterm2_cwd() {
 
 # ── CWD restore helper (definition only) ────────────────
 __nsh_restore_last_cwd() {
+    # A shell that was opened in a chosen folder stays there
+    [[ "$PWD" -ef "$HOME" ]] || return 0
     local restore_cwd
     restore_cwd="$(command nsh session last-cwd --tty "$NSH_TTY" 2>/dev/null)" || return 0
     if [[ -n "$restore_cwd" && -d "$restore_cwd" && "$PWD" != "$restore_cwd" ]]; then

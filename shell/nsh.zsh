@@ -198,6 +198,8 @@ nsh_query_private() {
 
 # ── CWD restore helper (definition only) ────────────────
 __nsh_restore_last_cwd() {
+    # A shell that was opened in a chosen folder stays there
+    [[ "$PWD" -ef "$HOME" ]] || return 0
     local restore_cwd
     restore_cwd="$(command nsh session last-cwd --tty "$NSH_TTY" 2>/dev/null)" || return 0
     restore_cwd="${restore_cwd%$'\n'}"
