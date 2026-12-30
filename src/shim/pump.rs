@@ -1551,6 +1551,10 @@ fn handle_stream_attach(
         }
     }
 
+    // A client that fell behind has to see the end, so that it can resume. This also ends the
+    // input thread
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+
     // Clean up: join input thread first (ensures it stops writing),
     // then decrement subscriber count, then run cleanup.
     input_thread.join().ok();
@@ -1933,7 +1937,7 @@ mod tests {
             pty_master_fd: -1,
             stdin_fd: -1,
             capture: Arc::clone(capture),
-            replay_buffer: Mutex::new(ReplayBuffer::new(1024)),
+            replay_buffer: Mutex::new(ReplayBuffer::new(1024 * 1024)),
             control_lease: Mutex::new(None),
             remote_resized: std::sync::atomic::AtomicBool::new(false),
         })
@@ -2071,6 +2075,62 @@ mod tests {
         let (code, shown) = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
         assert!(shown.contains("last words"));
         assert_eq!(code, Some(7));
+    }
+
+    /// Attaches a remote client and returns its connection after the first reply.
+    fn attached(
+        state: &Arc<PtyRemoteState>,
+        resume_from: Option<u64>,
+    ) -> (std::os::unix::net::UnixStream, std::thread::JoinHandle<()>) {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let state = Arc::clone(state);
+        let handler = std::thread::spawn(move || {
+            handle_stream_attach(server, &state, Some("phone".into()), resume_from);
+        });
+        nsh_proto::sync_framing::read_frame(&mut &client).unwrap();
+        (client, handler)
+    }
+
+    /// Reads output up to the frame with number `last` or the end of the stream. Returns
+    /// the numbers of the frames.
+    fn frame_numbers(mut client: &std::os::unix::net::UnixStream, last: u64) -> Vec<u64> {
+        use std::io::Read;
+
+        let mut numbers = Vec::new();
+        while numbers.last() != Some(&last) {
+            let mut header = [0; 12];
+            match client.read_exact(&mut header) {
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                result => result.expect("the stream does not end"),
+            }
+            let len = u32::from_be_bytes(header[8..].try_into().unwrap());
+            client.read_exact(&mut vec![0; len as usize]).unwrap();
+            numbers.push(u64::from_be_bytes(header[..8].try_into().unwrap()));
+        }
+        numbers
+    }
+
+    // A phone with a slow connection gets the end of the stream, so it can ask for the rest.
+    #[test]
+    fn a_remote_client_that_fell_behind_can_resume() {
+        let capture = Arc::new(Mutex::new(engine_with_earlier_output(0)));
+        let state = remote_state(&capture);
+
+        let (client, handler) = attached(&state, None);
+        for _ in 0..5000 {
+            state.broadcast(&[b'x'; 100]);
+        }
+        let received = frame_numbers(&client, 5000);
+        handler.join().unwrap();
+        let last = *received.last().unwrap();
+        assert!(last < 5000, "the client did not fall behind");
+        assert_eq!(received, Vec::from_iter(1..=last));
+
+        let (client, handler) = attached(&state, Some(last));
+        assert_eq!(frame_numbers(&client, 5000), Vec::from_iter(last + 1..=5000));
+        drop(client);
+        handler.join().unwrap();
     }
 
     // A client that writes late and reads slowly gets the whole reply, although the
