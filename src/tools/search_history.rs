@@ -177,14 +177,16 @@ fn execute(
             .unwrap_or_default();
         result.push_str(&format!(
             "[{}]{} $ {}\n",
-            m.started_at, code, m.cmd_highlight,
+            m.started_at,
+            code,
+            redact_highlight(&m.cmd_highlight, config),
         ));
         if let Some(cwd) = &m.cwd {
             result.push_str(&format!("  cwd: {cwd}\n"));
         }
         if let Some(hl) = &m.output_highlight {
             let max_preview = if limit > 20 { 100 } else { 300 };
-            let preview = crate::util::truncate(hl, max_preview);
+            let preview = crate::util::truncate(&redact_highlight(hl, config), max_preview);
             result.push_str(&format!("  output: {preview}\n"));
         }
         result.push('\n');
@@ -211,6 +213,18 @@ fn execute(
     }
 
     Ok(crate::redact::redact_secrets(&result, &config.redaction))
+}
+
+/// Redacts text in which the search marked its matches. A mark inside a secret hides the secret
+/// from the redaction patterns, so text that holds a secret comes back without marks.
+fn redact_highlight(marked: &str, config: &Config) -> String {
+    let plain = marked.replace(">>>", "").replace("<<<", "");
+    let redacted = crate::redact::redact_secrets(&plain, &config.redaction);
+    if redacted == plain {
+        marked.to_string()
+    } else {
+        redacted
+    }
 }
 
 fn dedupe_history_matches(
@@ -782,6 +796,32 @@ mod tests {
         let (content, is_error) = outcome.into_parts();
         assert!(!is_error);
         assert!(content.contains("cargo"));
+    }
+
+    #[test]
+    fn test_execute_redacts_secrets_that_are_marked_or_cut() {
+        let db = test_db();
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let output = format!("{} {token}", "x".repeat(280));
+        db.insert_command(
+            "test_sess",
+            "mysql --password=hunter2hunter2 shop",
+            "/project",
+            Some(0),
+            "2025-06-01T00:00:00Z",
+            None,
+            Some(&output),
+            "",
+            "",
+            0,
+        )
+        .unwrap();
+        let config = Config::default();
+        let input = serde_json::json!({"query": "password"});
+        let result = execute(&db, &input, &config, "test_sess").unwrap();
+        assert!(result.contains("$ mysql"), "{result}");
+        assert!(!result.contains("hunter2"), "{result}");
+        assert!(!result.contains("ghp_"), "{result}");
     }
 
     #[test]
