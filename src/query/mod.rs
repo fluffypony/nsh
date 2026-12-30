@@ -1746,8 +1746,12 @@ fn execute_sync_tool_outcome(
 ) -> anyhow::Result<tools::ToolInvocationOutcome> {
     let sfa_read = config.tools.sensitive_file_access;
     match name {
-        "grep_file" => tools::grep_file::execute_outcome_with_access(input, sfa_read),
-        "read_file" => tools::read_file::execute_outcome_with_access(input, sfa_read),
+        "grep_file" => {
+            tools::grep_file::execute_outcome_with_access(input, sfa_read, &config.redaction)
+        }
+        "read_file" => {
+            tools::read_file::execute_outcome_with_access(input, sfa_read, &config.redaction)
+        }
         "list_directory" => tools::list_directory::execute_outcome_with_access(input, sfa_read),
         "glob" => tools::glob::execute_outcome_with_access(input, sfa_read),
         "run_command" => {

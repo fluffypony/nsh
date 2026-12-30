@@ -316,10 +316,12 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                     std::time::Duration::from_secs(30),
                     tokio::task::spawn_blocking({
                         let input = input.clone();
+                        let redaction = config.redaction.clone();
                         move || {
                             crate::tools::read_file::execute_outcome_with_access(
                                 &input,
                                 read_access_mode,
+                                &redaction,
                             )
                         }
                     }),
@@ -330,10 +332,12 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
                     std::time::Duration::from_secs(30),
                     tokio::task::spawn_blocking({
                         let input = input.clone();
+                        let redaction = config.redaction.clone();
                         move || {
                             crate::tools::grep_file::execute_outcome_with_access(
                                 &input,
                                 read_access_mode,
+                                &redaction,
                             )
                         }
                     }),

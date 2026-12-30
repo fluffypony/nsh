@@ -1,4 +1,4 @@
-use crate::config::SensitiveFileAccess;
+use crate::config::{RedactionConfig, SensitiveFileAccess};
 use crate::tools::ToolInvocationOutcome;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ struct LineRange {
 
 #[cfg(test)]
 pub fn execute(input: &serde_json::Value) -> anyhow::Result<String> {
-    crate::tools::execute_file_tool_content(input, SensitiveFileAccess::Block, handle)
+    execute_with_access(input, SensitiveFileAccess::Block)
 }
 
 #[cfg(test)]
@@ -44,19 +44,23 @@ pub fn execute_with_access(
     input: &serde_json::Value,
     sensitive_file_access: SensitiveFileAccess,
 ) -> anyhow::Result<String> {
-    crate::tools::execute_file_tool_content(input, sensitive_file_access, handle)
+    crate::tools::execute_file_tool_content(input, sensitive_file_access, |input, access| {
+        handle(input, access, &RedactionConfig::default())
+    })
 }
 
 pub fn execute_outcome_with_access(
     input: &serde_json::Value,
     sensitive_file_access: SensitiveFileAccess,
+    redaction: &RedactionConfig,
 ) -> anyhow::Result<ToolInvocationOutcome> {
-    handle(input, sensitive_file_access)
+    handle(input, sensitive_file_access, redaction)
 }
 
 fn handle(
     input: &serde_json::Value,
     sensitive_file_access: SensitiveFileAccess,
+    redaction: &RedactionConfig,
 ) -> anyhow::Result<ToolInvocationOutcome> {
     let request = match parse_request(input, sensitive_file_access)? {
         Ok(request) => request,
@@ -72,7 +76,7 @@ fn handle(
         return Ok(oversized_file_outcome(&request.path, file_size));
     }
 
-    if let Some(outcome) = maybe_read_pseudo_file(&request.path, file_size) {
+    if let Some(outcome) = maybe_read_pseudo_file(&request.path, file_size, redaction) {
         return Ok(outcome);
     }
 
@@ -85,7 +89,22 @@ fn handle(
         Err(outcome) => return Ok(outcome),
     };
 
-    Ok(render_read_response(&request, &lines))
+    Ok(render_read_response(
+        &request,
+        &redact_lines(lines, redaction),
+    ))
+}
+
+/// Redact the text as a whole and before the lines get numbers: a secret can
+/// cover several lines.
+fn redact_lines(lines: Vec<String>, redaction: &RedactionConfig) -> Vec<String> {
+    if lines.is_empty() {
+        return lines;
+    }
+    crate::redact::redact_secrets(&lines.join("\n"), redaction)
+        .split('\n')
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_request(
@@ -140,7 +159,11 @@ fn oversized_file_outcome(path: &Path, file_size: u64) -> ToolInvocationOutcome 
     ))
 }
 
-fn maybe_read_pseudo_file(path: &Path, file_size: u64) -> Option<ToolInvocationOutcome> {
+fn maybe_read_pseudo_file(
+    path: &Path,
+    file_size: u64,
+    redaction: &RedactionConfig,
+) -> Option<ToolInvocationOutcome> {
     let path_str = path.to_string_lossy();
     if !(path_str.starts_with("/proc/") || path_str.starts_with("/sys/")) || file_size != 0 {
         return None;
@@ -159,7 +182,7 @@ fn maybe_read_pseudo_file(path: &Path, file_size: u64) -> Option<ToolInvocationO
 
     Some(ToolInvocationOutcome::success(format!(
         "{}\n\n[pseudo-filesystem file, read {} bytes]",
-        content.trim(),
+        crate::redact::redact_secrets(content.trim(), redaction),
         bytes_read
     )))
 }
@@ -374,6 +397,31 @@ mod tests {
         assert!(result.contains("   2: line two"));
         assert!(result.contains("   3: line three"));
         assert!(result.contains("tokens (cl100k_base)"));
+    }
+
+    #[test]
+    fn secrets_are_redacted_before_lines_get_numbers() {
+        for (text, secret) in crate::redact::samples::all() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(f.path(), format!("first\n{text}\nlast\n")).unwrap();
+
+            let result = execute(&json!({"path": f.path()})).unwrap();
+            assert_eq!(crate::redact::samples::leak(&result, secret), None, "{result}");
+            let last = text.lines().count() + 2;
+            assert!(result.contains(&format!("{last:>4}: last\n")), "{result}");
+        }
+    }
+
+    #[test]
+    fn empty_lines_at_the_end_keep_their_numbers() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), "one\n\n\n").unwrap();
+        let result = execute(&json!({"path": f.path()})).unwrap();
+        assert!(result.starts_with("   1: one\n   2: \n   3: \n\n["), "{result}");
+
+        std::fs::write(f.path(), "").unwrap();
+        let result = execute(&json!({"path": f.path()})).unwrap();
+        assert!(result.contains(": 0 total lines"), "{result}");
     }
 
     #[test]

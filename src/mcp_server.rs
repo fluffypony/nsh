@@ -104,8 +104,8 @@ fn execute_tool(
     let result = match name {
         "search_history" => execute_search_history(input, db, config),
         "search_memory" => execute_search_memory(input, db),
-        "read_file" => execute_read_file(input),
-        "grep_file" => execute_grep_file(input),
+        "read_file" => execute_read_file(input, config),
+        "grep_file" => execute_grep_file(input, config),
         "list_directory" => execute_list_directory(input),
         "glob" => execute_glob(input),
         "man_page" => execute_man_page(input),
@@ -182,19 +182,21 @@ fn execute_search_memory(input: &serde_json::Value, db: &crate::db::Db) -> Resul
     Ok(out)
 }
 
-fn execute_read_file(input: &serde_json::Value) -> Result<String, String> {
+fn execute_read_file(input: &serde_json::Value, config: &Config) -> Result<String, String> {
     let outcome = crate::tools::read_file::execute_outcome_with_access(
         input,
         SensitiveFileAccess::Block,
+        &config.redaction,
     )
     .map_err(|e| e.to_string())?;
     Ok(outcome.into_content())
 }
 
-fn execute_grep_file(input: &serde_json::Value) -> Result<String, String> {
+fn execute_grep_file(input: &serde_json::Value, config: &Config) -> Result<String, String> {
     let outcome = crate::tools::grep_file::execute_outcome_with_access(
         input,
         SensitiveFileAccess::Block,
+        &config.redaction,
     )
     .map_err(|e| e.to_string())?;
     Ok(outcome.into_content())

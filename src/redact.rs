@@ -121,8 +121,8 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     },
     SecretPattern {
         id: "aws-secret-access-key",
-        pattern: r"(?i)(aws[_-]secret[_-]access[_-]key[_-][A-Za-z0-9/+=]{40})",
-        keywords: &["key"],
+        pattern: r#"(?i)secret[_-]?(?:access[_-]?)?key["'\\\s:=>,_-]{1,10}(?P<secret>[a-z0-9/+=]{40,})"#,
+        keywords: &["secret"],
         case_insensitive: true,
     },
     // Hugging Face
@@ -132,11 +132,25 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         keywords: &["hf_"],
         case_insensitive: false,
     },
-    // Asymmetric Private Key
+    // Asymmetric Private Key. The body can have header lines, a line number or a
+    // diff sign on each line, and \n in place of line breaks (JSON).
     SecretPattern {
         id: "private-key",
-        pattern: r"(?i)-----\s*?BEGIN[ A-Z0-9_-]*?PRIVATE KEY(?: BLOCK)?\s*?-----\s*([A-Za-z0-9=+/\s]+)\s*-----\s*?END[ A-Z0-9_-]*? PRIVATE KEY(?: BLOCK)?\s*?-----",
+        pattern: r"(?i)-----\s*?BEGIN[ A-Z0-9_-]*?PRIVATE KEY(?: BLOCK)?\s*?-----(?:\s|\\[nr])*(?P<secret>(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\r\n\\]*|[a-z0-9=+/\s\\:|│>-])+?)(?:\s|\\[nr])*-----\s*?END[ A-Z0-9_-]*? PRIVATE KEY(?: BLOCK)?\s*?-----",
         keywords: &["-----"],
+        case_insensitive: true,
+    },
+    // A private key with its end cut off, and one with its start cut off.
+    SecretPattern {
+        id: "private-key",
+        pattern: r"(?i)-----\s*?BEGIN[ A-Z0-9_-]*?PRIVATE KEY(?: BLOCK)?\s*?-----(?:\s|\\[nr])*(?P<secret>(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\r\n\\]*(?:\s|\\[nr])*)*(?:(?:[\d:|│>+-][ \t\d:|│>+-]*)?[a-z0-9+/=]{20,}(?:\s|\\[nr])*)+)",
+        keywords: &["private key"],
+        case_insensitive: true,
+    },
+    SecretPattern {
+        id: "private-key",
+        pattern: r"(?i)(?P<secret>(?:(?:[\d:|│>+-][ \t\d:|│>+-]*)?[a-z0-9+/=]{20,}(?:\s|\\[nr])+)+(?:(?:[\d:|│>+-][ \t\d:|│>+-]*)?[a-z0-9+/=]{1,19}(?:\s|\\[nr])+){0,2})[\s\d:|│>+-]*?-----\s*?END[ A-Z0-9_-]*? PRIVATE KEY(?: BLOCK)?\s*?-----",
+        keywords: &["private key"],
         case_insensitive: true,
     },
     // Shopify
@@ -664,14 +678,14 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
     // OpenAI
     SecretPattern {
         id: "openai-api-key",
-        pattern: r"(sk-[a-zA-Z0-9]{50})",
+        pattern: r"(sk-[a-zA-Z0-9]{40,})",
         keywords: &["sk-"],
         case_insensitive: false,
     },
     SecretPattern {
         id: "openai-api-key-project",
-        pattern: r"(?i)(sk-proj-[A-Za-z0-9]{24}-[A-Za-z0-9]{40,128})",
-        keywords: &["sk-proj-"],
+        pattern: r"(?i)(sk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,})",
+        keywords: &["sk-proj-", "sk-svcacct-", "sk-admin-"],
         case_insensitive: true,
     },
     SecretPattern {
@@ -685,6 +699,55 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         id: "anthropic-api-key",
         pattern: r"(sk-ant-([a-zA-Z0-9]{1,10}-)?[a-zA-Z0-9_-]{32,128})",
         keywords: &["sk-ant-"],
+        case_insensitive: false,
+    },
+    // Google
+    SecretPattern {
+        id: "google-api-key",
+        pattern: r"(AIza[a-zA-Z0-9_-]{35})",
+        keywords: &["AIza"],
+        case_insensitive: false,
+    },
+    // Groq
+    SecretPattern {
+        id: "groq-api-key",
+        pattern: r"(gsk_[a-zA-Z0-9]{32,})",
+        keywords: &["gsk_"],
+        case_insensitive: false,
+    },
+    // npm registry credentials in .npmrc
+    SecretPattern {
+        id: "npm-registry-auth",
+        pattern: r#"(?im)(?:_authToken|(?:^|:)_auth)\s*=\s*['"]?(?P<secret>[a-z0-9+/=_-]{8,})(?:['"\s]|$)"#,
+        keywords: &["_auth"],
+        case_insensitive: true,
+    },
+    // Docker registry login; see is_docker_login
+    SecretPattern {
+        id: "docker-registry-auth",
+        pattern: r#""auth\\?"\s*:\s*\\?"(?P<login>[a-zA-Z0-9+/]{4,}={0,2})\\?""#,
+        keywords: &["\"auth"],
+        case_insensitive: false,
+    },
+    // A password in a URL
+    SecretPattern {
+        id: "url-password",
+        pattern: r#"://[^\s/:@'"]*:(?P<secret>[^\s/@'"?#$<{*\[][^\s/@'"?#]{2,})@"#,
+        keywords: &["://"],
+        case_insensitive: false,
+    },
+    // Passwords on the command line. In `docker run --name mysql -p3306:3306`
+    // the -p is a port.
+    SecretPattern {
+        id: "mysql-password",
+        pattern: r#"\b(?:mysql|mariadb)[\w.-]*\s(?:(?:\\\n|[^\n|;&])*?\s)?-p(?P<secret>'[^'\n]+'|"[^"$\n][^"\n]*"|[^\s'"`$<{\[:]+|[^\s'"`$<{\[][^\s'"`]*[^\s'"`\d:.][^\s'"`]*)(?:['"`\s]|$)"#,
+        keywords: &["mysql", "mariadb"],
+        case_insensitive: false,
+    },
+    SecretPattern {
+        id: "curl-password",
+        pattern: r#"\bcurl\b(?:\\\n|[^\n|])*?\s(?:-[a-zA-Z]*[uU]\s*|--(?:proxy-)?user[\s=]+)['"]?[^\s:'"$]*:(?P<secret>[^\s'"$<{*\[/][^\s'"]*)"#,
+        keywords: &["curl"],
         case_insensitive: false,
     },
     // Canva
@@ -713,6 +776,14 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         pattern: r#"(?i)password(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"\s;,\]})]|$)"#,
         keywords: &["password"],
         case_insensitive: true,
+    },
+    // Upper-case names only, as in .env files. In lower case these words are
+    // mostly ordinary variables, and `PASS: name` is the output of a test.
+    SecretPattern {
+        id: "secret-variable",
+        pattern: r#"\b(?:[A-Z0-9]+_)*(?:SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWD|PASSPHRASE|[A-Z0-9]+_PASS)(?P<suffix>)['"]?(?P<assign>\s*(?:[:?]?=|:)\s*)(?P<secret>"[^"\s$][^"\s]{7,}"|'[^'\s]{8,}'|[a-zA-Z0-9+/=_-]{8,})(?:(?P<type>\s+=)|['"\s;,]|$)"#,
+        keywords: &["SECRET", "TOKEN", "PASS"],
+        case_insensitive: false,
     },
     SecretPattern {
         id: "sk-secret",
@@ -778,9 +849,30 @@ fn is_generic_false_positive(caps: &regex::Captures) -> bool {
     let suffix = suffix.as_str().to_lowercase();
     let suffix = suffix.trim_start_matches(['_', '-']);
     let secret = secret.as_str().to_lowercase();
+    let secret = secret.trim_matches(['"', '\'']);
     MEASURES.iter().any(|word| suffix.starts_with(word))
+        || caps.name("type").is_some()
         || (assign.as_str().trim() == ":" && secret.bytes().all(|b| b.is_ascii_alphabetic()))
         || PLACEHOLDERS.iter().any(|word| secret.contains(word))
+}
+
+/// A Docker config keeps a login as base64 of `user:password`. Other files use
+/// the same `"auth"` key for ordinary words.
+fn is_docker_login(value: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(value.trim_end_matches('='))
+        .is_ok_and(|login| login.contains(&b':'))
+}
+
+/// Put the marker on every line of a secret, so that the text keeps its line
+/// numbers.
+fn mask_lines(secret: &str, marker: &str) -> String {
+    secret
+        .split('\n')
+        .map(|line| if line.trim().is_empty() { line } else { marker })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn compiled_builtins() -> &'static [CompiledSecretPattern] {
@@ -828,15 +920,19 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
             result = pat
                 .regex
                 .replace_all(&result, |caps: &regex::Captures| {
-                    if is_generic_false_positive(caps) {
-                        return caps[0].to_string();
+                    let full = &caps[0];
+                    let ordinary_word = caps
+                        .name("login")
+                        .is_some_and(|login| !is_docker_login(login.as_str()));
+                    if is_generic_false_positive(caps) || ordinary_word {
+                        return full.to_string();
                     }
-                    if let Some(m) = caps.name("secret").or_else(|| caps.get(1)) {
-                        let full = caps.get(0).unwrap().as_str();
-                        full.replace(m.as_str(), &format!("[REDACTED:{}]", pat.id))
-                    } else {
-                        format!("[REDACTED:{}]", pat.id)
-                    }
+                    let secret = caps
+                        .name("secret")
+                        .or_else(|| caps.get(1))
+                        .map_or(full, |m| m.as_str());
+                    let marker = format!("[REDACTED:{}]", pat.id);
+                    full.replace(secret, &mask_lines(secret, &marker))
                 })
                 .to_string();
         }
@@ -845,7 +941,11 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
     for user_pattern in &config.patterns {
         if let Ok(re) = regex::Regex::new(user_pattern) {
             result = re
-                .replace_all(&result, config.replacement.as_str())
+                .replace_all(&result, |caps: &regex::Captures| {
+                    let mut marker = String::new();
+                    caps.expand(&config.replacement, &mut marker);
+                    mask_lines(&caps[0], &marker)
+                })
                 .to_string();
         }
     }
@@ -956,6 +1056,75 @@ pub fn detect_secrets_for_vault(text: &str) -> Vec<DetectedSecret> {
 }
 
 #[cfg(test)]
+pub(crate) mod samples {
+    /// The body of a private key. Every secret here is made up.
+    const KEY: &str = "\
+atws8phP9nhFyJfm5di4PzJ59FHz5r1pY4OjE2jBMptUsGr7CmY+uCu3ZR1zTOlU
+cR64cXQLioDnkHIfxIq2HZt/PlJhx2jIclHkCiHp6bR1IqfEouHgxzNNAL5wIScG
+ebcy8F5n3/YNBDRzrZSgqbjG3uhkWKFLf6xuI5aHUQPFeNBTxaQWk8JzFalHlsZf
+YcMMDktXP/tKsf2rcDkdfr==";
+
+    /// Formats that secrets come in. `{}` stands for the secret. Known prefixes
+    /// are in two pieces, so that secret scanners do not report this file.
+    #[rustfmt::skip]
+    const FORMATS: &[(&str, &str)] = &[
+        ("AWS_SECRET_ACCESS_KEY={}", "PtYgjmUhBel31iEl2hpChYgCfrL1spNxnyVmihA+"),
+        ("aws_secret_access_key = {}", "PtYgjmUhBel31iEl2hpChYgCfrL1spNxnyVmihA+"),
+        ("aws configure set aws_secret_access_key {}", "PtYgjmUhBel31iEl2hpChYgCfrL1spNxnyVmihA+"),
+        (r#"  "SecretAccessKey": "{}","#, "PtYgjmUhBel31iEl2hpChYgCfrL1spNxnyVmihA+"),
+        (r#"client = OpenAI("{}")"#, concat!("sk-", "proj-2O76UMFxFkM-R5Kjp1vRt_1fjORS-6ilI8ihN5KXSc7Tvo-hBKqFYY-kv5ZJr3J1TWDtkwtDDb_xHKas1VOq")),
+        ("OPENAI={}", concat!("sk-", "svcacct-g6YYZYn9ZhyiA4uoRgnatmUdjAWtGSU8po_799NksnRH9ucAUs")),
+        ("https://maps.example.com/js?key={}&v=3", concat!("AI", "zadMlHUvTCQCyEZDz-TddJ8HyS5SUkCnD8zRA")),
+        ("groq = Groq({})", concat!("gs", "k_EN5N1aE6PwZPf1Qh6yYTWmE4lBYOvfZ8UzDzV8fUkkibjL5DZPjN")),
+        ("REDIS_URL=redis://default:{}@cache.internal:6379/0", "s3cretPw"),
+        ("CELERY_BROKER=amqps://:{}@mq.internal", "s3cretPw"),
+        ("git clone https://bob:{}@git.example.com/shop.git", "hunter22"),
+        ("//npm.example.com/:_authToken={}", concat!("0a1b2c3d", "-1111-2222-3333-444455556666")),
+        ("//npm.example.com/:_auth={}", "YXBwOnMzY3JldFB3"),
+        (r#"    "npm.example.com": { "auth": "{}" }"#, "dXNlcjpzM2NyZXRQdw=="),
+        (r#"{\"ghcr.io\":{\"auth\":\"{}\"}}"#, "dXNlcjphYmNk"),
+        ("mysql -h db -u root -p{} shop", "S3cretPw99"),
+        ("docker exec db mysqldump -uroot -p'{}' shop > shop.sql", "S3cret:Pw 99"),
+        ("mysql --protocol=tcp \\\n  -p{}", "20071203"),
+        ("curl -s -u admin:{} 'https://example.com/?a=1&b=2'", "S3cretPw99"),
+        ("curl 'https://example.com/?a=1&b=2' --user 'admin:{}'", "S3cretPw99"),
+        ("JWT_SECRET={}", "k3j4h5k3j4h5kj34h5kj3h45kjh345kjh34"),
+        ("SECRET_KEY = '{}'", "#4&wj99iba_^g7=i1mnbqns6p+@uq80id=w3&@706i8j76b2)l"),
+        ("  - SMTP_PASS={}", "S3cretPw99"),
+        ("-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----", KEY),
+        ("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,7F2A\n\n{}\n-----END RSA PRIVATE KEY-----", KEY),
+        ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2.0.22 (GNU/Linux)\n\n{}\n=q8Yh\n-----END PGP PRIVATE KEY BLOCK-----", KEY),
+        ("$ head -n 5 id_ed25519\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n$ ls", KEY),
+        ("$ tail -n 5 key.pem\n{}\n-----END PRIVATE KEY-----\n$ ls", KEY),
+    ];
+
+    /// Each format with its secret in place, and the secret.
+    pub(crate) fn all() -> Vec<(String, &'static str)> {
+        let mut all: Vec<_> = FORMATS
+            .iter()
+            .map(|(text, secret)| (text.replace("{}", secret), *secret))
+            .collect();
+        let in_json = KEY.replace('\n', "\\n");
+        all.push((
+            format!(
+                r#"  "private_key": "-----BEGIN PRIVATE KEY-----\n{in_json}\n-----END PRIVATE KEY-----\n","#
+            ),
+            KEY,
+        ));
+        all
+    }
+
+    /// A part of the secret, eight characters long, that the output still shows.
+    pub(crate) fn leak(output: &str, secret: &str) -> Option<String> {
+        let chars: Vec<char> = secret.chars().collect();
+        chars
+            .windows(chars.len().min(8))
+            .map(String::from_iter)
+            .find(|part| output.contains(part))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -965,6 +1134,81 @@ mod tests {
             patterns: vec![],
             replacement: "[REDACTED]".into(),
             disable_builtin: false,
+        }
+    }
+
+    #[test]
+    fn common_formats_are_redacted() {
+        let mut leaks = Vec::new();
+        for (text, secret) in samples::all() {
+            let output = redact_secrets(&text, &test_config());
+            if samples::leak(&output, secret).is_some() {
+                leaks.push(output);
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
+    }
+
+    #[test]
+    fn private_keys_with_a_prefix_on_each_line_are_redacted() {
+        let keys = samples::all()
+            .into_iter()
+            .filter(|(text, _)| text.contains("PRIVATE KEY"));
+        for (key, secret) in keys {
+            for prefix in ["+", "-", "> ", "    ", "  12\t", "  12: ", "12 │ "] {
+                let text: String = key.lines().map(|l| format!("{prefix}{l}\n")).collect();
+                let output = redact_secrets(&text, &test_config());
+                assert_eq!(samples::leak(&output, secret), None, "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_keeps_the_number_of_lines() {
+        let mut config = test_config();
+        config.patterns = vec!["(?s)<secret>.*?</secret>".into()];
+        let mut texts: Vec<String> = samples::all().into_iter().map(|(text, _)| text).collect();
+        texts.push("<secret>\none\n\ntwo\n</secret>\nend".into());
+        for text in texts {
+            let output = redact_secrets(&text, &config);
+            assert_eq!(output.lines().count(), text.lines().count(), "{output}");
+            assert_ne!(output, text);
+        }
+    }
+
+    #[test]
+    fn text_without_a_secret_stays() {
+        for text in [
+            "http://localhost:3000/@vite/client",
+            "postgres://${DB_USER}:${DB_PASS}@db/app",
+            "redis://:<password>@localhost",
+            "https://example.com:8443/path?user=a@b.c",
+            "ssh://git@example.com:2222/shop.git",
+            r#"{"auth": "required", "mode": "clientCredentials"}"#,
+            r#""auth": "clientCredentials""#,
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN}",
+            "mysql -u root -p mydb",
+            "mysql -h db -P 3306 --protocol=tcp",
+            "mysql -u root -p\"$MYSQL_PWD\" mydb",
+            "docker run --name mysql -p3306:3306 mysql:8",
+            "docker run --name mysql -p127.0.0.1:3306:3306 mysql:8",
+            "curl -u admin https://example.com:8443/a",
+            "curl -u \"$USER:$PASS\" https://example.com",
+            "curl -sSU https://example.com/a:b",
+            "gsk_renderer_new_for_surface(surface)",
+            "MAX_TOKEN = 128000",
+            "NEXT_TOKEN=$(get-next-token --all)",
+            "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+            "EXPIRED_TOKEN = \"Your session has expired\"",
+            "SECRET_KEY = os.environ[\"SECRET_KEY\"]",
+            "pub const TASK_LOGON_TOKEN: TASK_LOGON_TYPE_2 = TASK_LOGON_TYPE_2(3);",
+            "PASS: test-getaddrinfo-2",
+            "secret_access_key = var.secret_access_key",
+            "The file starts with -----BEGIN PRIVATE KEY----- and has more lines.",
+            "if text.contains(\"-----END PRIVATE KEY-----\") {",
+            "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----",
+        ] {
+            assert_eq!(redact_secrets(text, &test_config()), text);
         }
     }
 
