@@ -132,7 +132,8 @@ fn resolve_core() -> Option<std::path::PathBuf> {
     let sync_to_managed = |src: &std::path::Path| -> Option<std::path::PathBuf> {
         let _ = std::fs::create_dir_all(&managed_dir);
         let dest = managed_dir.join(core_name);
-        let tmp = dest.with_extension("tmp");
+        // Terminals that open at the same moment must not write into the same file.
+        let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
         let ok = std::fs::copy(src, &tmp).is_ok() && {
             #[cfg(unix)]
             {
@@ -142,7 +143,10 @@ fn resolve_core() -> Option<std::path::PathBuf> {
             }
             std::fs::rename(&tmp, &dest).is_ok()
         };
-        if ok { Some(dest) } else { None }
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        ok.then_some(dest)
     };
 
     let core_path = match (managed_core.as_ref(), newest_non_managed.as_ref()) {
