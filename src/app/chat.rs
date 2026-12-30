@@ -13,6 +13,7 @@ pub(super) async fn handle_chat_command() -> anyhow::Result<()> {
         .ok();
     let mut config = config;
     let mut version_warning_shown = false;
+    crate::tools::command::NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
     loop {
         eprint!("\x1b[1;36m?\x1b[0m ");
         std::io::stderr().flush()?;

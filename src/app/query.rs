@@ -82,6 +82,9 @@ async fn run_query(
     let force_autorun = force_autorun || config.execution.mode == "autorun";
     let db = crate::daemon_db::DaemonDb::new();
     let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());
+    if session_id == "default" {
+        crate::tools::command::NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     if private {
         if json {
             emit(&serde_json::json!({"type": "private_mode", "enabled": true}));

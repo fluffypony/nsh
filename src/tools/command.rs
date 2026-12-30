@@ -190,6 +190,15 @@ fn execute(
             request.pending,
             plan.execute_via_shell_autorun,
         )?;
+        // The other ratings and the questions have shown the command already
+        if NO_PROMPT.load(std::sync::atomic::Ordering::SeqCst)
+            && request.risk == RiskLevel::Safe
+            && !request.pending
+            && !json_output
+            && config.execution.mode != "confirm"
+        {
+            eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
+        }
     }
 
     if !private {
@@ -209,6 +218,10 @@ fn execute(
 
     Ok(CommandExecutionOutcome::Terminal)
 }
+
+/// Set in `nsh chat` and in a shell without the hooks: no prompt will show the command.
+pub(crate) static NO_PROMPT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn clear_stale_pending_files(session_id: &str) {
     let nsh_dir = crate::config::Config::nsh_dir();
