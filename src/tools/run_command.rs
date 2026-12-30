@@ -76,41 +76,11 @@ pub fn execute_outcome(
         ));
     }
 
-    if must_ask(cmd, config) {
-        if !can_ask || crate::tools::ensure_somebody_can_answer().is_err() {
-            return Ok(ToolInvocationOutcome::failure(
-                "DENIED: only commands in tools.run_command_allowlist in config.toml run here. Nobody can be asked to approve this one.",
-            ));
-        }
-        // Assess risk and prompt the user for approval when not allowlisted
-        let (risk, reason) = crate::security::assess_command(cmd);
-        let th = crate::tui::theme::current_theme();
-        let (warning, reset) = (th.warning, th.reset);
-        let shown = crate::util::visible(cmd);
-        let approved = match risk {
-            crate::security::RiskLevel::Dangerous => {
-                crate::tools::prompt_tty_yes_confirmation(&format!(
-                    "\n  {}⚠ DANGEROUS background command requested:{reset} {}\n  $ {shown}\n  {}Type 'yes' to proceed: {reset}",
-                    th.error,
-                    reason.unwrap_or(""),
-                    th.error,
-                ))
-            }
-            crate::security::RiskLevel::Elevated => {
-                crate::tools::prompt_tty_confirmation(&format!(
-                    "\n  {warning}⚡ Agent wants to run a background command:{reset}\n  $ {shown}\n  {warning}Allow? [y/N]{reset} "
-                ))
-            }
-            crate::security::RiskLevel::Safe => {
-                crate::tools::prompt_tty_confirmation_default_yes(&format!(
-                    "\n  {}Agent wants to run:{reset} $ {shown}\n  {warning}Allow? [Y/n]{reset} ",
-                    th.dim
-                ))
-            }
-        };
-        if !approved.unwrap_or(false) {
-            return Ok(ToolInvocationOutcome::failure("DENIED: command not approved"));
-        }
+    let asks = must_ask(cmd, config);
+    if asks && (!can_ask || crate::tools::ensure_somebody_can_answer().is_err()) {
+        return Ok(ToolInvocationOutcome::failure(
+            "DENIED: only commands in tools.run_command_allowlist in config.toml run here. Nobody can be asked to approve this one.",
+        ));
     }
 
     // Guard: reject known-interactive commands that should use the `command` tool
@@ -142,6 +112,38 @@ pub fn execute_outcome(
             "DENIED: '{}' may require interactive input or shell state. Use the `command` tool with pending=true instead.",
             cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
         )));
+    }
+
+    if asks {
+        // Assess risk and prompt the user for approval when not allowlisted
+        let (risk, reason) = crate::security::assess_command(cmd);
+        let th = crate::tui::theme::current_theme();
+        let (warning, reset) = (th.warning, th.reset);
+        let shown = crate::util::visible(cmd);
+        let approved = match risk {
+            crate::security::RiskLevel::Dangerous => {
+                crate::tools::prompt_tty_yes_confirmation(&format!(
+                    "\n  {}⚠ DANGEROUS background command requested:{reset} {}\n  $ {shown}\n  {}Type 'yes' to proceed: {reset}",
+                    th.error,
+                    reason.unwrap_or(""),
+                    th.error,
+                ))
+            }
+            crate::security::RiskLevel::Elevated => {
+                crate::tools::prompt_tty_confirmation(&format!(
+                    "\n  {warning}⚡ Agent wants to run a background command:{reset}\n  $ {shown}\n  {warning}Allow? [y/N]{reset} "
+                ))
+            }
+            crate::security::RiskLevel::Safe => {
+                crate::tools::prompt_tty_confirmation_default_yes(&format!(
+                    "\n  {}Agent wants to run:{reset} $ {shown}\n  {warning}Allow? [Y/n]{reset} ",
+                    th.dim
+                ))
+            }
+        };
+        if !approved.unwrap_or(false) {
+            return Ok(ToolInvocationOutcome::failure("DENIED: command not approved"));
+        }
     }
 
     #[cfg(windows)]
@@ -251,7 +253,8 @@ mod tests {
         for cmd in ["echo summary.txt", "echo support.log", "echo sudoku", "echo pip installs"] {
             assert!(execute_content(cmd, &config).contains("[exit code: 0]"), "{cmd}");
         }
-        for cmd in ["sudo ls", "echo x  sudo", "echo pip  install x"] {
+        // The last one is not on the list, but a question about it would be useless
+        for cmd in ["sudo ls", "echo x  sudo", "echo pip  install x", "npm install x"] {
             assert!(execute_content(cmd, &config).contains("may require interactive"), "{cmd}");
         }
     }
