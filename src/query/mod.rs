@@ -1041,38 +1041,21 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         }
                     },
                     "chat" => {
-                        let response_text = input["response"].as_str().unwrap_or("").to_string();
                         let chat_ctx = public_tool_ctx.with_render_output(false);
-                        match tools::chat::invoke(input, &chat_ctx) {
-                            Ok(result) => {
-                                let (content, is_error) =
-                                    result.into_outcome_or_failure(name).into_parts();
-                                if !is_error {
-                                    loop_state.deferred_chat_renders.push(response_text);
-                                }
-                                let finalized = finalize_tool_content(&content, config);
-                                push_wrapped_tool_result(
-                                    &mut tool_results,
-                                    id.clone(),
-                                    name,
-                                    &finalized,
-                                    is_error,
-                                    boundary,
-                                );
-                            }
-                            Err(e) => {
-                                let err_msg = format!("Error: {e}");
-                                let finalized = finalize_tool_content(&err_msg, config);
-                                push_wrapped_tool_result(
-                                    &mut tool_results,
-                                    id.clone(),
-                                    name,
-                                    &finalized,
-                                    true,
-                                    boundary,
-                                );
-                            }
+                        if let Err(e) = tools::chat::invoke(input, &chat_ctx) {
+                            let warning = format!("cannot save this answer: {e:#}");
+                            display_tool_error(&warning, opts.json_output);
                         }
+                        let response = input["response"].as_str().unwrap_or("").to_string();
+                        loop_state.deferred_chat_renders.push(response);
+                        push_wrapped_tool_result(
+                            &mut tool_results,
+                            id.clone(),
+                            name,
+                            "Message displayed.",
+                            false,
+                            boundary,
+                        );
                     }
                     "write_file" => {
                         let result = tools::write_file::execute(
