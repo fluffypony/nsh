@@ -771,3 +771,22 @@ fn a_damaged_database_is_named_as_the_reason() {
         assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_stops_early_is_no_crash() {
+    let home = test_home();
+    let mut nsh = nsh_command(home.path())
+        .args(["completions", "zsh"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(nsh.stdout.take());
+
+    let output = nsh.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(141));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

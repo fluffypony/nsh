@@ -52,5 +52,7 @@ pub(super) fn handle_completions_command(shell: clap_complete::Shell) {
     use clap_complete::generate;
 
     let mut command = crate::cli::Cli::command();
-    generate(shell, &mut command, "nsh", &mut std::io::stdout());
+    let mut script = Vec::new();
+    generate(shell, &mut command, "nsh", &mut script);
+    print!("{}", String::from_utf8_lossy(&script));
 }
