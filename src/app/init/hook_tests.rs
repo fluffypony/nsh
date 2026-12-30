@@ -651,6 +651,15 @@ fn zsh_asks_nothing_for_a_line_of_a_heredoc() {
 }
 
 #[test]
+fn fish_keeps_the_lines_of_a_suggestion() {
+    for program in installed("fish") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.suggest(SUGGESTION, false);
+        confirm_suggestion(&mut shell);
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
