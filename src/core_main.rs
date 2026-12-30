@@ -2,6 +2,10 @@
 //! Invoked either directly or via the nsh shim.
 
 fn main() -> anyhow::Result<()> {
+    if nsh::shim::run_wrap_command() {
+        return Ok(());
+    }
+
     // `head` and `grep -q` stop reading when they have enough. That is no fault of nsh, but
     // println! panics then. The daemon must not end on SIGPIPE, so the signal stays ignored.
     let default_hook = std::panic::take_hook();

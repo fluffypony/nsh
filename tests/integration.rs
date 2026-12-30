@@ -772,6 +772,29 @@ fn a_damaged_database_is_named_as_the_reason() {
     }
 }
 
+// The core is called `nsh` in a release archive, and the hooks start `nsh wrap`.
+#[cfg(unix)]
+#[test]
+fn the_core_can_wrap_a_shell() {
+    use std::io::Write;
+
+    let home = test_home();
+    let terminal = nsh::shim::pty::create_pty().unwrap();
+    let mut wrapper = nsh_command(home.path())
+        .args(["wrap", "--shell", "/bin/sh"])
+        .env_remove("NSH_PTY_ACTIVE")
+        .stdin(terminal.slave.try_clone().unwrap())
+        .stdout(terminal.slave.try_clone().unwrap())
+        .stderr(terminal.slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    std::fs::File::from(terminal.master.try_clone().unwrap())
+        .write_all(b"exit ${NSH_PTY_ACTIVE}7\n")
+        .unwrap();
+
+    assert_eq!(wrapper.wait().unwrap().code(), Some(17));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_reset_does_not_end_the_chat() {

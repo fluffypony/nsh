@@ -4,10 +4,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // The shim handles `wrap` directly to freeze the PTY boundary for a session
-    let is_wrap = args.get(1).map(|s| s == "wrap").unwrap_or(false);
-    if is_wrap {
-        seed_wrap_contract_env();
-        nsh::shim::run_wrap(args);
+    if nsh::shim::run_wrap_command() {
         return;
     }
 
@@ -47,11 +44,6 @@ fn main() {
         eprintln!("nsh: {e}");
         std::process::exit(1);
     }
-}
-
-fn seed_wrap_contract_env() {
-    let config = nsh::config::Config::load().unwrap_or_default();
-    nsh::shim::seed_wrap_contract_env_from_config(&config);
 }
 
 fn resolve_core() -> Option<std::path::PathBuf> {
@@ -174,7 +166,7 @@ fn resolve_core() -> Option<std::path::PathBuf> {
 
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use super::{resolve_core, seed_wrap_contract_env};
+    use super::resolve_core;
     use serial_test::serial;
     use std::ffi::{OsStr, OsString};
 
@@ -223,53 +215,6 @@ mod tests {
         let xdg_config_guard = EnvVarGuard::remove("XDG_CONFIG_HOME");
         let xdg_data_guard = EnvVarGuard::remove("XDG_DATA_HOME");
         (home, home_guard, xdg_config_guard, xdg_data_guard)
-    }
-
-    fn clear_wrap_env() -> [EnvVarGuard; 6] {
-        [
-            EnvVarGuard::remove("NSH_WRAP_SCROLLBACK_LINES"),
-            EnvVarGuard::remove("NSH_WRAP_MAX_OUTPUT_STORAGE_BYTES"),
-            EnvVarGuard::remove("NSH_WRAP_SCROLLBACK_RATE_LIMIT_BPS"),
-            EnvVarGuard::remove("NSH_WRAP_SCROLLBACK_PAUSE_SECONDS"),
-            EnvVarGuard::remove("NSH_WRAP_CAPTURE_MODE"),
-            EnvVarGuard::remove("NSH_WRAP_ALT_SCREEN_MODE"),
-        ]
-    }
-
-    #[test]
-    #[serial]
-    fn seed_wrap_contract_env_loads_default_contract_values() {
-        let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
-        let _wrap_guards = clear_wrap_env();
-
-        seed_wrap_contract_env();
-
-        assert_eq!(
-            std::env::var("NSH_WRAP_SCROLLBACK_LINES").ok().as_deref(),
-            Some("1000")
-        );
-        assert_eq!(
-            std::env::var("NSH_WRAP_MAX_OUTPUT_STORAGE_BYTES").ok().as_deref(),
-            Some("65536")
-        );
-        assert_eq!(
-            std::env::var("NSH_WRAP_SCROLLBACK_RATE_LIMIT_BPS").ok().as_deref(),
-            Some("10485760")
-        );
-        assert_eq!(
-            std::env::var("NSH_WRAP_SCROLLBACK_PAUSE_SECONDS")
-                .ok()
-                .as_deref(),
-            Some("2")
-        );
-        assert_eq!(
-            std::env::var("NSH_WRAP_CAPTURE_MODE").ok().as_deref(),
-            Some("vt100")
-        );
-        assert_eq!(
-            std::env::var("NSH_WRAP_ALT_SCREEN_MODE").ok().as_deref(),
-            Some("drop")
-        );
     }
 
     #[test]

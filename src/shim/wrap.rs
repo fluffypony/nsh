@@ -1,4 +1,4 @@
-use super::config::ShimWrapConfig;
+use super::config::{ShimWrapConfig, seed_wrap_contract_env};
 use std::process::Stdio;
 
 fn parse_wrap_shell(args: &[String]) -> Option<String> {
@@ -35,6 +35,17 @@ fn spawn_global_daemon_process() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// Runs the wrapper if the command is `nsh wrap`, and tells whether it is. The core does this
+/// too, because it is the program with the name `nsh` in a release archive.
+pub fn run_wrap_command() -> bool {
+    if std::env::args_os().nth(1).is_none_or(|command| command != "wrap") {
+        return false;
+    }
+    seed_wrap_contract_env();
+    run_wrap(std::env::args().collect());
+    true
 }
 
 pub fn run_wrap(args: Vec<String>) {

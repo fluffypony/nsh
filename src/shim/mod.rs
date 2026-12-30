@@ -17,7 +17,7 @@ pub mod pump;
 mod wrap;
 
 pub use config::{ShimWrapConfig, seed_wrap_contract_env_from_config};
-pub use wrap::run_wrap;
+pub use wrap::{run_wrap, run_wrap_command};
 
 #[cfg(test)]
 mod tests {
@@ -107,6 +107,46 @@ mod tests {
         assert_eq!(
             std::env::var("NSH_WRAP_ALT_SCREEN_MODE").ok().as_deref(),
             Some("snapshot")
+        );
+
+        clear_wrap_env();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn seed_wrap_contract_env_loads_default_contract_values() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _home = crate::test_support::temp_home();
+        clear_wrap_env();
+
+        config::seed_wrap_contract_env();
+
+        assert_eq!(
+            std::env::var("NSH_WRAP_SCROLLBACK_LINES").ok().as_deref(),
+            Some("1000")
+        );
+        assert_eq!(
+            std::env::var("NSH_WRAP_MAX_OUTPUT_STORAGE_BYTES").ok().as_deref(),
+            Some("65536")
+        );
+        assert_eq!(
+            std::env::var("NSH_WRAP_SCROLLBACK_RATE_LIMIT_BPS").ok().as_deref(),
+            Some("10485760")
+        );
+        assert_eq!(
+            std::env::var("NSH_WRAP_SCROLLBACK_PAUSE_SECONDS")
+                .ok()
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            std::env::var("NSH_WRAP_CAPTURE_MODE").ok().as_deref(),
+            Some("vt100")
+        );
+        assert_eq!(
+            std::env::var("NSH_WRAP_ALT_SCREEN_MODE").ok().as_deref(),
+            Some("drop")
         );
 
         clear_wrap_env();
