@@ -28,7 +28,7 @@ impl Db {
              FROM commands_fts f
              JOIN commands c ON c.id = f.rowid
              WHERE commands_fts MATCH ?
-             ORDER BY bm25(commands_fts, 1.0, 0.5, 2.0, 0.5)
+             ORDER BY c.started_at DESC, c.id DESC
              LIMIT ?",
         )?;
         let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
@@ -243,7 +243,7 @@ impl Db {
             for cond in &conditions {
                 sql.push_str(cond);
             }
-            sql.push_str(" ORDER BY bm25(commands_fts, 1.0, 0.5, 2.0, 0.5) LIMIT ?");
+            sql.push_str(" ORDER BY c.started_at DESC, c.id DESC LIMIT ?");
 
             // Build params dynamically - collect into Vec<Box<dyn rusqlite::types::ToSql>>
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -336,7 +336,7 @@ impl Db {
                 params_vec.push(Box::new(sf.to_string()));
             }
         }
-        sql.push_str(" ORDER BY c.started_at DESC LIMIT ?");
+        sql.push_str(" ORDER BY c.started_at DESC, c.id DESC LIMIT ?");
         params_vec.push(Box::new(limit as i64));
 
         let params_refs: Vec<&dyn rusqlite::types::ToSql> =

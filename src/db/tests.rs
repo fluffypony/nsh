@@ -1953,53 +1953,28 @@ use rusqlite::params;
     }
 
     #[test]
-    fn test_search_history_multiple_results_ordered_by_relevance() {
+    fn a_history_search_gives_the_newest_run_first() {
         let db = test_db();
-        db.insert_command(
-            "s1",
-            "cargo build",
-            "/project",
-            Some(0),
-            "2025-06-01T00:00:00Z",
-            None,
-            None,
-            "",
-            "",
-            0,
-        )
-        .unwrap();
-        db.insert_command(
-            "s1",
-            "cargo test",
-            "/project",
-            Some(0),
-            "2025-06-01T00:01:00Z",
-            None,
-            None,
-            "",
-            "",
-            0,
-        )
-        .unwrap();
-        db.insert_command(
-            "s1",
-            "cargo bench",
-            "/project",
-            Some(0),
-            "2025-06-01T00:02:00Z",
-            None,
-            None,
-            "",
-            "",
-            0,
-        )
-        .unwrap();
-
-        let results = db.search_history("cargo", 10).unwrap();
-        assert_eq!(results.len(), 3);
-        for r in &results {
-            assert!(r.cmd_highlight.contains("cargo"));
+        for (command, exit_code, day) in
+            [("cargo test", 0, 1), ("cargo test", 101, 2), ("cargo test --release", 0, 3)]
+        {
+            let started_at = format!("2025-06-0{day}T00:00:00Z");
+            let output = format!("test result of day {day}");
+            db.insert_command(
+                "s1", command, "/project", Some(exit_code), &started_at, None, Some(&output), "", "", 0,
+            )
+            .unwrap();
         }
+        let days = |matches: Vec<HistoryMatch>| {
+            let day = |found: &HistoryMatch| found.started_at[9..10].to_string();
+            matches.iter().map(day).collect::<Vec<_>>()
+        };
+
+        assert_eq!(days(db.search_history("cargo test", 10).unwrap()), ["3", "2", "1"]);
+        let search = db.search_history_advanced(
+            Some("cargo test"), None, None, None, None, false, None, None, 2,
+        );
+        assert_eq!(days(search.unwrap()), ["3", "2"]);
     }
 
     #[test]
