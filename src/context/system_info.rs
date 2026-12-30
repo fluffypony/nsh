@@ -1301,6 +1301,8 @@ pub(crate) fn detect_timezone() -> String {
                 let s = p.to_string_lossy().to_string();
                 s.find("zoneinfo/").map(|i| s[i + 9..].to_string())
             })
+            // FreeBSD has a copy instead of a link, and the name in this file
+            .or_else(|| Some(std::fs::read_to_string("/var/db/zoneinfo").ok()?.trim().to_string()))
             .unwrap_or_else(|| "unknown".into())
     })
 }
