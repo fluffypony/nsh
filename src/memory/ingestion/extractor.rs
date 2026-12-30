@@ -71,8 +71,7 @@ fn build_extraction_prompt(
         prompt.push_str(&format!("### Event {}\n", i + 1));
         prompt.push_str(&format!("Type: {}\n", event.event_type.as_str()));
         if let Some(ref cmd) = event.command {
-            let redacted_cmd = crate::memory::privacy::redact_secrets_for_memory(cmd);
-            prompt.push_str(&format!("Command: {redacted_cmd}\n"));
+            prompt.push_str(&format!("Command: {cmd}\n"));
         }
         if let Some(exit) = event.exit_code {
             prompt.push_str(&format!("Exit code: {exit}\n"));
@@ -83,14 +82,16 @@ fn build_extraction_prompt(
                 event.exit_code,
                 2000,
             );
-            let redacted = crate::memory::privacy::redact_secrets_for_memory(&truncated);
-            prompt.push_str(&format!("Output:\n```\n{redacted}\n```\n"));
+            prompt.push_str(&format!("Output:\n```\n{truncated}\n```\n"));
         }
         if let Some(ref cwd) = event.working_dir {
             prompt.push_str(&format!("CWD: {cwd}\n"));
         }
         prompt.push('\n');
     }
+
+    // Rows that an older version stored can hold secrets
+    let mut prompt = crate::memory::privacy::redact_secrets_for_memory(&prompt);
 
     prompt.push_str(r#"
 ## Instructions

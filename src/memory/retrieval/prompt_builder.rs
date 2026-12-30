@@ -1,6 +1,16 @@
 use crate::memory::types::RetrievedMemories;
 
 pub fn build_memory_prompt(memories: &RetrievedMemories) -> String {
+    let redaction = crate::memory::privacy::redaction_settings();
+    // Half a secret does not look like one, so redact before the cut
+    let preview = |details: &str| {
+        let details = crate::redact::redact_secrets(details, &redaction);
+        if details.len() > 200 {
+            format!("{}...", crate::util::truncate_bytes(&details, 200))
+        } else {
+            details
+        }
+    };
     let mut parts = Vec::new();
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -59,12 +69,7 @@ pub fn build_memory_prompt(memories: &RetrievedMemories) -> String {
         for ep in &memories.relevant_episodic {
             let mut line = format!("[{}] {}", ep.occurred_at, ep.summary);
             if let Some(ref details) = ep.details {
-                let preview = if details.len() > 200 {
-                    format!("{}...", crate::util::truncate_bytes(details, 200))
-                } else {
-                    details.clone()
-                };
-                line.push_str(&format!("\n  {preview}"));
+                line.push_str(&format!("\n  {}", preview(details)));
             }
             parts.push(line);
         }
@@ -77,12 +82,7 @@ pub fn build_memory_prompt(memories: &RetrievedMemories) -> String {
         for s in &memories.semantic {
             let mut line = format!("• {}: {}", s.name, s.summary);
             if let Some(ref details) = s.details {
-                let preview = if details.len() > 200 {
-                    format!("{}...", crate::util::truncate_bytes(details, 200))
-                } else {
-                    details.clone()
-                };
-                line.push_str(&format!("\n  {preview}"));
+                line.push_str(&format!("\n  {}", preview(details)));
             }
             parts.push(line);
         }
@@ -138,7 +138,7 @@ pub fn build_memory_prompt(memories: &RetrievedMemories) -> String {
 
     parts.push("</memory_context>".into());
 
-    parts.join("\n")
+    crate::redact::redact_secrets(&parts.join("\n"), &redaction)
 }
 
 #[cfg(test)]

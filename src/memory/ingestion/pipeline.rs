@@ -92,10 +92,15 @@ impl<'a> MemoryIngestionPipeline<'a> {
         let mut all_ops = Vec::new();
         let mut complex_events = Vec::new();
 
+        // First of all, so that rows, keywords and shortened output have no secrets
+        let redaction = crate::memory::privacy::redaction_settings();
+        let events = events
+            .iter()
+            .map(|event| crate::memory::privacy::redact_event(event, &redaction));
         for event in events {
-            let decision = crate::memory::ingestion::router::route(event);
-            if ingestion::can_fast_path(event) && decision.only_episodic() {
-                let episodic = ingestion::fast_path_episodic(event);
+            let decision = crate::memory::ingestion::router::route(&event);
+            if ingestion::can_fast_path(&event) && decision.only_episodic() {
+                let episodic = ingestion::fast_path_episodic(&event);
                 let merge_id = {
                     let conn = self.db.lock().unwrap();
                     ingestion::consolidator::find_merge_candidate(&conn, &episodic, 30)?
@@ -114,7 +119,7 @@ impl<'a> MemoryIngestionPipeline<'a> {
                 MemoryStoreAccess::new(&conn).apply_op(&op)?;
                 all_ops.push(op);
             } else {
-                complex_events.push(event.clone());
+                complex_events.push(event);
             }
         }
 

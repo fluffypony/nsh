@@ -1,3 +1,5 @@
+use crate::memory::types::ShellEvent;
+
 /// A pattern that names a folder also covers everything below that folder.
 pub fn is_ignored_path(path: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
@@ -28,14 +30,29 @@ pub fn load_ignore_patterns() -> Vec<String> {
     }
 }
 
+/// The settings of the user as they are now: the daemon runs for days.
+pub fn redaction_settings() -> crate::config::RedactionConfig {
+    crate::config::Config::load().unwrap_or_default().redaction
+}
+
 pub fn redact_secrets_for_memory(text: &str) -> String {
-    let config = crate::config::RedactionConfig {
-        enabled: true,
-        patterns: vec![],
-        replacement: String::new(),
-        disable_builtin: false,
+    crate::redact::redact_secrets(text, &redaction_settings())
+}
+
+pub fn redact_event(
+    event: &ShellEvent,
+    redaction: &crate::config::RedactionConfig,
+) -> ShellEvent {
+    let redact = |text: &Option<String>| {
+        text.as_deref()
+            .map(|text| crate::redact::redact_secrets(text, redaction))
     };
-    crate::redact::redact_secrets(text, &config)
+    ShellEvent {
+        command: redact(&event.command),
+        output: redact(&event.output),
+        instruction: redact(&event.instruction),
+        ..event.clone()
+    }
 }
 
 pub fn should_skip_output(output: &str) -> bool {
@@ -65,6 +82,132 @@ pub fn is_password_prompt(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::MemorySystem;
+    use crate::memory::ingestion::{fast_path_episodic, make_test_event};
+    use crate::memory::test_support::RecordingLlm;
+    use crate::memory::types::{CoreLabel, RetrievedMemories};
+    use crate::redact::samples;
+    use crate::test_support::EnvVarGuard;
+
+    /// A home folder in which this is the config of nsh.
+    fn home_with_config(config: &str) -> (tempfile::TempDir, EnvVarGuard) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".nsh")).unwrap();
+        std::fs::write(home.path().join(".nsh/config.toml"), config).unwrap();
+        let guard = EnvVarGuard::set("HOME", home.path());
+        (home, guard)
+    }
+
+    fn event(command: &str, exit_code: i32, output: Option<&str>) -> ShellEvent {
+        ShellEvent {
+            output: output.map(str::to_string),
+            ..make_test_event(command, exit_code)
+        }
+    }
+
+    /// Every prompt that memory builds for a model when these events come in and
+    /// when it later uses what it has stored.
+    async fn all_prompts(memory: &MemorySystem, events: &[ShellEvent]) -> String {
+        let llm = RecordingLlm {
+            response: serde_json::json!([]),
+            ..Default::default()
+        };
+        memory.ingest_batch(events, &llm).await.unwrap();
+        let memories = {
+            let conn = memory.db.lock().unwrap();
+            let episodes = crate::memory::store::episodic::list_all(&conn).unwrap();
+            RetrievedMemories {
+                core: crate::memory::store::core::get_all(&conn).unwrap(),
+                recent_episodic: episodes.clone(),
+                relevant_episodic: episodes,
+                semantic: crate::memory::store::semantic::list_all(&conn).unwrap(),
+                ..Default::default()
+            }
+        };
+        memory.run_reflection(&llm).await.unwrap();
+        let prompts = llm.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "one for the events, one for the reflection");
+        format!("{}\n{}", prompts.join("\n"), memory.build_memory_prompt(&memories))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn secrets_in_events_reach_neither_the_store_nor_a_prompt() {
+        let _home = home_with_config("");
+        let mut secrets = samples::all();
+        // Only the default patterns of the config find one this short.
+        secrets.push(("mysql -u root --password=pw123".into(), "pw123"));
+        for (text, secret) in secrets {
+            let memory = MemorySystem::open_in_memory().unwrap();
+            let events = [
+                event("ls", 0, None),
+                event(&text, 0, None),
+                event(&text, 1, None),
+                event("make deploy", 1, Some(&text)),
+            ];
+            let prompts = all_prompts(&memory, &events).await;
+            assert_eq!(samples::leak(&prompts, secret), None, "{prompts}");
+            let stored = memory.export_all().unwrap().to_string();
+            assert_eq!(samples::leak(&stored, secret), None, "{stored}");
+        }
+    }
+
+    /// Older versions stored commands as they were. A secret that is cut in half
+    /// no longer looks like one, so it must be redacted before the cut.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stored_and_shortened_secrets_stay_out_of_prompts() {
+        let _home = home_with_config("");
+        let token = concat!("gh", "p_16C7e42F292c6912E7710c838347Ae178B4a");
+        let memory = MemorySystem::open_in_memory().unwrap();
+        {
+            let conn = memory.db.lock().unwrap();
+            let command = format!("GH_TOKEN={token} gh release list");
+            let mut row = fast_path_episodic(&event(&command, 0, None));
+            // Prompts show the first 200 bytes.
+            row.details = Some(format!("{} {token}", "x".repeat(185)));
+            crate::memory::store::episodic::insert(&conn, &row).unwrap();
+            let fact = crate::memory::store::semantic::SemanticWrite {
+                name: "gh login",
+                category: "tools",
+                summary: &command,
+                details: row.details.as_deref(),
+                search_keywords: "gh",
+            };
+            crate::memory::store::semantic::store(&conn, &fact).unwrap();
+            crate::memory::store::core::append(&conn, CoreLabel::Environment, &command).unwrap();
+        }
+        // The model gets the first 2000 bytes, which end inside a token.
+        let output = format!("{token} is no longer valid, log in again\n").repeat(60);
+
+        let prompts = all_prompts(&memory, &[event("gh api", 1, Some(&output))]).await;
+        assert!(prompts.contains("[truncated]"), "{prompts}");
+        assert_eq!(samples::leak(&prompts, token), None, "{prompts}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn memory_follows_the_redaction_settings_of_the_user() {
+        let (home, _guard) =
+            home_with_config("[redaction]\npatterns = ['ACME-\\d+']\nreplacement = '[HIDDEN]'\n");
+        let memory = MemorySystem::open_in_memory().unwrap();
+        let events = [
+            event("open ACME-12345", 0, None),
+            event("open ACME-12345", 1, Some("no such ticket: ACME-12345")),
+        ];
+        let prompts = all_prompts(&memory, &events).await;
+        assert!(prompts.contains("open [HIDDEN]"), "{prompts}");
+        assert!(prompts.contains("no such ticket: [HIDDEN]"), "{prompts}");
+        assert!(!prompts.contains("ACME-12345"), "{prompts}");
+
+        // The daemon keeps running when the user changes the settings.
+        let config = home.path().join(".nsh/config.toml");
+        std::fs::write(config, "[redaction]\npatterns = ['EMCA-\\d+']\n").unwrap();
+        let events = [event("open EMCA-9", 0, None), event("open EMCA-9", 1, None)];
+        let prompts = all_prompts(&memory, &events).await;
+        assert!(prompts.contains("open [REDACTED]"), "{prompts}");
+        assert!(!prompts.contains("EMCA-9"), "{prompts}");
+    }
 
     #[test]
     fn ignore_pattern_matching() {

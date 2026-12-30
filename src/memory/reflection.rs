@@ -60,6 +60,9 @@ pub fn build_reflection_prompt(
         ));
     }
 
+    // Rows that an older version stored can hold secrets
+    let mut prompt = crate::memory::privacy::redact_secrets_for_memory(&prompt);
+
     prompt.push_str(r#"
 ## Instructions
 
