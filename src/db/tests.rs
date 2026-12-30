@@ -8903,6 +8903,26 @@ use rusqlite::params;
     }
 
     #[test]
+    fn test_commands_of_older_versions_get_no_summary_from_the_model() {
+        let db = test_db();
+        let insert = |command: &str| {
+            let started_at = "2025-06-01T00:00:00Z";
+            let output = Some("output");
+            db.insert_command("s1", command, "/", Some(0), started_at, None, output, "", "", 0)
+                .unwrap()
+        };
+        insert("old");
+        db.mark_unsummarized_for_llm().unwrap();
+        db.set_meta("schema_version", "6").unwrap();
+        init_db(&db.conn, 10000).unwrap();
+
+        let new = insert("new");
+        db.mark_unsummarized_for_llm().unwrap();
+        let waiting = db.commands_needing_llm_summary(10).unwrap();
+        assert_eq!(waiting.iter().map(|command| command.id).collect::<Vec<_>>(), [new]);
+    }
+
+    #[test]
     fn test_version_2_database_migrates_once_and_keeps_its_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nsh.db");

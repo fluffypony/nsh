@@ -161,6 +161,8 @@ impl Db {
             "SELECT id, command, cwd, exit_code, output
              FROM commands
              WHERE output IS NOT NULL AND summary IS NULL AND summary_status = 'needs_llm'
+               AND id > COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                  WHERE key = 'llm_summaries_after_command'), 0)
              ORDER BY started_at DESC
              LIMIT ?",
         )?;

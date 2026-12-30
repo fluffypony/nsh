@@ -1,6 +1,6 @@
 use rusqlite::{Connection, params};
 
-pub(crate) const SCHEMA_VERSION: i32 = 6;
+pub(crate) const SCHEMA_VERSION: i32 = 7;
 // meta.value is TEXT, which rusqlite does not read as an integer, hence the CAST.
 const READ_SCHEMA_VERSION_SQL: &str = "SELECT CAST(COALESCE(\
      (SELECT value FROM meta WHERE key = 'schema_version'), '0') AS INTEGER)";
@@ -314,6 +314,15 @@ pub fn init_db(conn: &Connection, busy_timeout_ms: u64) -> rusqlite::Result<()> 
                     ON command_entities(entity_norm, entity_type);
                 CREATE INDEX IF NOT EXISTS idx_command_entities_command
                     ON command_entities(command_id);",
+            )?;
+        }
+
+        if recheck < 7 {
+            // Older versions made no summaries. Their commands can be from incognito mode,
+            // so the model must not get them now.
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta(key, value)
+                 SELECT 'llm_summaries_after_command', COALESCE(MAX(id), 0) FROM commands;",
             )?;
         }
 
