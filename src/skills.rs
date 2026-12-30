@@ -2,7 +2,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::tools::ToolDefinition;
 
@@ -525,7 +527,22 @@ fn check_project_skill_approval(skill: &Skill) -> anyhow::Result<()> {
     }
 }
 
+/// When to stop a skill's process.
+struct SkillLimit {
+    timeout: Duration,
+    /// Set when nobody waits for the result any more
+    abandoned: Arc<AtomicBool>,
+}
+
 pub fn execute_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result<String> {
+    run_skill(skill, input, None)
+}
+
+fn run_skill(
+    skill: &Skill,
+    input: &serde_json::Value,
+    limit: Option<SkillLimit>,
+) -> anyhow::Result<String> {
     check_project_skill_approval(skill)?;
 
     // Doc-only skills: return the skill instructions with user input
@@ -533,8 +550,8 @@ pub fn execute_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result
         return execute_doc_skill(skill, input);
     }
 
-    let output = if skill.runtime.is_some() && skill.script.is_some() {
-        execute_code_skill(skill, input)?
+    let (mut result, stderr) = if skill.runtime.is_some() && skill.script.is_some() {
+        execute_code_skill(skill, input, limit)?
     } else {
         // Shell-command template mode
         let mut command = skill.command.clone();
@@ -543,23 +560,20 @@ pub fn execute_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result
             validate_param_value(value)?;
             command = command.replace(&format!("{{{param_name}}}"), value);
         }
-        #[cfg(unix)]
-        {
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .output()?
-        }
-        #[cfg(windows)]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", &command])
-                .output()?
-        }
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let child = std::process::Command::new(shell)
+            .args([flag, &command])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        wait_for_skill(child, limit)?
     };
 
-    let mut result = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.is_empty() {
         if !result.is_empty() {
             result.push('\n');
@@ -594,20 +608,42 @@ fn execute_doc_skill(skill: &Skill, input: &serde_json::Value) -> anyhow::Result
     Ok(result)
 }
 
-/// Async wrapper around [`execute_skill`]. Takes ownership of `skill` and
-/// `input` because `spawn_blocking` requires `'static` closures.
-pub async fn execute_skill_async(skill: Skill, input: serde_json::Value) -> anyhow::Result<String> {
-    let timeout_secs = skill.timeout_seconds;
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        tokio::task::spawn_blocking(move || execute_skill(&skill, &input)),
-    )
-    .await;
+/// Returns the skill's stdout and stderr. At the limit its process has to go, because
+/// nsh cannot exit while this function waits in a blocking task.
+fn wait_for_skill(
+    child: std::process::Child,
+    limit: Option<SkillLimit>,
+) -> anyhow::Result<(String, String)> {
+    let mut pumped =
+        crate::tools::process_pump::attach_output_pumps(child, &Default::default(), false);
+    let start = std::time::Instant::now();
+    while pumped.child.try_wait()?.is_none() {
+        if let Some(limit) = &limit
+            && (start.elapsed() >= limit.timeout || limit.abandoned.load(Ordering::Relaxed))
+        {
+            pumped.kill_tree();
+            anyhow::bail!("Skill timed out after {}s", limit.timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(pumped.finish())
+}
 
-    match result {
-        Ok(Ok(inner)) => inner,
-        Ok(Err(e)) => anyhow::bail!("Skill task panicked: {e}"),
-        Err(_) => anyhow::bail!("Skill timed out after {timeout_secs}s"),
+/// Runs the skill with its timeout. Takes ownership of `skill` and `input` because
+/// `spawn_blocking` requires `'static` closures.
+pub async fn execute_skill_async(skill: Skill, input: serde_json::Value) -> anyhow::Result<String> {
+    let abandoned = Arc::new(AtomicBool::new(false));
+    // Dropping this future does not stop a blocking task, so tell it
+    let _guard = scopeguard::guard(Arc::clone(&abandoned), |flag| {
+        flag.store(true, Ordering::Relaxed);
+    });
+    let limit = SkillLimit {
+        timeout: Duration::from_secs(skill.timeout_seconds),
+        abandoned,
+    };
+    match tokio::task::spawn_blocking(move || run_skill(&skill, &input, Some(limit))).await {
+        Ok(result) => result,
+        Err(e) => anyhow::bail!("Skill task panicked: {e}"),
     }
 }
 
@@ -643,7 +679,8 @@ fn resolve_runtime_binary(rt: &str) -> Option<(String, Vec<String>)> {
 fn execute_code_skill(
     skill: &Skill,
     input: &serde_json::Value,
-) -> anyhow::Result<std::process::Output> {
+    limit: Option<SkillLimit>,
+) -> anyhow::Result<(String, String)> {
     let rt = skill
         .runtime
         .as_ref()
@@ -693,11 +730,10 @@ fn execute_code_skill(
     // Provide params via stdin as JSON as well
     let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        let _ = stdin.write_all(params_json.as_bytes());
+        // A script that does not read its input must not hold us past the limit
+        std::thread::spawn(move || stdin.write_all(params_json.as_bytes()));
     }
-    let output = child.wait_with_output()?;
-    Ok(output)
+    wait_for_skill(child, limit)
 }
 
 #[cfg(test)]
@@ -738,6 +774,61 @@ mod tests {
         let output = execute_doc_skill(&skill, &json!({})).unwrap();
         let kept = (16000 - heading.len()) / 2;
         assert_eq!(output, format!("{heading}{}\n... (truncated)", "я".repeat(kept)));
+    }
+
+    #[cfg(unix)]
+    fn wait_until_gone(pid_file: &Path) -> bool {
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            // SAFETY: signal 0 only asks whether the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: this test started the process, and it is still there.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
+
+    /// A shell that waits for a child. Both process ids are written to `dir`.
+    #[cfg(unix)]
+    fn sleeping_skill(dir: &Path) -> Skill {
+        let (shell, child) = (dir.join("shell"), dir.join("child"));
+        shell_skill(&format!(
+            "echo $$ > '{}'; sleep 25 & echo $! > '{}'; wait",
+            shell.display(),
+            child.display()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skill_is_stopped_at_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut skill = sleeping_skill(dir.path());
+        skill.timeout_seconds = 1;
+
+        let error = execute_skill_async(skill, json!({})).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "Skill timed out after 1s");
+        let gone = ["shell", "child"].map(|name| wait_until_gone(&dir.path().join(name)));
+        assert_eq!(gone, [true, true], "[shell, child of the shell]");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skill_is_stopped_when_nobody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut skill = sleeping_skill(dir.path());
+        skill.timeout_seconds = 20;
+
+        let run = execute_skill_async(skill, json!({}));
+        assert!(tokio::time::timeout(Duration::from_secs(1), run).await.is_err());
+
+        let gone = ["shell", "child"].map(|name| wait_until_gone(&dir.path().join(name)));
+        assert_eq!(gone, [true, true], "[shell, child of the shell]");
     }
 
     #[test]

@@ -40,6 +40,20 @@ impl PumpedChild {
             .elapsed()
     }
 
+    /// Kills the child and what it started. They have no process group of their own,
+    /// because they would lose Ctrl-C and could not ask for a password in the terminal.
+    pub(crate) fn kill_tree(&mut self) {
+        #[cfg(unix)]
+        let started = descendants(self.child.id());
+        let _ = self.child.kill();
+        #[cfg(unix)]
+        for pid in started {
+            // SAFETY: kill has no memory effects. The process was just seen below our child.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = self.child.wait();
+    }
+
     /// Returns the output, once the child has ended. A background process that the child
     /// left can hold the pipes open for hours, so a short silence counts as the end too.
     pub(crate) fn finish(self) -> (String, String) {
@@ -60,6 +74,23 @@ impl PumpedChild {
         }
         (self.stdout.take(), self.stderr.take())
     }
+}
+
+#[cfg(unix)]
+fn descendants(root: u32) -> Vec<libc::pid_t> {
+    let mut found = vec![root as libc::pid_t];
+    let mut next = 0;
+    while let Some(parent) = found.get(next) {
+        // Not `ps`: it is setuid on macOS, so it does not run in a sandbox
+        let pgrep = std::process::Command::new("pgrep")
+            .args(["-P", &parent.to_string()])
+            .output();
+        let children = pgrep.map(|output| output.stdout).unwrap_or_default();
+        let children = String::from_utf8_lossy(&children);
+        found.extend(children.lines().filter_map(|pid| pid.trim().parse::<libc::pid_t>().ok()));
+        next += 1;
+    }
+    found.split_off(1)
 }
 
 /// Leaves a `cat` that reads the pipe until its last writer ends. Without a reader, a
