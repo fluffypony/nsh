@@ -170,6 +170,11 @@ where
     let provider_cfg = crate::provider::bootstrap::provider_factory_config(config);
     execute_with_provider_builder(query, config, || {
         provider::ActiveProvider::from_factory(ws_provider_name, &provider_cfg, provider_factory)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{e}. Set [web_search] provider to \"parallel\" to search without an API key."
+                )
+            })
     })
     .await
 }
