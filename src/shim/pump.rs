@@ -29,12 +29,27 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 /// How much of the history a question and the scrollback file get at most.
 const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 
+/// How many of its first lines are kept when an output is longer than the history. With a
+/// note and the last 50 lines, `truncate_for_storage` does not shorten them any more.
+const FIRST_LINES: usize = 99;
+
 struct Row {
     /// What the screen shows.
     shown: String,
     /// What the history does not have yet: the text, which is longer than `shown` when the
     /// window became narrower, and whether the line goes on in the next row.
     unsaved: Option<(String, bool)>,
+}
+
+/// The start of the output of a command.
+struct Mark {
+    /// How many lines the history had.
+    history: usize,
+    /// What the screen showed.
+    visible: Vec<String>,
+    /// The first lines since then that the history has forgotten, and how many more it forgot.
+    first: Vec<String>,
+    forgotten: usize,
 }
 
 pub struct CaptureEngine {
@@ -60,7 +75,7 @@ pub struct CaptureEngine {
     line_open: bool,
     /// The rows of the screen as they were at the last mark or resize, from the top.
     known_rows: VecDeque<Row>,
-    mark_state: Option<(usize, Vec<String>)>,
+    mark_state: Option<Mark>,
     /// True when we're inside an OSC 133;C..D boundary (command output region).
     osc133_in_command_output: bool,
     /// Accumulated command output lines for the current OSC 133 region.
@@ -181,9 +196,13 @@ impl CaptureEngine {
         self.history_lines.push_back(line);
         if self.max_history_lines > 0 && self.history_lines.len() > self.max_history_lines {
             let excess = self.history_lines.len() - self.max_history_lines;
-            self.history_lines.drain(0..excess);
-            if let Some((mark, _)) = &mut self.mark_state {
-                *mark = mark.saturating_sub(excess);
+            for line in self.history_lines.drain(0..excess) {
+                match &mut self.mark_state {
+                    Some(mark) if mark.history > 0 => mark.history -= 1,
+                    Some(mark) if mark.first.len() < FIRST_LINES => mark.first.push(line),
+                    Some(mark) => mark.forgotten += 1,
+                    None => {}
+                }
             }
         }
     }
@@ -474,20 +493,32 @@ impl CaptureEngine {
     pub fn mark(&mut self) {
         self.save_screen();
         let visible = self.parser.screen().contents();
-        let cur_lines: Vec<String> = visible.lines().map(|l| l.to_string()).collect();
-        self.mark_state = Some((self.history_lines.len(), cur_lines));
+        self.mark_state = Some(Mark {
+            history: self.history_lines.len(),
+            visible: visible.lines().map(|l| l.to_string()).collect(),
+            first: Vec::new(),
+            forgotten: 0,
+        });
     }
 
     pub fn capture_since_mark(&mut self, max_bytes: usize) -> Option<String> {
         self.save_scrolled();
-        let (mark, mark_visible) = self.mark_state.take()?;
-        let mut lines = self.lines_from(mark);
+        let mark = self.mark_state.take()?;
+        let mut lines = mark.first;
+        let mut rest = self.lines_from(mark.history);
+        if mark.forgotten > 0 {
+            let last = rest.split_off(rest.len().saturating_sub(50));
+            let omitted = mark.forgotten + rest.len();
+            lines.push(format!("[... {omitted} lines omitted ...]"));
+            rest = last;
+        }
+        lines.append(&mut rest);
         if self.parser.screen().alternate_screen() {
             // A shell in tmux or screen. Nobody counts the rows that scroll there
             let visible = self.parser.screen().contents();
             let visible: Vec<&str> = visible.lines().collect();
             let overlap = longest_suffix_prefix_overlap(
-                &mark_visible.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                &mark.visible.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                 &visible,
             );
             lines.extend(visible[overlap..].iter().map(|line| line.to_string()));
@@ -1814,6 +1845,26 @@ mod tests {
         eng.process(numbered(1..=100).as_bytes());
         let output = stored(&mut eng);
         assert!(output.ends_with(&expected(&numbered(1..=100))), "{output}");
+    }
+
+    // The history forgets the first lines of such an output while the command still runs.
+    #[test]
+    fn the_start_of_an_output_longer_than_the_history_is_captured() {
+        for earlier in [0, 500, 1100] {
+            let mut eng = engine_with_earlier_output(earlier);
+            for i in 0..300 {
+                eng.process(numbered(i * 10 + 1..=i * 10 + 10).as_bytes());
+            }
+            let first = expected(&numbered(1..=99));
+            let last = expected(&numbered(2951..=3000));
+            let wanted = format!("{first}\n[... 2851 lines omitted ...]\n{last}");
+            assert_eq!(stored(&mut eng), wanted, "{earlier}");
+
+            // Nothing of it is left for the next command
+            eng.mark();
+            eng.process(numbered(1..=5).as_bytes());
+            assert_eq!(stored(&mut eng), expected(&numbered(1..=5)), "{earlier}");
+        }
     }
 
     #[test]
