@@ -348,7 +348,12 @@ impl Drop for Shell {
 fn every_shell_wraps_itself() {
     for name in ["bash", "zsh", "fish", "pwsh"] {
         for program in installed(name) {
-            let (home, mut command) = prepare(&program, "", "");
+            // PowerShell can take an exit code for an error
+            let before = match name {
+                "pwsh" => "$PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'",
+                _ => "",
+            };
+            let (home, mut command) = prepare(&program, before, "");
             command.env_remove("NSH_NO_WRAP").env("SHELL", "/bin/sh");
             let mut shell = Shell::spawn((home, command));
             let wrap = shell.wrap_call();

@@ -15,6 +15,8 @@ if ($IsWindows -eq $false -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WR
     if (-not $env:NSH_WRAP_SESSION_ID) {
         $env:NSH_WRAP_SESSION_ID = "__SESSION_ID__"
     }
+    # The user can make every exit code but 0 an error, which would end this script too early
+    $PSNativeCommandUseErrorActionPreference = $false
     # Wrap this shell, not $SHELL
     & nsh wrap --shell (Get-Process -Id $PID).Path
     # `exit` would end only the profile
