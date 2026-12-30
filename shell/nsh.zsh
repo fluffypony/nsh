@@ -76,7 +76,8 @@ __nsh_accept_line() {
     fi
     typeset -g __nsh_accept_line_active=1
 
-    if __nsh_handle_nl_query_line; then
+    # Only a new command line, not a line of a heredoc or of `vared`
+    if [[ "$CONTEXT" == start ]] && __nsh_handle_nl_query_line; then
         __nsh_accept_line_active=""
         return 0
     fi

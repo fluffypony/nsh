@@ -639,6 +639,18 @@ fn zsh_tells_iterm2_the_exact_folder() {
 }
 
 #[test]
+fn zsh_asks_nothing_for_a_line_of_a_heredoc() {
+    for program in installed("zsh") {
+        let mut shell = Shell::open(&program, "", "");
+        shell.send("cat > ~/text <<END\r? kept\r");
+        shell.line("END");
+        assert_eq!(shell.text("text"), "? kept\n");
+        shell.line("? a question");
+        assert_eq!(shell.called("query"), ["query -- a question"]);
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
