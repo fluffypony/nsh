@@ -51,7 +51,7 @@ function global:prompt {
         $h = Get-History -Count 1 -ErrorAction SilentlyContinue
         if ($h -and $h.Id -ne $global:NshLastHistoryId) {
             $global:NshLastHistoryId = $h.Id
-            nsh daemon-send record --session "$env:NSH_SESSION_ID" --command "$($h.CommandLine)" --cwd "$pwd" --exit-code $ec --started-at "$(Get-Date -Format o)" --tty "$env:NSH_TTY" --pid $PID --shell "pwsh" 2>$null
+            nsh daemon-send record --session "$env:NSH_SESSION_ID" --command "$($h.CommandLine)" --cwd "$pwd" --exit-code $ec --started-at "$([DateTime]::UtcNow.ToString('o'))" --tty "$env:NSH_TTY" --pid $PID --shell "pwsh" 2>$null
         }
     } catch {}
 
