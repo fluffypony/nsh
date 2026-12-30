@@ -23,7 +23,7 @@ pub(super) async fn handle_update_command() -> anyhow::Result<()> {
             let arch = std::env::consts::ARCH;
             let os = std::env::consts::OS;
             eprintln!("nsh: unsupported platform {os}/{arch}. Build from source:");
-            eprintln!("  cargo install --git https://github.com/fluffypony/nsh");
+            eprintln!("  {BUILD_FROM_SOURCE}");
             std::process::exit(1);
         }
     };
@@ -70,7 +70,7 @@ pub(super) async fn handle_update_command() -> anyhow::Result<()> {
     let download_response = client.get(&url).send().await?;
     if download_response.status() == reqwest::StatusCode::NOT_FOUND {
         eprintln!("nsh: no pre-built binary available. Build from source:");
-        eprintln!("  cargo install --git https://github.com/fluffypony/nsh");
+        eprintln!("  {BUILD_FROM_SOURCE}");
         std::process::exit(1);
     }
     let download_response = download_response.error_for_status()?;
@@ -263,6 +263,8 @@ fn sha256_file(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+const BUILD_FROM_SOURCE: &str = "cargo install --locked --git https://github.com/fluffypony/nsh nsh";
+
 pub(super) fn apply_pending_update() -> anyhow::Result<()> {
     let pending_path = crate::config::Config::nsh_dir().join("update_pending");
     if !pending_path.exists() {
@@ -308,6 +310,29 @@ pub(super) fn apply_pending_update() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
     }
+
+    // The archive fits the processor and the system, but perhaps not the C library. A program
+    // that cannot start cannot update itself either. With the real HOME, this start would tell
+    // the daemon to restart too early.
+    let other_home = tempfile::tempdir_in(&core_dir)?;
+    let starts = std::process::Command::new(&tmp_path)
+        .arg("--version")
+        .env("HOME", other_home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !starts {
+        for file in [&pending_path, &staged_path, &tmp_path] {
+            let _ = std::fs::remove_file(file);
+        }
+        anyhow::bail!(
+            "v{version} does not start on this system, so the installed version stays.\n\
+             Build it from source: {BUILD_FROM_SOURCE}"
+        );
+    }
+
     // Windows does not let a program overwrite itself, but it can be renamed.
     #[cfg(windows)]
     let _ = std::fs::rename(&core_path, core_dir.join("nsh-core.old"));
@@ -415,6 +440,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg(unix)]
     #[serial_test::serial]
     fn apply_pending_update_installs_or_says_why_not() {
         let home = tempfile::tempdir().unwrap();
@@ -423,8 +449,8 @@ mod tests {
         std::fs::create_dir_all(&nsh_dir).unwrap();
         let staged = nsh_dir.join("staged");
         let core = nsh_dir.join("bin/nsh-core");
-        let stage = |sha: &str| {
-            std::fs::write(&staged, "new core").unwrap();
+        let stage = |program: &str, sha: &str| {
+            std::fs::write(&staged, program).unwrap();
             let info =
                 serde_json::json!({"version": "9.9.9", "staged_path": staged, "sha256": sha});
             std::fs::write(nsh_dir.join("update_pending"), info.to_string()).unwrap();
@@ -432,16 +458,29 @@ mod tests {
 
         apply_pending_update().unwrap(); // nothing staged
 
-        stage("0000");
+        stage("new core", "0000");
         let err = apply_pending_update().unwrap_err().to_string();
         assert!(err.contains("SHA mismatch"), "{err}");
         assert!(!core.exists() && !staged.exists());
 
-        std::fs::write(&staged, "new core").unwrap();
-        stage(&sha256_file(&staged).unwrap());
+        let stage_with_its_sha = |program: &str| {
+            std::fs::write(&staged, program).unwrap();
+            stage(program, &sha256_file(&staged).unwrap());
+        };
+        let working = "#!/bin/sh\n[ \"$1\" = --version ]\n";
+        stage_with_its_sha(working);
         apply_pending_update().unwrap();
-        assert_eq!(std::fs::read_to_string(&core).unwrap(), "new core");
+        assert_eq!(std::fs::read_to_string(&core).unwrap(), working);
         assert!(!nsh_dir.join("update_pending").exists());
+
+        for broken in ["#!/bin/sh\necho 'GLIBC_9.9 not found' >&2; exit 1\n", "\x7fELF"] {
+            stage_with_its_sha(broken);
+            let err = apply_pending_update().unwrap_err().to_string();
+            assert!(err.contains("does not start on this system"), "{err}");
+            assert_eq!(std::fs::read_to_string(&core).unwrap(), working);
+            let left = std::fs::read_dir(nsh_dir.join("bin")).unwrap().count();
+            assert_eq!((left, staged.exists()), (1, false), "{broken}");
+        }
     }
 
     #[test]
