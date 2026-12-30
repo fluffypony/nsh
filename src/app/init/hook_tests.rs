@@ -654,11 +654,17 @@ trap 'echo "exit $?" >> ~/exit' EXIT"#;
 #[test]
 fn bash_records_on_after_a_reload() {
     for program in installed("bash") {
-        let mut shell = Shell::open(&program, "PROMPT_COMMAND='echo $? >> ~/status'", "");
-        shell.line_with_reload("echo a");
+        let before = "shopt -s failglob; PROMPT_COMMAND='echo $? >> ~/status'";
+        let mut shell = Shell::open(&program, before, "");
+        let hooks = shell.text("hooks");
+        let hooks = hooks.replace("\nunset _nsh_fn", "\nunset _nsh_fn; : > ~/loaded");
+        std::fs::write(shell.path("hooks"), hooks).unwrap();
+        // The hooks keep this line in variables, where bash must not look for files that match it
+        shell.line_with_reload("echo 'a*'");
+        assert!(shell.path("loaded").exists());
         shell.line("false");
         shell.line("true");
-        shell.assert_recorded(&[("echo a", "0"), ("false", "1"), ("true", "0")]);
+        shell.assert_recorded(&[("echo 'a*'", "0"), ("false", "1"), ("true", "0")]);
         assert_eq!(shell.text("status"), "0\n0\n1\n0\n");
         assert_eq!(shell.exit("exit"), Some(0));
         assert_eq!(shell.called("session end").len(), 1);

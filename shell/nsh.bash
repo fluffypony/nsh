@@ -104,21 +104,21 @@ nsh_query_think() { history -s -- "?? $*"; __nsh_read_history; __nsh_clear_pendi
 nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pending_command; __nsh_query_ignore_exit_code "$@" && return 0; __nsh_was_query=1; command nsh query --private -- "$@"; }
 
 # ── State variables (non-clobbering on reload) ──────────
-: ${__nsh_cmd:=""}
-: ${__nsh_cmd_start:=""}
-: ${__nsh_last_recorded_cmd:=""}
-: ${__nsh_last_recorded_start:=""}
+: "${__nsh_cmd:=}"
+: "${__nsh_cmd_start:=}"
+: "${__nsh_last_recorded_cmd:=}"
+: "${__nsh_last_recorded_start:=}"
 # Empty while a command line of the user runs, "-" while the prompt functions run. After that a
 # number, which counts the checks for the next command line.
-: ${__nsh_at_prompt:=""}
-: ${__nsh_histcmd:=""}
-: ${__nsh_history:=""}
-: ${__nsh_history_number:=""}
-: ${__nsh_history_text:=""}
-: ${__nsh_first_command:=""} # of the newest history entry, "?" for a suggestion that has not run
-: ${__nsh_trap_seen:=""}
-: ${__nsh_prefill:=""}
-: ${__nsh_reply_keys:=""}
+: "${__nsh_at_prompt:=}"
+: "${__nsh_histcmd:=}"
+: "${__nsh_history:=}"
+: "${__nsh_history_number:=}"
+: "${__nsh_history_text:=}"
+: "${__nsh_first_command:=}" # of the newest history entry, "?" for a suggestion that has not run
+: "${__nsh_trap_seen:=}"
+: "${__nsh_prefill:=}"
+: "${__nsh_reply_keys:=}"
 
 # Newest history entry: whole, its number, and its text without indentation
 __nsh_read_history() {
