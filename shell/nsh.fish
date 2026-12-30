@@ -1,11 +1,15 @@
 # nsh — Natural Shell integration for fish
 # Source this: nsh init fish | source
 
+# Fish reads config.fish for scripts too. They must not notice nsh, so everything up to the last
+# line is for interactive shells only.
+if status is-interactive
+
 # Auto-wrap once so init and daemon share the same session identity.
 # Only exec'd when the `nsh` shim is actually on PATH — a user who has
 # only nsh-core installed (or a broken/partial install) is left unwrapped
 # and still gets functions + hooks rather than a hung shell.
-if not set -q NSH_PTY_ACTIVE; and not set -q NSH_NO_WRAP; and status is-interactive
+if not set -q NSH_PTY_ACTIVE; and not set -q NSH_NO_WRAP
     # `nsh init fish | source` gives this script the pipe as stdin, so test the
     # other two streams, and hand the wrapper the terminal through stdout.
     if test -t 1; and test -t 2; and command -q nsh
@@ -387,3 +391,5 @@ for _nsh_fn in __nsh_preexec __nsh_postexec __nsh_check_pending
         printf '\x1b[31mnsh: critical: hook function %s not defined after init — shell integration broken\x1b[0m\n' $_nsh_fn >&2
     end
 end
+
+end # interactive shell

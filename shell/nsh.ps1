@@ -1,6 +1,12 @@
 # nsh - Natural Shell integration for PowerShell
 # Invoke with: Invoke-Expression ((nsh init powershell) | Out-String)
 
+# Scripts must not notice nsh. PowerShell loads PSReadLine before the profile only when a person is
+# going to type, so not for `pwsh -Command ...` or `pwsh script.ps1`.
+if (-not (Get-Module PSReadLine) -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+    return
+}
+
 # Auto-wrap once on non-Windows platforms so init and daemon share
 # the same session identity. Native Windows currently has no PTY wrap.
 if (-not $IsWindows -and -not $env:NSH_PTY_ACTIVE -and -not $env:NSH_NO_WRAP) {

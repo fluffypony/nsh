@@ -348,6 +348,37 @@ fn every_shell_wraps_itself() {
 }
 
 #[test]
+fn scripts_do_not_notice_nsh() {
+    for name in ["bash", "zsh", "fish", "pwsh"] {
+        for program in installed(name) {
+            let after = match name {
+                "fish" => "set after yes",
+                "pwsh" => "$after = 'yes'",
+                _ => "after=yes",
+            };
+            let (home, mut command) = prepare(&program, "", after);
+            command.env_remove("NSH_NO_WRAP").stdin(Stdio::null());
+            if name == "zsh" {
+                std::fs::rename(home.path().join(".zshrc"), home.path().join(".zshenv")).unwrap();
+            }
+            if name == "bash" {
+                // Only the first bash reads the file
+                let file = home.path().join(".bashrc");
+                let text = std::fs::read_to_string(&file).unwrap();
+                let guard = "[ -z \"$LOADED\" ] || return 0\nexport LOADED=1\n";
+                std::fs::write(&file, format!("{guard}{text}")).unwrap();
+                command.env("BASH_ENV", file);
+            }
+            let output = command.args(["-c", "echo $after"]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "yes\n", "{name}");
+            assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{name}");
+            let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
+            assert_eq!(calls.matches('\x1e').count(), 1, "{name}: {calls:?}");
+        }
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));

@@ -1,8 +1,12 @@
 # nsh — Natural Shell integration for bash
 # Eval this: eval "$(nsh init bash)"
 
+# Scripts, scp and rsync must not notice nsh, so everything up to the last line is for interactive
+# shells only. A `return` here would also end the .bashrc that evaluates this text.
+if [[ $- == *i* ]]; then
+
 # Auto-wrap once so init and daemon share the same session identity.
-if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" ]] && [[ $- == *i* ]] && [[ -t 0 && -t 1 ]]; then
+if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" ]] && [[ -t 0 && -t 1 ]]; then
     export NSH_WRAP_SESSION_ID="${NSH_WRAP_SESSION_ID:-__SESSION_ID__}"
     # Wrap this shell, not $SHELL. In a login shell $BASH can be the account's shell instead.
     for _nsh_shell in "$BASH" "${SHELL:-}" "$(type -P bash)"; do
@@ -368,3 +372,5 @@ for _nsh_fn in __nsh_prompt_command __nsh_check_pending __nsh_debug_trap; do
     fi
 done
 unset _nsh_fn
+
+fi # interactive shell

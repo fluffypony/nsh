@@ -1,8 +1,12 @@
 # nsh — Natural Shell integration for zsh
 # Eval this: eval "$(nsh init zsh)"
 
+# Scripts must not notice nsh, so everything up to the last line is for interactive shells only.
+# A `return` here would also end the file that evaluates this text.
+if [[ -o interactive ]]; then
+
 # Auto-wrap once so init and daemon share the same session identity.
-if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" && -o interactive && -t 0 && -t 1 ]]; then
+if [[ -z "${NSH_PTY_ACTIVE:-}" && -z "${NSH_NO_WRAP:-}" && -t 0 && -t 1 ]]; then
     export NSH_WRAP_SESSION_ID="${NSH_WRAP_SESSION_ID:-__SESSION_ID__}"
     # Wrap this shell, not $SHELL. A login shell is called "-zsh": there $SHELL is the best guess.
     _nsh_shell="$ZSH_ARGZERO"
@@ -488,3 +492,5 @@ for _nsh_fn in __nsh_preexec __nsh_precmd __nsh_check_pending; do
     fi
 done
 unset _nsh_fn
+
+fi # interactive shell
