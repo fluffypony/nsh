@@ -320,6 +320,7 @@ struct QueryLoopState {
     /// The user has ended the query, so the next reply is the last one.
     last_reply: bool,
     deferred_chat_renders: Vec<String>,
+    answer_saved: bool,
     repeat_guard: RepeatGuard,
     abort_tool_loop: bool,
     empty_replies: u32,
@@ -338,6 +339,7 @@ impl QueryLoopState {
             warned_of_limit: false,
             last_reply: false,
             deferred_chat_renders: Vec::new(),
+            answer_saved: false,
             repeat_guard: RepeatGuard::default(),
             abort_tool_loop: false,
             empty_replies: 0,
@@ -1063,6 +1065,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                     "chat" => {
                         let chat_ctx = public_tool_ctx.with_render_output(false);
                         tools::chat::invoke(input, &chat_ctx)?;
+                        loop_state.answer_saved = true;
                         let response = input["response"].as_str().unwrap_or("").to_string();
                         loop_state.deferred_chat_renders.push(response);
                         push_wrapped_tool_result(
@@ -1717,6 +1720,13 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                 tool_results.log(id, false);
             }
             loop_state.flush_deferred_chat_renders(session)?;
+            if !loop_state.answer_saved {
+                // The next question can refer to what the user saw
+                let text = message_text_content(&response);
+                let answer = if text.trim().is_empty() { result } else { &text };
+                let answer = serde_json::json!({ "response": answer });
+                tools::chat::invoke(&answer, &public_tool_ctx.with_render_output(false))?;
+            }
             if opts.json_output {
                 emit_result(result);
             } else {
@@ -2617,6 +2627,31 @@ mod query_loop_tests {
             assert_eq!(stored[0].response_type, "chat");
             assert_eq!(stored[0].response, text);
         }
+    }
+
+    #[tokio::test]
+    async fn what_the_user_sees_at_the_end_is_remembered() {
+        for (text, stored) in [("22 GB are free.", "22 GB are free."), ("", "Cleaned up.")] {
+            let db = test_db();
+            let done = reply(text, &[("done", r#"{"result":"Cleaned up."}"#)], "tool_calls");
+            let (result, _) = run_script(&db, vec![done]).await;
+            result.unwrap();
+            let exchanges = db.get_conversations("s1", 10).unwrap();
+            let responses: Vec<_> = exchanges.iter().map(|c| c.response.as_str()).collect();
+            assert_eq!(responses, [stored]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_ends_early_is_not_an_answer() {
+        let chunk = json!({"choices": [{"delta": {"content": "But do not delete the disk, becau"}}]});
+        let half = ResponseTemplate::new(200)
+            .set_body_raw(format!("data: {chunk}\n\n"), "text/event-stream");
+        let db = test_db();
+        let (result, requests) = run_script(&db, vec![half, reply("Keep it.", &[], "stop")]).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(db.get_conversations("s1", 10).unwrap()[0].response, "Keep it.");
     }
 
     #[tokio::test]
