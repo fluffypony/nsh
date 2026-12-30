@@ -71,16 +71,14 @@ pub fn main_inner() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
+    #[cfg(not(unix))]
+    if needs_daemon(&cli.command) {
+        anyhow::bail!("nsh does not run natively on Windows yet. Use it inside WSL.");
+    }
+
+    #[cfg(unix)]
     if let Commands::Nshd = &cli.command {
-        #[cfg(unix)]
-        {
-            return crate::global_daemon::run_global_daemon();
-        }
-        #[cfg(not(unix))]
-        {
-            eprintln!("nsh: global daemon is not supported on this platform");
-            return Ok(());
-        }
+        return crate::global_daemon::run_global_daemon();
     }
 
     if let Commands::CliProxy { action } = &cli.command {
@@ -105,6 +103,32 @@ pub fn main_inner() -> anyhow::Result<()> {
         .enable_all()
         .build()?
         .block_on(async_main(cli))
+}
+
+/// The commands of the shell hooks are not in this list, because the shell runs them
+/// at every prompt.
+#[cfg(any(not(unix), test))]
+fn needs_daemon(command: &Commands) -> bool {
+    match command {
+        Commands::Query { .. }
+        | Commands::Chat
+        | Commands::Memory { .. }
+        | Commands::History { .. }
+        | Commands::Cost { .. }
+        | Commands::Export { .. }
+        | Commands::Reset
+        | Commands::Doctor { .. }
+        | Commands::Restart
+        | Commands::CliProxy { .. }
+        | Commands::Nshd => true,
+        Commands::Session { action } => matches!(action, crate::cli::SessionAction::Label { .. }),
+        #[cfg(feature = "remote")]
+        Commands::Remote { action } => matches!(
+            action,
+            crate::cli::RemoteAction::Pair | crate::cli::RemoteAction::Discover
+        ),
+        _ => false,
+    }
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
@@ -184,4 +208,45 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_commands_that_need_the_daemon_are_known() {
+        let needs = |line: &str| {
+            let cli = Cli::try_parse_from(line.split(' ')).unwrap_or_else(|e| panic!("{e}"));
+            needs_daemon(&cli.command)
+        };
+        for line in [
+            "nsh query list files",
+            "nsh chat",
+            "nsh memory stats",
+            "nsh history search cargo",
+            "nsh cost",
+            "nsh export",
+            "nsh reset",
+            "nsh session label work",
+            "nsh doctor",
+            "nsh restart",
+            "nsh cli-proxy status",
+            "nsh nshd",
+            #[cfg(feature = "remote")]
+            "nsh remote pair",
+        ] {
+            assert!(needs(line), "{line}");
+        }
+        for line in [
+            "nsh init powershell",
+            "nsh config path",
+            "nsh status",
+            // The shell hooks run these at every prompt.
+            "nsh heartbeat --session s1",
+            "nsh session end --session s1",
+        ] {
+            assert!(!needs(line), "{line}");
+        }
+    }
 }
