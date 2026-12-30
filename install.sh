@@ -66,26 +66,31 @@ has_prebuilt_target() {
 }
 
 # ── Try pre-built binary first ──────────────────────────
+# Fails when there is no program for this system. Other problems end the installer.
 install_from_release() {
     if ! has_prebuilt_target "$TARGET"; then
         return 1
     fi
 
     info "Checking for pre-built release..."
+    # This link leads to the newest release, whose address ends with the tag. The API of GitHub
+    # answers only 60 requests an hour from one address.
     local LATEST
-    LATEST="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
-        | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')" || return 1
-
-    [[ -z "$LATEST" ]] && return 1
+    LATEST="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" \
+        || error "Could not reach GitHub. Try again later."
+    LATEST="${LATEST##*/}"
+    [[ "$LATEST" == v* ]] || return 1
 
     local URL="https://github.com/$REPO/releases/download/${LATEST}/nsh-${TARGET}.tar.gz"
     info "Downloading nsh $LATEST for $TARGET..."
 
-    local TMP
+    local TMP status
     TMP="$(mktemp -d)"
     trap 'rm -rf "$TMP"' RETURN
 
-    if curl -fsSL "$URL" -o "$TMP/nsh_archive" 2>/dev/null; then
+    status="$(curl -sSL "$URL" -o "$TMP/nsh_archive" -w '%{http_code}')" \
+        || error "Could not download $URL. Try again later."
+    if [[ "$status" == 200 ]]; then
         # Compute SHA256 of downloaded archive
         local actual_sha=""
         if command -v sha256sum &>/dev/null; then
@@ -146,28 +151,28 @@ install_from_release() {
         fi
 
         # Place both binaries when available:
-        #  - Shim: install to cargo bin as 'nsh' only if not already present (it's frozen)
-        #  - Core: always install/update to $NSH_DIR/bin/nsh-core
+        #  - Shim: `nsh` in cargo bin. `nsh update` never replaces it, only this installer does.
+        #    A shell that is open keeps the old one until it ends.
+        #  - Core: $NSH_DIR/bin/nsh-core
         mkdir -p "$INSTALL_DIR"
         local NSH_BIN_DIR="$NSH_DIR/bin"
         mkdir -p "$NSH_BIN_DIR" || error "Could not create $NSH_BIN_DIR"
 
-        # Unix archive: nsh (core), nsh-shim (shim)
-        if [[ -f "$TMP/nsh-shim" ]]; then
-            if [[ ! -f "$INSTALL_DIR/nsh" ]]; then
-                install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
-                ok "Installed shim to $INSTALL_DIR/nsh"
-            else
-                ok "Shim already present at $INSTALL_DIR/nsh (left unchanged)"
-            fi
-        else
-            # Back-compat: only one binary; install it as the shim
-            install -m 755 "$TMP/nsh" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
+        # Unix archive: nsh (core), nsh-shim (shim). A program for another C library cannot start
+        # here. It must not replace one that can.
+        install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core.new" || error "Could not write $NSH_BIN_DIR/nsh-core"
+        if ! "$NSH_BIN_DIR/nsh-core.new" --version &>/dev/null; then
+            rm -f "$NSH_BIN_DIR/nsh-core.new"
+            warn "The pre-built program does not start on this system."
+            return 1
         fi
-        install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core" || error "Could not write $NSH_BIN_DIR/nsh-core"
+        install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
+        ok "Installed shim to $INSTALL_DIR/nsh"
+        mv -f "$NSH_BIN_DIR/nsh-core.new" "$NSH_BIN_DIR/nsh-core" || error "Could not write $NSH_BIN_DIR/nsh-core"
         ok "Installed core to $NSH_BIN_DIR/nsh-core"
         return 0
     fi
+    [[ "$status" == 404 ]] || error "Could not download $URL: GitHub answered $status. Try again later."
     return 1
 }
 
@@ -201,12 +206,12 @@ install_from_source() {
 # Try release binary first, fall back to source
 if ! install_from_release; then
     warn "No pre-built binary available for $TARGET."
-    if [[ -t 0 ]]; then
-        printf "  Build from source? This requires Rust and may take a few minutes. [y/N] "
-        read -r ans
-        if [[ "$ans" != "y" && "$ans" != "Y" ]]; then
-            error "Installation aborted. Pre-built binaries are available for: ${SUPPORTED_PREBUILT_TARGETS[*]}"
-        fi
+    printf "  Build from source? This installs Rust if it is missing and takes a few minutes. [y/N] "
+    # Not from stdin, which is this script in `curl ... | bash`
+    ans=""
+    { read -r ans < /dev/tty; } 2>/dev/null || echo ""
+    if [[ "$ans" != "y" && "$ans" != "Y" ]]; then
+        error "Installation aborted. To build it yourself: cargo install --locked --git https://github.com/$REPO nsh"
     fi
     install_from_source
 fi
