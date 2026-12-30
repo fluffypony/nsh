@@ -64,6 +64,7 @@ impl CaptureEngine {
         max_scrollback_lines: usize,
         alt_screen_mode: crate::config::AltScreenMode,
     ) -> Self {
+        let (rows, cols) = usable_size(rows, cols);
         Self {
             parser: vt100::Parser::new(rows, cols, max_scrollback_lines),
             in_alternate_screen: false,
@@ -298,9 +299,45 @@ impl CaptureEngine {
     }
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
+        let (rows, cols) = usable_size(rows, cols);
+        let alternate = self.parser.screen().alternate_screen();
+        self.parser.process(b"\x1b[?47h");
+        self.erase_cut_characters(cols);
+        self.parser.process(b"\x1b[?47l");
+        self.erase_cut_characters(cols);
         self.parser.screen_mut().set_size(rows, cols);
+        if alternate {
+            self.parser.process(b"\x1b[?47h");
+        }
         self.prev_visible.clear();
     }
+
+    /// Erases the wide characters that a narrower screen would cut in half: vt100 panics
+    /// when something is printed over such a half.
+    fn erase_cut_characters(&mut self, cols: u16) {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        let mut erase = String::new();
+        for cut in 0..screen.size().0 {
+            if screen.cell(cut, cols - 1).is_some_and(|c| c.is_wide()) {
+                erase += &format!("\x1b[{}d\x1b[{cols}G\x1b[X", cut + 1);
+            }
+        }
+        if !erase.is_empty() {
+            erase += &format!("\x1b[{}d\x1b[{}G", row + 1, col + 1);
+            self.parser.process(erase.as_bytes());
+        }
+    }
+}
+
+/// A terminal that nobody gave a size reports zero, and vt100 panics on a screen of less
+/// than two rows or columns.
+fn usable_size(rows: u16, cols: u16) -> (u16, u16) {
+    let usable = |size: u16, default| match size {
+        0 => default,
+        _ => size.clamp(2, 1000),
+    };
+    (usable(rows, 24), usable(cols, 80))
 }
 
 fn detect_scrolled_lines(prev: &[String], cur: &[String]) -> Vec<String> {
@@ -2679,6 +2716,37 @@ mod tests {
         eng.process(b"after resize\r\n");
         let output = eng.get_lines(100);
         assert!(output.contains("after resize"));
+    }
+
+    // The parser panics on a screen of less than two rows or columns, and a panic in the
+    // pump ends the session. A terminal that nobody gave a size reports 0x0.
+    #[test]
+    fn tiny_and_missing_terminal_sizes_do_not_panic() {
+        for (rows, cols) in [(0, 0), (0, 80), (24, 0), (1, 80), (24, 1), (1, 1)] {
+            let mut eng = CaptureEngine::new(rows, cols, 0, 2, 100, "vt100".into(), "drop".into());
+            eng.process("wide \u{6f22} text that wraps\r\nsecond line\r\n".as_bytes());
+            eng.set_size(24, 80);
+            eng.set_size(rows, cols);
+            eng.process("wide \u{6f22} text that wraps\r\nlast line\r\n".as_bytes());
+            eng.set_size(24, 80);
+            eng.process(b"after\r\n");
+            assert!(eng.get_lines(100).contains("after"), "{rows}x{cols}");
+        }
+    }
+
+    // A narrower window can cut a wide character in half. The parser panicked as soon as
+    // a program printed over the half that was left.
+    #[test]
+    fn a_wide_character_cut_by_a_resize_does_not_panic() {
+        for screen in ["", "\x1b[?1049h", "\x1b[?47h", "\x1b[?47h\x1b[2;30r\x1b[?6h"] {
+            let mut eng = CaptureEngine::new(10, 40, 0, 2, 100, "vt100".into(), "drop".into());
+            let text = format!("{}\u{6f22}\r", "x".repeat(28));
+            eng.process(format!("{text}\n{screen}{text}").as_bytes());
+            eng.set_size(10, 29);
+            eng.process(format!("{}\r\n", "a".repeat(60)).as_bytes());
+            eng.process(format!("\x1b[?47l\x1b[1;1H{}\r\nafter\r\n", "b".repeat(60)).as_bytes());
+            assert!(eng.get_lines(100).contains("after"), "{screen:?}");
+        }
     }
 
     #[test]
