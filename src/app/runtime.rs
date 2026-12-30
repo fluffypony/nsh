@@ -284,8 +284,12 @@ pub(super) fn apply_pending_update() -> anyhow::Result<()> {
     let expected_sha = info["sha256"].as_str().unwrap_or("");
 
     let staged_path = std::path::PathBuf::from(staged_path_str);
-    if !staged_path.exists() {
+    // The installer can have put this version or a newer one here since the download.
+    let is_newer = crate::util::compare_versions(version, env!("CARGO_PKG_VERSION"))
+        == std::cmp::Ordering::Greater;
+    if !is_newer || !staged_path.exists() {
         let _ = std::fs::remove_file(&pending_path);
+        let _ = std::fs::remove_file(&staged_path);
         return Ok(());
     }
 
@@ -449,12 +453,12 @@ mod tests {
         std::fs::create_dir_all(&nsh_dir).unwrap();
         let staged = nsh_dir.join("staged");
         let core = nsh_dir.join("bin/nsh-core");
-        let stage = |program: &str, sha: &str| {
+        let stage_version = |version: &str, program: &str, sha: &str| {
             std::fs::write(&staged, program).unwrap();
-            let info =
-                serde_json::json!({"version": "9.9.9", "staged_path": staged, "sha256": sha});
+            let info = serde_json::json!({"version": version, "staged_path": staged, "sha256": sha});
             std::fs::write(nsh_dir.join("update_pending"), info.to_string()).unwrap();
         };
+        let stage = |program: &str, sha: &str| stage_version("9.9.9", program, sha);
 
         apply_pending_update().unwrap(); // nothing staged
 
@@ -480,6 +484,14 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&core).unwrap(), working);
             let left = std::fs::read_dir(nsh_dir.join("bin")).unwrap().count();
             assert_eq!((left, staged.exists()), (1, false), "{broken}");
+        }
+
+        for version in ["0.0.9", env!("CARGO_PKG_VERSION")] {
+            std::fs::write(&staged, "#!/bin/sh\n").unwrap();
+            stage_version(version, "#!/bin/sh\n", &sha256_file(&staged).unwrap());
+            apply_pending_update().unwrap();
+            assert_eq!(std::fs::read_to_string(&core).unwrap(), working, "{version}");
+            assert!(!nsh_dir.join("update_pending").exists() && !staged.exists());
         }
     }
 
