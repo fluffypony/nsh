@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
 use crate::config::{Config, SensitiveFileAccess};
-use crate::tools::ToolDefinition;
+use crate::tools::{ToolDefinition, ToolInvocationContext};
 
 // ── JSON-RPC Types ─────────────────────────────────────────────────
 
@@ -130,30 +130,12 @@ fn execute_search_history(
     db: &crate::db::Db,
     config: &Config,
 ) -> Result<String, String> {
-    let query = input["query"].as_str().unwrap_or("");
-    let limit = input["limit"].as_u64().unwrap_or(20) as usize;
-    let results = db.search_history(query, limit).map_err(|e| e.to_string())?;
-    if results.is_empty() {
-        return Ok("No matching commands found.".to_string());
-    }
-    let redact_config = &config.redaction;
-    let mut out = String::new();
-    for cmd in &results {
-        // Redact secrets from command and output before exposing via MCP
-        let redacted_cmd = crate::redact::redact_secrets(&cmd.command, redact_config);
-        let redacted_cwd = cmd
-            .cwd
-            .as_deref()
-            .map(|c| crate::redact::redact_secrets(c, redact_config));
-        out.push_str(&format!(
-            "[{}] {} (exit: {})\n  cwd: {}\n",
-            cmd.started_at,
-            redacted_cmd,
-            cmd.exit_code.unwrap_or(0),
-            redacted_cwd.as_deref().unwrap_or("?"),
-        ));
-    }
-    Ok(out)
+    let session_id = std::env::var("NSH_SESSION_ID").unwrap_or_else(|_| "default".into());
+    let ctx = ToolInvocationContext::query("", db, &session_id, false, config, false);
+    let result = crate::tools::search_history::invoke(input, &ctx).map_err(|e| e.to_string())?;
+    Ok(result
+        .into_outcome_or_failure("search_history")
+        .into_content())
 }
 
 fn execute_search_memory(input: &serde_json::Value, db: &crate::db::Db) -> Result<String, String> {
@@ -355,6 +337,58 @@ fn write_response(w: &mut impl Write, resp: &JsonRpcResponse) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn test_db() -> crate::db::Db {
+        crate::db::Db::open_in_memory().expect("in-memory db")
+    }
+
+    /// Calls a tool and returns the text and the error flag of its result.
+    fn call(name: &str, arguments: Value, config: &Config, db: &crate::db::Db) -> (String, bool) {
+        let result = execute_tool(name, &arguments, config, db);
+        let text = result["content"][0]["text"].as_str().unwrap().to_string();
+        (text, result["isError"] == true)
+    }
+
+    #[test]
+    fn search_history_applies_its_filters() {
+        let db = test_db();
+        for (command, exit_code) in [
+            ("make lint", Some(0)),
+            ("make test", Some(2)),
+            ("make watch", None),
+        ] {
+            db.insert_command(
+                "s1",
+                command,
+                "/project",
+                exit_code,
+                "2025-06-01T00:00:00Z",
+                None,
+                None,
+                "",
+                "",
+                0,
+            )
+            .unwrap();
+        }
+        let search =
+            |arguments: Value| call("search_history", arguments, &Config::default(), &db).0;
+
+        for filter in [
+            json!({"failed_only": true}),
+            json!({"query": "make", "exit_code": 2}),
+        ] {
+            let text = search(filter);
+            assert!(text.contains("make") && text.contains("test"), "{text}");
+            assert!(!text.contains("lint"), "{text}");
+        }
+        let text = search(json!({"regex": "wat.h"}));
+        assert!(
+            text.contains("make watch") && !text.contains("exit"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_tool_call_from_another_program_is_in_the_audit_log() {
