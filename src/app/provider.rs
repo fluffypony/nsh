@@ -32,11 +32,13 @@ pub(super) async fn handle_provider_command(action: ProviderAction) -> anyhow::R
                     }
                 }
                 Ok(response) => {
-                    eprintln!("Ollama API error: {}", response.status());
+                    anyhow::bail!("Ollama API error: {}", response.status());
                 }
                 Err(_) => {
-                    eprintln!("Could not connect to Ollama at {url}");
-                    eprintln!("Is Ollama running? Start it with: ollama serve");
+                    anyhow::bail!(
+                        "Could not connect to Ollama at {url}\n\
+                         Is Ollama running? Start it with: ollama serve"
+                    );
                 }
             }
         }

@@ -26,12 +26,13 @@ pub(super) fn handle_config_command(action: Option<ConfigAction>) -> anyhow::Res
             std::fs::create_dir_all(dir)?;
             // EDITOR can hold arguments, such as `code --wait`.
             #[cfg(unix)]
-            std::process::Command::new("sh")
+            let status = std::process::Command::new("sh")
                 .args(["-c", &format!("{editor} \"$@\""), &editor])
                 .arg(&path)
                 .status()?;
             #[cfg(not(unix))]
-            std::process::Command::new(&editor).arg(&path).status()?;
+            let status = std::process::Command::new(&editor).arg(&path).status()?;
+            anyhow::ensure!(status.success(), "{editor} ended with {status}");
         }
     }
     Ok(())
@@ -110,6 +111,17 @@ Authorization = "Bearer FAKE-TOKEN-abcdef"
         assert!(shown.contains(r#"default = "openrouter""#));
         assert!(shown.contains(r#"command = "npx""#));
         assert!(shown.contains("sk-o...7890"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn config_edit_fails_when_the_editor_does() {
+        let _home = crate::test_support::temp_home();
+        for (editor, works) in [("true", true), ("false", false), ("no-such-editor", false)] {
+            let _editor = crate::test_support::EnvVarGuard::set("EDITOR", editor);
+            assert_eq!(handle_config_command(Some(ConfigAction::Edit)).is_ok(), works, "{editor}");
+        }
     }
 
     #[test]
