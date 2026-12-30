@@ -1073,6 +1073,7 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
         compiled.collect::<Result<_, _>>().unwrap()
     });
     let defaults = DEFAULTS.iter().filter(|_| !config.disable_builtin).cloned();
+    // The config accepts only valid patterns
     let custom = config.patterns.iter().filter_map(|text| regex::Regex::new(text).ok());
     for pattern in defaults.chain(custom) {
         result = pattern

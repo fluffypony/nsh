@@ -965,9 +965,34 @@ impl Default for DisplayConfig {
 #[serde(default)]
 pub struct RedactionConfig {
     pub enabled: bool,
+    #[serde(deserialize_with = "valid_patterns")]
     pub patterns: Vec<String>,
     pub replacement: String,
     pub disable_builtin: bool,
+}
+
+/// A pattern with a mistake would hide nothing.
+fn valid_patterns<'de, D: serde::Deserializer<'de>>(patterns: D) -> Result<Vec<String>, D::Error> {
+    // A type of its own, so that an error names the line of the pattern and not of the list
+    #[derive(Deserialize)]
+    struct Pattern(#[serde(deserialize_with = "valid_pattern")] String);
+
+    fn valid_pattern<'de, D: serde::Deserializer<'de>>(pattern: D) -> Result<String, D::Error> {
+        let pattern = String::deserialize(pattern)?;
+        regex::Regex::new(&pattern).map_err(|error| {
+            // Only the last line does not quote the pattern, which can be the secret itself
+            let error = error.to_string();
+            let reason = error.lines().last().unwrap_or_default();
+            let reason = reason.trim_start_matches("error: ");
+            serde::de::Error::custom(format!(
+                "redaction.patterns: not a valid regular expression: {reason}"
+            ))
+        })?;
+        Ok(pattern)
+    }
+
+    let patterns = Vec::<Pattern>::deserialize(patterns)?;
+    Ok(patterns.into_iter().map(|pattern| pattern.0).collect())
 }
 
 impl Default for RedactionConfig {
@@ -3013,7 +3038,11 @@ mode = "autorun"
         let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
         let path = home.path().join(".nsh/config.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        for mistake in ["[context]\nhistory_limit = \"abc\"\n", "[context]\nhistory_limit = \n"] {
+        for mistake in [
+            "[context]\nhistory_limit = \"abc\"\n",
+            "[context]\nhistory_limit = \n",
+            "[redaction]\npatterns = [\"(\"]\n",
+        ] {
             std::fs::write(&path, mistake).unwrap();
             let error = Config::load().unwrap_err().to_string();
             assert!(error.contains(".nsh/config.toml"), "{error}");
@@ -3042,6 +3071,15 @@ mode = "autorun"
         assert!(error.starts_with("line 2: "), "{error}");
         let error = explain(&format!("[provider]\n\nopenrouter = \"{key}\"\n"));
         assert!(error.starts_with("line 3: invalid type: string"), "{error}");
+        // A pattern can be the secret itself
+        for (pattern, reason) in [
+            ("FAKE(", "unclosed group"),
+            ("FAKE\\w{9999}", "Compiled regex exceeds size limit of 10485760 bytes."),
+        ] {
+            let error = explain(&format!("[redaction]\npatterns = [\n'ACME-\\d+',\n'{pattern}',\n]\n"));
+            let expected = "line 4: redaction.patterns: not a valid regular expression: ";
+            assert_eq!(error, format!("{expected}{reason}"));
+        }
         let error = parse_config_document(&format!("api_key = {key}\n")).unwrap_err();
         assert!(!format!("{error:#} {error:?}").contains("FAKE"), "{error:?}");
         assert!(format!("{error:#}").contains("config.toml: line 1: "), "{error:#}");
