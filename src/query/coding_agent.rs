@@ -710,7 +710,8 @@ async fn execute_bash(
         );
     }
 
-    if !is_dev_command_allowed(command) {
+    let plain = crate::security::plain_dollar_quotes(command);
+    if !is_dev_command_allowed(command) || !is_dev_command_allowed(&plain) {
         anyhow::bail!("command not allowed by coding-agent dev policy");
     }
 

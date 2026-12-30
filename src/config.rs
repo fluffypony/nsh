@@ -3220,6 +3220,8 @@ command = "gamma-cmd"
             "find . -delete",
             "find . -execdir id +",
             "find . -fprintf notes.txt x",
+            "sort --files0-from=names",
+            "diff -rN . /tmp",
             "grep -rn KEY /home/me",
             "grep --recursive KEY",
             "hostname evil",
@@ -3275,6 +3277,11 @@ command = "gamma-cmd"
             "launchctl list | grep com.example",
             "command -v brew && brew --version",
             "ffmpeg --version",
+            "echo $JAVA_HOME $LANG",
+            "cat *.txt && wc -l src/*.rs",
+            "ls \"$HOME/x\" \"$PWD\"",
+            "grep 'a*$' b",
+            "find . -name '*.rs'",
         ] {
             assert!(tools.is_shell_line_allowed(line), "{line}");
         }
@@ -3302,6 +3309,17 @@ command = "gamma-cmd"
             "git diff \"--output=a\"",
             "echo 'a",
             "npx evil --version",
+            // The shell adds words that change what the program does
+            "find .$IFS-delete",
+            "echo -delete; find . $_",
+            "echo -delete; find . \"$_\"",
+            "sort $x",
+            "cat $PWD/a",
+            "uniq *.txt",
+            "find *",
+            "echo $'\\'' ; rm a #'",
+            "find . $\"-delete\"",
+            "jq -n 'import \"a\" as $a; $a'",
         ] {
             assert!(!tools.is_shell_line_allowed(line), "{line}");
         }

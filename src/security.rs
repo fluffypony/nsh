@@ -155,6 +155,45 @@ pub(crate) fn blank_ignored_quotes(cmd: &str) -> String {
     blanked.into_owned() + &blank(text)
 }
 
+/// `cmd` with each `$'...'` and `$"..."` as ordinary quoted text. A reader that does not know these
+/// forms sees no end in `$'\''` and no `rm` in `$'\162m'`.
+pub(crate) fn plain_dollar_quotes(cmd: &str) -> String {
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?s)'[^']*'|\$?("(?:\\.|[^"\\])*")|\$'((?:\\.|[^'\\])*)'|\\."#,
+        )
+        .unwrap()
+    });
+    static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?s)\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|(.))",
+        )
+        .unwrap()
+    });
+    let plain = |code: &regex::Captures| {
+        let number = |(group, base)| u32::from_str_radix(code.get(group)?.as_str(), base).ok();
+        match [(1, 8), (2, 16), (3, 16), (4, 16)].into_iter().find_map(number) {
+            Some(number) => char::from_u32(number).unwrap_or(' ').to_string(),
+            None if "abeEfnrtv".contains(&code[5]) => " ".into(),
+            None => code[5].to_string(),
+        }
+    };
+    TOKEN
+        .replace_all(cmd, |token: &regex::Captures| {
+            match (token.get(1), token.get(2)) {
+                (Some(quoted), _) => quoted.as_str().to_string(),
+                (_, Some(text)) => {
+                    let text = CODE.replace_all(text.as_str(), plain);
+                    // The shell ends the text at a NUL
+                    let text = text.split('\0').next().unwrap_or_default();
+                    format!("'{}'", text.replace('\'', r"'\''"))
+                }
+                _ => token[0].to_string(),
+            }
+        })
+        .into_owned()
+}
+
 /// The commands inside `$(...)`, backticks, `<(...)` and `>(...)`. The shell runs
 /// them before the command around them, also within double quotes.
 fn substituted_commands(cmd: &str) -> Vec<String> {
@@ -285,10 +324,82 @@ pub(crate) fn started_commands<'a>(argv: &'a [&'a str]) -> Vec<&'a [&'a str]> {
     found
 }
 
+/// True when a path in `command` leads into a folder that is closed to the model. A link can have
+/// any name, for example in a project that was cloned.
+fn leads_to_sensitive_dir(command: &str) -> bool {
+    let (Some(home), Ok(mut folder)) = (dirs::home_dir(), std::env::current_dir()) else {
+        return false;
+    };
+    let closed: Vec<PathBuf> = sensitive_dirs_read(&home)
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    let skills = home.join(".nsh/skills").canonicalize().ok();
+    let is_closed = |path: &std::path::Path| {
+        path.canonicalize().is_ok_and(|real| {
+            closed.iter().any(|dir| real.starts_with(dir))
+                && !skills.as_ref().is_some_and(|skills| real.starts_with(skills))
+        })
+    };
+    let path_in = |folder: &std::path::Path, name: &str| {
+        ["~/", "$HOME/", "${HOME}/"]
+            .iter()
+            .find_map(|start| name.strip_prefix(start))
+            .map_or_else(|| folder.join(name), |below_home| home.join(below_home))
+    };
+    // As in the shell, a wildcard does not stand for a hidden name
+    let hidden_apart = glob::MatchOptions {
+        require_literal_leading_dot: true,
+        ..Default::default()
+    };
+    let pipelines = split_on_shell_operators(command);
+    for part in pipelines.iter().flat_map(|line| split_on_pipes(line)) {
+        let part = part.trim_start_matches(['(', '{', ' ']);
+        let words = shell_words::split(part)
+            .unwrap_or_else(|_| part.split_whitespace().map(String::from).collect());
+        for word in &words {
+            // The path can follow an option or a redirection: `--file=a`, `-fa`, `2>a`
+            let after_flag = word.strip_prefix('-').and_then(|rest| rest.get(1..));
+            let after_operator = word.trim_start_matches(|c: char| "<>&0123456789".contains(c));
+            let after_equals = word.split_once('=').map_or("", |(_, value)| value);
+            for name in [word, after_flag.unwrap_or(""), after_operator, after_equals] {
+                if name.is_empty() {
+                    continue;
+                }
+                let path = path_in(&folder, name);
+                let leads = if name.contains(['*', '?', '[']) {
+                    // The shell has no `**`
+                    let pattern = path.to_string_lossy().replace("**", "*");
+                    let names = glob::glob_with(&pattern, hidden_apart);
+                    // Too many files for a look at each of them count as well
+                    let mut names = names.into_iter().flatten().flatten().enumerate();
+                    names
+                        .any(|(i, found)| i >= 10_000 || is_closed(&found))
+                } else {
+                    // A file that the command makes does not exist yet
+                    is_closed(&path) || name.contains('/') && path.parent().is_some_and(is_closed)
+                };
+                if leads {
+                    return true;
+                }
+            }
+        }
+        if words.first().is_some_and(|word| word == "cd") {
+            let target = words[1..].iter().find(|word| !word.starts_with('-'));
+            folder = path_in(&folder, target.map_or("~/", |name| name));
+        }
+    }
+    false
+}
+
 /// True when a word of `command` names a folder that is closed to the model
 /// (`.ssh`, `.aws`, ...), whether it is written with `~`, `$HOME`, as a relative
-/// path or with a wildcard such as `.s*`.
+/// path or with a wildcard such as `.s*`, or when a path in it leads there.
 pub fn mentions_sensitive_dir(command: &str) -> bool {
+    names_sensitive_dir(command) || leads_to_sensitive_dir(command)
+}
+
+fn names_sensitive_dir(command: &str) -> bool {
     let words = shell_words::split(command)
         .unwrap_or_else(|_| command.split_whitespace().map(String::from).collect());
     words.iter().any(|word| {
@@ -307,9 +418,15 @@ pub fn mentions_sensitive_dir(command: &str) -> bool {
     })
 }
 
+/// What the shell puts into a word: the value of a variable, and the file names for a wildcard.
+/// Either can add an option, such as `$IFS-delete`, `$_` or a file with the name `-delete`.
+const VALUE: char = '\u{1}';
+const NAMES: char = '\u{2}';
+
 /// Splits a shell line into its commands, if all it does is run them one after the
 /// other or in a pipe. `None` for anything more: substitution, background jobs,
-/// groups, or a redirection that is not to /dev/null.
+/// groups, or a redirection that is not to /dev/null. The words show with `VALUE` and `NAMES`
+/// where the shell changes them.
 pub(crate) fn plain_commands(line: &str) -> Option<Vec<Vec<String>>> {
     static DISCARDED_OUTPUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:[012&]?>\s*/dev/null|2>&1)(\s|[;|&]|$)").unwrap()
@@ -321,24 +438,43 @@ pub(crate) fn plain_commands(line: &str) -> Option<Vec<Vec<String>>> {
 
     let (mut in_single_quote, mut in_double_quote) = (false, false);
     let mut chars = line.chars().peekable();
+    let mut marked = String::with_capacity(line.len());
     while let Some(c) = chars.next() {
+        marked.push(c);
         match c {
             '\'' if !in_double_quote => in_single_quote = !in_single_quote,
             _ if in_single_quote => {}
-            '\\' => {
-                chars.next();
-            }
+            '\\' => marked.extend(chars.next()),
             '"' => in_double_quote = !in_double_quote,
             '`' => return None,
             '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
+            '$' if !in_double_quote && matches!(chars.peek(), Some('\'' | '"')) => return None,
+            '$' => {
+                let mut name = String::new();
+                while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                    name.push(c);
+                }
+                if name.is_empty() {
+                    name.extend(chars.next_if(|c| "?$#!@*-".contains(*c)));
+                }
+                match name.as_str() {
+                    "" | "HOME" | "LOGNAME" | "PATH" | "SHELL" | "TMPDIR" | "USER" | "?" | "$" => {}
+                    // The name of a folder can have spaces, and then becomes several words
+                    "PWD" | "OLDPWD" if in_double_quote => {}
+                    _ => marked.push(VALUE),
+                }
+                marked.push_str(&name);
+            }
             _ if in_double_quote => {}
             '<' | '>' | '(' | ')' | '{' | '}' => return None,
             '&' if chars.next() != Some('&') => return None,
+            '&' => marked.push('&'),
+            '*' | '?' | '[' => marked.push(NAMES),
             _ => {}
         }
     }
 
-    split_on_shell_operators(&line)
+    split_on_shell_operators(&marked)
         .iter()
         .flat_map(|pipeline| split_on_pipes(pipeline))
         .map(|command| shell_words::split(&command).ok())
@@ -346,7 +482,7 @@ pub(crate) fn plain_commands(line: &str) -> Option<Vec<Vec<String>>> {
 }
 
 /// True when an argument makes an otherwise read-only program write a file, change
-/// something or start another program.
+/// something, start another program or show files that the command does not name.
 pub(crate) fn has_side_effects(argv: &[&str]) -> bool {
     let Some((program, args)) = argv.split_first() else {
         return false;
@@ -362,12 +498,21 @@ pub(crate) fn has_side_effects(argv: &[&str]) -> bool {
         args.iter()
             .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains(flag))
     };
+    let changes = |mark: char| args.iter().any(|arg| arg.contains(mark));
+    if changes(VALUE) && *program != "echo" {
+        return true;
+    }
     match *program {
+        "date" | "find" | "git" | "hostname" | "pip" | "pip3" | "sort" | "uniq"
+            if changes(NAMES) =>
+        {
+            true
+        }
         "env" => !args.is_empty(),
         "hostname" => args.iter().any(|arg| !arg.starts_with('-')),
         "date" => short('s') || long(&["--set"]),
         "file" => short('C') || long(&["--compile"]),
-        "sort" => short('o') || long(&["--output", "--compress-program"]),
+        "sort" => short('o') || long(&["--output", "--compress-program", "--files0-from"]),
         // The second file name is the output. `-` is one, and so is all that follows `--`
         "uniq" => {
             let options_end = args.iter().position(|arg| *arg == "--");
@@ -377,6 +522,10 @@ pub(crate) fn has_side_effects(argv: &[&str]) -> bool {
         }
         // A search through whole folders can reach the ones closed to the model
         "grep" => short('r') || short('R') || short('d') || long(&["--recursive", "--directories"]),
+        "diff" => short('r') || long(&["--recursive"]),
+        "jq" => args
+            .iter()
+            .any(|arg| arg.contains("import") || arg.contains("include")),
         "find" => args.iter().any(|arg| {
             arg.starts_with("-exec")
                 || arg.starts_with("-ok")
@@ -965,7 +1114,13 @@ pub fn assess_command(cmd: &str) -> (RiskLevel, Option<&'static str>) {
         let (risk, reason) = assess_command(&without_quotes);
         update(risk, reason);
     }
-    // Both ways here too: `sh` can be dash, which takes `&>` for `&` and `>`
+    // Both ways here too, because dash does not know `$'...'`
+    let plain = plain_dollar_quotes(cmd);
+    if plain != cmd {
+        let (risk, reason) = assess_command(&plain);
+        update(risk, reason);
+    }
+    // And here: `sh` can be dash, which takes `&>` for `&` and `>`
     if cmd.contains("&>") {
         let (risk, reason) = assess_command(&cmd.replace("&>", "& >"));
         update(risk, reason);
@@ -2459,6 +2614,70 @@ mod tests {
             "wc -l src/*.rs",
         ] {
             assert!(!mentions_sensitive_dir(cmd), "{cmd}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_link_into_a_closed_folder_does_not_hide_it() {
+        let (home, _guard) = crate::test_support::temp_home();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/config"), "Host x").unwrap();
+        std::fs::write(project.join("sub/notes"), "x").unwrap();
+        std::os::unix::fs::symlink("../../.ssh/config", project.join("sub/data")).unwrap();
+        std::os::unix::fs::symlink("../.ssh", project.join("docs")).unwrap();
+        let project = project.display();
+        for cmd in [
+            "cat {p}/sub/data",
+            "cat {p}/docs/config",
+            "cd {p}/sub && cat data",
+            "cd {p}; cd sub; head -5 <data",
+            "cd {p}/sub && ls -la|cat - data",
+            "cat {p}/sub/*",
+            "cat {p}/*/da?a",
+            "grep x --file={p}/sub/data",
+            "grep -f{p}/sub/data x",
+            "cat ~/project/sub/data",
+            "cat \"$HOME/project/sub/data\"",
+            "echo x >>{p}/docs/authorized_keys2 && ls {p}/docs/",
+            "(cd {p}/sub; cat data)",
+            "for f in {p}/sub/*; do cat $f; done",
+            "cd -- {p}/sub && cat data",
+            "cp x {p}/docs/new",
+        ] {
+            let cmd = cmd.replace("{p}", &project.to_string());
+            assert!(mentions_sensitive_dir(&cmd), "{cmd}");
+        }
+        for cmd in [
+            "cat {p}/sub/notes",
+            "cd {p}/sub && cat n*",
+            "ls {p}/sub | ; ;",
+            "cp x {p}/sub/new",
+            "ls ~/*",
+        ] {
+            let cmd = cmd.replace("{p}", &project.to_string());
+            assert!(!mentions_sensitive_dir(&cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn dollar_quotes_do_not_hide_a_command() {
+        for (cmd, expected) in [
+            ("echo $'\\'' ; rm -rf ~ #'", RiskLevel::Dangerous),
+            ("echo $'a\\'; rm -rf ~; echo '", RiskLevel::Dangerous),
+            ("$'\\x72m' -rf ~", RiskLevel::Dangerous),
+            ("$'\\162\\u006d\\0x' -rf ~", RiskLevel::Dangerous),
+            ("$\"rm\" -rf ~", RiskLevel::Dangerous),
+            ("echo $'\\47; rm -rf ~; echo \\47'", RiskLevel::Safe),
+            ("while IFS= read -r -d $'\\0' f; do echo; done", RiskLevel::Safe),
+            ("IFS=$'\\n' read -r line", RiskLevel::Safe),
+            ("grep $'\\t' notes.txt", RiskLevel::Safe),
+            ("echo \"costs $'5\" ; ls", RiskLevel::Safe),
+        ] {
+            assert_eq!(assess_command(cmd).0, expected, "{cmd}");
         }
     }
 
