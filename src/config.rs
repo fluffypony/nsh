@@ -541,29 +541,46 @@ impl ProviderAuth {
             }
             return Ok(Zeroizing::new(key));
         }
-        let env_var = match provider_name {
-            "openrouter" => "OPENROUTER_API_KEY",
-            "requesty" => "REQUESTY_API_KEY",
-            "martllm" => "MARTLLM_API_KEY",
-            "opper" => "OPPER_API_KEY",
-            "anthropic" => "ANTHROPIC_API_KEY",
-            "openai" => "OPENAI_API_KEY",
-            "gemini" => "GEMINI_API_KEY",
-            "qwen" => "QWEN_API_KEY",
-            "z_ai" => "XAI_API_KEY",
-            "minimax" => "MINIMAX_API_KEY",
-            "kimi" => "MOONSHOT_API_KEY",
-            "deepseek" => "DEEPSEEK_API_KEY",
-            _ => "",
-        };
-        if !env_var.is_empty()
-            && let Ok(key) = std::env::var(env_var)
-            && !key.is_empty()
-        {
+        if let Some(key) = env_api_key(provider_name) {
             return Ok(Zeroizing::new(key));
         }
+        let env_var = api_key_env_var(provider_name);
         anyhow::bail!("No API key for {provider_name} (tried config, api_key_cmd, ${env_var})")
     }
+
+    /// Whether a key is configured. Does not run `api_key_cmd`, which can be slow
+    /// or ask the user to unlock something.
+    fn has_api_key(&self, provider_name: &str) -> bool {
+        self.api_key.as_deref().is_some_and(|key| !key.is_empty())
+            || self.api_key_cmd.is_some()
+            || env_api_key(provider_name).is_some()
+    }
+}
+
+fn api_key_env_var(provider_name: &str) -> &'static str {
+    match provider_name {
+        "openrouter" => "OPENROUTER_API_KEY",
+        "requesty" => "REQUESTY_API_KEY",
+        "martllm" => "MARTLLM_API_KEY",
+        "opper" => "OPPER_API_KEY",
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        "qwen" => "QWEN_API_KEY",
+        "z_ai" => "XAI_API_KEY",
+        "minimax" => "MINIMAX_API_KEY",
+        "kimi" => "MOONSHOT_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        _ => "",
+    }
+}
+
+fn env_api_key(provider_name: &str) -> Option<String> {
+    let env_var = api_key_env_var(provider_name);
+    if env_var.is_empty() {
+        return None;
+    }
+    std::env::var(env_var).ok().filter(|key| !key.is_empty())
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1611,8 +1628,7 @@ fn append_provider_section(x: &mut String, config: &Config) {
     for (name, auth) in config.provider.auths() {
         let has_key = auth
             .as_ref()
-            .and_then(|provider_auth| provider_auth.resolve_api_key(name).ok())
-            .is_some();
+            .is_some_and(|provider_auth| provider_auth.has_api_key(name));
         x.push_str(&format!(
             "      <provider name=\"{name}\" has_api_key=\"{has_key}\" />\n"
         ));
@@ -2442,6 +2458,25 @@ base_url = "https://custom.api.example.com"
 
     #[test]
     fn test_display_config_default() {
+    #[test]
+    fn describing_the_config_does_not_run_key_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let mut config = Config::default();
+        config.provider.anthropic = Some(ProviderAuth {
+            api_key: None,
+            api_key_cmd: Some(format!("touch '{}'; echo key", marker.display())),
+            base_url: None,
+        });
+        let mut xml = String::new();
+        super::append_provider_section(&mut xml, &config);
+        assert!(
+            xml.contains("name=\"anthropic\" has_api_key=\"true\""),
+            "{xml}"
+        );
+        assert!(!marker.exists());
+    }
+
         let dc = DisplayConfig::default();
         assert_eq!(dc.chat_color, "\x1b[3;36m");
         assert_eq!(dc.thinking_indicator, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
