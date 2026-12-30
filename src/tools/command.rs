@@ -100,9 +100,6 @@ fn execute(
         });
     }
 
-    // The program that reads the events gets the risk with the command, and decides. The command
-    // then stays off the prompt, because the user has not typed "yes" for it.
-    let unapproved_danger = json_output && request.risk == RiskLevel::Dangerous;
     if !json_output && let Some(outcome) = confirm_command_request(&request)? {
         return Ok(outcome);
     }
@@ -154,11 +151,20 @@ fn execute(
         eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
     }
 
-    if plan.should_execute_immediately && request.pending {
+    let no_prompt = NO_PROMPT.load(std::sync::atomic::Ordering::SeqCst) && !json_output;
+    let runs_here = if no_prompt {
+        // Nothing else would run it. For a dangerous command the user has typed "yes".
+        plan.should_execute_immediately || request.risk == RiskLevel::Dangerous
+    } else {
+        plan.should_execute_immediately && request.pending
+    };
+    if runs_here {
         eprintln!("\x1b[2m(auto-running)\x1b[0m");
-        eprintln!(
-            "\x1b[2m  ⟳ intermediate step — nsh will continue automatically after this finishes\x1b[0m"
-        );
+        if request.pending {
+            eprintln!(
+                "\x1b[2m  ⟳ intermediate step — nsh will continue automatically after this finishes\x1b[0m"
+            );
+        }
         let result = execute_pending_command(input, &request.command, config, json_output);
         if !private {
             record_command_execution(
@@ -176,6 +182,9 @@ fn execute(
                 "\n\x1b[33mcommand exited with code {}\x1b[0m",
                 result.exit_code
             );
+        } else if !request.pending {
+            // As at the prompt, the query ends with the command that the model sent as the last one
+            return Ok(CommandExecutionOutcome::Terminal);
         }
         return Ok(CommandExecutionOutcome::ContinueWithResult {
             content: result.output_content,
@@ -183,21 +192,18 @@ fn execute(
         });
     }
 
-    let goes_to_prompt = config.execution.mode != "confirm" || plan.execute_via_shell_autorun;
-    if goes_to_prompt && !unapproved_danger {
+    // The program that reads the events has the command and its risk, and decides
+    if !json_output {
+        if request.risk == RiskLevel::Dangerous && !plan.execute_via_shell_autorun {
+            eprintln!("\x1b[2m  ↵ Enter to run · Edit first · Ctrl-C to cancel\x1b[0m");
+        }
         write_pending_shell_files(
             session_id,
             &request.command,
             request.pending,
             plan.execute_via_shell_autorun,
         )?;
-        if NO_PROMPT.load(std::sync::atomic::Ordering::SeqCst)
-            && request.risk == RiskLevel::Safe
-            && !request.pending
-            && !plan.runs_unasked
-            && !json_output
-            && config.execution.mode != "confirm"
-        {
+        if no_prompt && request.risk == RiskLevel::Safe && !request.pending {
             eprintln!("\x1b[2m  $ {}\x1b[0m", request.shown());
         }
     }
@@ -322,7 +328,6 @@ fn emit_command_preview(request: &CommandRequest, json_output: bool) -> anyhow::
         }
         RiskLevel::Dangerous => {
             display_command_preview(&request.shown(), &request.explanation, &request.risk);
-            eprintln!("\x1b[2m  ↵ Enter to run · Edit first · Ctrl-C to cancel\x1b[0m");
         }
     }
     Ok(())
@@ -1338,12 +1343,12 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_json_caller_gets_a_dangerous_command_that_goes_nowhere_else() {
+    fn a_json_caller_gets_a_command_that_goes_nowhere_else() {
         let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = setup_temp_home();
         let session = "test_json_danger";
         let db = test_db_with_session(session);
         let config = crate::config::Config::default();
-        for (command, on_prompt) in [("rm -rf ~", false), ("brew install ripgrep", true)] {
+        for command in ["rm -rf ~", "brew install ripgrep"] {
             for force_autorun in [false, true] {
                 let input = serde_json::json!({"command": command, "pending": false});
                 let outcome = execute(
@@ -1359,9 +1364,46 @@ mod tests {
                 .expect("no question");
                 assert!(matches!(outcome, CommandExecutionOutcome::Terminal));
                 let file = crate::config::Config::nsh_dir().join(format!("pending_{session}.json"));
-                assert_eq!(file.exists(), on_prompt, "{command}");
+                assert!(!file.exists(), "{command}");
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn without_a_prompt_an_approved_command_runs_at_once() {
+        let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = setup_temp_home();
+        let session = "test_no_prompt";
+        let db = test_db_with_session(session);
+        let config = crate::config::Config::default();
+        let made = home.path().join("made");
+        let touch = format!("touch {}", made.display());
+        let file = crate::config::Config::nsh_dir().join(format!("pending_{session}.json"));
+        NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _reset = scopeguard::guard((), |()| {
+            NO_PROMPT.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let run = |command: &str, autorun, json| {
+            let input = serde_json::json!({"command": command});
+            execute(&input, "q", &db, session, false, &config, autorun, json).unwrap()
+        };
+
+        // Nobody has approved the first one, and the second one is for the caller
+        for (autorun, json) in [(false, false), (true, true)] {
+            assert!(matches!(run(&touch, autorun, json), CommandExecutionOutcome::Terminal));
+            assert!(!made.exists());
+            assert_eq!(file.exists(), !json);
+        }
+
+        assert!(matches!(run(&touch, true, false), CommandExecutionOutcome::Terminal));
+        assert!(made.exists() && !file.exists());
+
+        let failed = run("echo 4711; false", true, false);
+        let CommandExecutionOutcome::ContinueWithResult { content, is_error } = failed else {
+            panic!("the model does not hear of the failure");
+        };
+        assert!(is_error && content.contains("4711"), "{content}");
+        assert!(!file.exists());
     }
 
     #[test]
