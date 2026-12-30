@@ -22,6 +22,9 @@ const AUTO_FULL_LINE_THRESHOLD: usize = 200;
 /// Beyond this, we use byte-based token estimation and refuse full reads.
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 
+/// The most text that one line range of such a file can return (1 MB).
+const MAX_RANGE_BYTES: u64 = 1024 * 1024;
+
 struct ReadRequest {
     path: PathBuf,
     full_requested: bool,
@@ -73,7 +76,11 @@ fn handle(
     };
 
     if file_size > MAX_READ_BYTES {
-        return Ok(oversized_file_outcome(&request.path, file_size));
+        return Ok(match &request.range {
+            Some(range) => read_oversized_file_range(&request.path, range, redaction)
+                .map_or_else(|outcome| outcome, ToolInvocationOutcome::success),
+            None => oversized_file_outcome(&request.path, file_size),
+        });
     }
 
     if let Some(outcome) = maybe_read_pseudo_file(&request.path, file_size, redaction) {
@@ -157,6 +164,54 @@ fn oversized_file_outcome(path: &Path, file_size: u64) -> ToolInvocationOutcome 
         size_mb = file_size as f64 / (1024.0 * 1024.0),
         max_mb = MAX_READ_BYTES / (1024 * 1024),
     ))
+}
+
+/// Reads the lines of the range without loading the rest of the file.
+fn read_oversized_file_range(
+    path: &Path,
+    range: &LineRange,
+    redaction: &RedactionConfig,
+) -> Result<String, ToolInvocationOutcome> {
+    let failure = |error| crate::tools::read_failure(path, error);
+    let file = crate::tools::open_regular_read_file(path, special_file_message)?;
+    let mut reader = BufReader::new(file);
+    for _ in 1..range.start_line {
+        if reader.skip_until(b'\n').map_err(failure)? == 0 {
+            break;
+        }
+    }
+
+    // A range without an end, or a file without line breaks, would fill the memory
+    let mut reader = reader.take(MAX_RANGE_BYTES);
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    for _ in range.start_line..=range.end_line.unwrap_or(usize::MAX) {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(failure)? == 0 {
+            break;
+        }
+        if line.contains(&0) {
+            return Err(ToolInvocationOutcome::failure(
+                "Binary file, cannot display",
+            ));
+        }
+        let text = String::from_utf8_lossy(&line);
+        lines.push(text.trim_end_matches(['\n', '\r']).to_string());
+    }
+
+    let note = if lines.is_empty() {
+        "no lines in this range"
+    } else if reader.limit() == 0 {
+        "stopped after 1 MB, ask for fewer lines"
+    } else {
+        "too large to count its lines"
+    };
+    let result: String = redact_lines(lines, redaction)
+        .iter()
+        .zip(range.start_line..)
+        .map(|(text, line_no)| format!("{line_no:>4}: {text}\n"))
+        .collect();
+    Ok(format!("{result}\n[{}: {note}]\n", path.display()))
 }
 
 fn maybe_read_pseudo_file(
@@ -533,6 +588,24 @@ mod tests {
         assert!(result.contains(" 490: line 490"));
         assert!(result.contains(" 500: line 500"));
         assert!(!result.contains("   1: line 1"));
+    }
+
+    #[test]
+    fn test_read_file_range_works_over_the_size_limit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(file.path(), text).unwrap();
+        file.as_file().set_len(MAX_READ_BYTES + 1).unwrap();
+        let path = file.path().to_str().unwrap();
+
+        let result = execute(&json!({"path": path, "start_line": 10, "end_line": 12})).unwrap();
+        assert!(
+            result.starts_with("  10: line 10\n  11: line 11\n  12: line 12\n\n["),
+            "{result}"
+        );
+
+        let notice = execute(&json!({"path": path})).unwrap();
+        assert!(notice.contains("Use start_line/end_line"), "{notice}");
     }
 
     #[test]
