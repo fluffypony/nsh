@@ -1,3 +1,4 @@
+use crate::tools::ToolInvocationOutcome;
 use crate::tools::runtime::invocation::ToolInvocationContext;
 #[cfg(test)]
 use std::io::Write;
@@ -193,7 +194,18 @@ pub(crate) fn write_nofollow(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn execute(input: &serde_json::Value, ctx: &ToolInvocationContext) -> anyhow::Result<()> {
+pub fn execute(
+    input: &serde_json::Value,
+    ctx: &ToolInvocationContext,
+) -> anyhow::Result<ToolInvocationOutcome> {
+    execute_asking(input, ctx, crate::tools::prompt_tty_confirmation)
+}
+
+fn execute_asking(
+    input: &serde_json::Value,
+    ctx: &ToolInvocationContext,
+    confirm: impl Fn(&str) -> std::io::Result<bool>,
+) -> anyhow::Result<ToolInvocationOutcome> {
     let (db, session_id) = ctx.conversation_state()?;
     let config = ctx.config;
     let force_autorun = ctx.force_autorun;
@@ -248,9 +260,9 @@ pub fn execute(input: &serde_json::Value, ctx: &ToolInvocationContext) -> anyhow
     if auto_approve {
         eprintln!("\x1b[2m(auto-approved in autorun mode)\x1b[0m");
     } else {
-        if !crate::tools::prompt_tty_confirmation("Write this file? [y/N] ")? {
+        if !confirm("Write this file? [y/N] ")? {
             eprintln!("Aborted.");
-            return Ok(());
+            return Ok(ToolInvocationOutcome::failure("Write declined by user."));
         }
     }
 
@@ -289,7 +301,7 @@ pub fn execute(input: &serde_json::Value, ctx: &ToolInvocationContext) -> anyhow
         },
     )?;
 
-    Ok(())
+    Ok(ToolInvocationOutcome::success("File written successfully."))
 }
 
 #[cfg(test)]
@@ -792,6 +804,26 @@ mod tests {
         });
         let err = execute(&input, &ctx).unwrap_err();
         assert!(err.to_string().contains("(<hidden>)"), "{err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_execute_writes_only_after_a_yes() {
+        let (home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
+        let path = home.path().join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        let db = test_db();
+        let config = test_config();
+        let ctx = ToolInvocationContext::query("q", &db, "s", false, &config, false);
+        let input = serde_json::json!({ "path": path.to_string_lossy(), "content": "new" });
+
+        let declined = execute_asking(&input, &ctx, |_| Ok(false)).unwrap();
+        assert_eq!(declined.into_parts(), ("Write declined by user.".to_string(), true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+
+        let written = execute_asking(&input, &ctx, |_| Ok(true)).unwrap();
+        assert_eq!(written.into_parts(), ("File written successfully.".to_string(), false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     }
 
     #[test]

@@ -1074,7 +1074,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                         let result = tools::write_file::execute(
                             input,
                             &public_tool_ctx,
-                        ).map(|()| tools::ToolInvocationOutcome::success("File written successfully."));
+                        );
                         push_outcome_tool_result(&mut tool_results, id.clone(), name, result, boundary, config);
                     }
                     "patch_file" => {
