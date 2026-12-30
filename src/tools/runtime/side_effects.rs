@@ -13,14 +13,15 @@ pub(crate) struct ToolConversationRecord<'a> {
     pub audit_risk: Option<&'a str>,
 }
 
-/// Stores a step or an answer. A failure is only shown, because the step is done: as an error
-/// it would take the place of the result, and the model would do the step again.
+/// Stores a step or an answer, and returns its id in the history. A failure is only shown, because
+/// the step is done: as an error it would take the place of the result, and the model would do the
+/// step again.
 pub(crate) fn record_tool_conversation(
     db: &dyn DbAccess,
     config: &Config,
     private: bool,
     record: ToolConversationRecord<'_>,
-) {
+) -> Option<i64> {
     let recorded = record_tool_conversation_with_audit(
         db,
         config,
@@ -30,9 +31,10 @@ pub(crate) fn record_tool_conversation(
             crate::audit::audit_log(session, query, tool, response, risk)
         },
     );
-    if let Err(error) = recorded {
+    recorded.unwrap_or_else(|error| {
         eprintln!("  \x1b[33m↳ cannot save this step in the history: {error:#}\x1b[0m");
-    }
+        None
+    })
 }
 
 fn record_tool_conversation_with_audit<F>(
@@ -41,12 +43,12 @@ fn record_tool_conversation_with_audit<F>(
     private: bool,
     record: ToolConversationRecord<'_>,
     audit_log: F,
-) -> anyhow::Result<()>
+) -> anyhow::Result<Option<i64>>
 where
     F: FnOnce(&str, &str, &str, &str, &str) -> anyhow::Result<()>,
 {
     if private {
-        return Ok(());
+        return Ok(None);
     }
 
     let redacted_query = crate::redact::redact_secrets(record.original_query, &config.redaction);
@@ -67,7 +69,7 @@ where
         .explanation
         .map(|value| crate::redact::redact_secrets(value, &config.redaction));
 
-    db.insert_conversation(
+    let id = db.insert_conversation(
         record.session_id,
         &redacted_query,
         record.response_type,
@@ -77,7 +79,7 @@ where
         record.pending,
     )?;
 
-    Ok(())
+    Ok(Some(id))
 }
 
 #[cfg(test)]

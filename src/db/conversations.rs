@@ -86,6 +86,7 @@ impl Db {
         Ok(())
     }
 
+    /// The last suggestion that waits for the user. A step that nsh ran itself is none.
     pub fn find_pending_conversation(
         &self,
         session_id: &str,
@@ -93,7 +94,7 @@ impl Db {
         self.conn
             .query_row(
                 "SELECT id, response FROM conversations WHERE session_id = ? \
-             AND response_type = 'command' AND result_exit_code IS NULL \
+             AND response_type = 'command' AND executed = 0 AND result_exit_code IS NULL \
              ORDER BY created_at DESC LIMIT 1",
                 params![session_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),

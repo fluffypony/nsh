@@ -97,6 +97,14 @@ pub trait DbAccess {
             pending: bool,
         ) -> anyhow::Result<i64>;
     );
+    direct_dbaccess_method!(
+        fn update_conversation_result(
+            &self,
+            conv_id: i64,
+            exit_code: i32,
+            output_snippet: Option<&str>,
+        ) -> anyhow::Result<()>;
+    );
     fn insert_usage(
         &self,
         session_id: &str,
@@ -666,6 +674,20 @@ impl DbAccess for DaemonDb {
         Ok(response.id)
     }
 
+    fn update_conversation_result(
+        &self,
+        conv_id: i64,
+        exit_code: i32,
+        output_snippet: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.request_unit(DaemonRequest::UpdateConversationResult {
+            conv_id,
+            exit_code,
+            output_snippet: output_snippet.map(str::to_string),
+            caller: Self::caller_context(),
+        })
+    }
+
     fn insert_usage(
         &self,
         session_id: &str,
@@ -1023,6 +1045,26 @@ mod tests {
         assert_eq!(request["t"], "get_conversations");
         assert_eq!(request["c"]["session_id"], "sess-1");
         assert_eq!(request["c"]["limit"], 5);
+        assert_eq!(request["c"]["caller"]["session"], "caller-sess");
+        handle.join().expect("join daemon thread");
+    }
+
+    #[test]
+    #[serial]
+    fn the_result_of_a_step_goes_to_the_daemon() {
+        let (home, _home_guard, _xdg_config_guard, _xdg_data_guard) = setup_isolated_home();
+        let _session_guard = EnvVarGuard::set("NSH_SESSION_ID", "caller-sess");
+        let (request_rx, handle) = spawn_mock_global_daemon(home.path(), DaemonResponse::ok());
+
+        DaemonDb::new()
+            .update_conversation_result(7, 3, Some("out"))
+            .expect("the daemon has it");
+
+        let request = request_rx.recv().expect("captured request");
+        assert_eq!(request["t"], "update_conversation_result");
+        assert_eq!(request["c"]["conv_id"], 7);
+        assert_eq!(request["c"]["exit_code"], 3);
+        assert_eq!(request["c"]["output_snippet"], "out");
         assert_eq!(request["c"]["caller"]["session"], "caller-sess");
         handle.join().expect("join daemon thread");
     }

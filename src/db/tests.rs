@@ -1559,6 +1559,18 @@ use rusqlite::params;
     }
 
     #[test]
+    fn a_step_that_nsh_ran_does_not_wait_for_the_user() {
+        let db = test_db();
+        for (command, executed) in [("cargo run", false), ("cargo build", true)] {
+            db.insert_conversation("s1", "q", "command", command, None, executed, false)
+                .unwrap();
+        }
+
+        let pending = db.find_pending_conversation("s1").unwrap();
+        assert_eq!(pending.unwrap().1, "cargo run");
+    }
+
+    #[test]
     fn test_insert_usage() {
         let db = test_db();
         db.create_session("s1", "/dev/pts/0", "zsh", 1234).unwrap();

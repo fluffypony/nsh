@@ -173,8 +173,7 @@ fn execute(
                 original_query,
                 &request,
                 config,
-                true,
-                false,
+                Some(&result),
             );
         }
         if result.is_error {
@@ -215,8 +214,7 @@ fn execute(
             original_query,
             &request,
             config,
-            false,
-            request.pending,
+            None,
         );
     }
 
@@ -606,11 +604,10 @@ fn record_command_execution(
     original_query: &str,
     request: &CommandRequest,
     config: &crate::config::Config,
-    executed: bool,
-    pending: bool,
+    result: Option<&ImmediateCommandResult>,
 ) {
     let risk = request.risk.to_string();
-    crate::tools::record_tool_conversation(
+    let id = crate::tools::record_tool_conversation(
         db,
         config,
         false,
@@ -620,11 +617,21 @@ fn record_command_execution(
             response_type: "command",
             response: &request.command,
             explanation: Some(&request.explanation),
-            executed,
-            pending,
+            executed: result.is_some(),
+            pending: request.pending && result.is_none(),
             audit_risk: Some(risk.as_str()),
         },
     );
+    // The daemon adds the result of a command from the prompt in the same form
+    if let (Some(id), Some(result)) = (id, result) {
+        let output = result.output_content.as_str();
+        let output = output.rsplit_once("\n[exit code: ").map_or(output, |(output, _)| output);
+        let output = crate::util::truncate(output.trim(), 500);
+        let output = (!output.is_empty()).then_some(output.as_str());
+        if let Err(error) = db.update_conversation_result(id, result.exit_code, output) {
+            eprintln!("  \x1b[33m↳ cannot save the result in the history: {error:#}\x1b[0m");
+        }
+    }
 }
 
 fn format_execution_output(
@@ -1292,6 +1299,31 @@ mod tests {
             }
             CommandExecutionOutcome::Terminal => panic!("expected ContinueWithResult"),
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_history_has_the_result_of_a_step() {
+        let _home = setup_temp_home();
+        let session = "test_step_result";
+        let db = test_db_with_session(session);
+        let config = crate::config::Config::default();
+        let run = |command: &str, private: bool| {
+            let input = serde_json::json!({"command": command, "pending": true});
+            execute(&input, "q", &db, session, private, &config, true, false).unwrap();
+        };
+        run("echo build 4711; echo API_KEY=k9XvQ2mZ81Lp >&2; exit 3", false);
+        run("true", false);
+        run("echo private", true);
+
+        let stored = db.get_conversations(session, 10).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].result_exit_code, Some(3));
+        let output = stored[0].result_output_snippet.as_deref().unwrap();
+        assert!(output.starts_with("build 4711") && output.contains("API_KEY="), "{output}");
+        assert!(!output.contains("k9Xv") && !output.contains("exit code"), "{output}");
+        assert_eq!(stored[1].result_exit_code, Some(0));
+        assert_eq!(stored[1].result_output_snippet, None);
     }
 
     #[test]
