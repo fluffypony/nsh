@@ -891,34 +891,29 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
         for block in &response.content {
             if let ContentBlock::ToolUse { id, name, input } = block {
-                if let Err(msg) = validate_tool_input(name, input) {
-                    let wrapped = crate::security::wrap_tool_result(name, &msg, boundary);
-                    tool_results.push(ContentBlock::ToolResult {
-                        tool_use_id: id.clone(),
-                        content: wrapped,
-                        is_error: true,
-                    });
+                if let Err(mut msg) = validate_tool_input(name, input) {
                     // If the model repeats the same invalid tool call inputs, inject correction and continue; abort after 5
                     if loop_state.repeat_guard.note_invalid(name, input) {
                         eprintln!(
                             "\x1b[33mnsh: model repeated an invalid tool call — injecting correction\x1b[0m"
                         );
-                        let correction = format!(
-                            "CRITICAL: You have made the same invalid tool call for '{}' multiple times with the same bad input. You MUST either: (1) fix the input to match the required schema, (2) use a completely different tool, or (3) use the 'chat' tool to explain what you're trying to do and why you're stuck. Do NOT repeat the same call again.",
+                        msg = format!(
+                            "{msg}\nCRITICAL: You have made the same invalid tool call for '{}' multiple times with the same bad input. You MUST either: (1) fix the input to match the required schema, (2) use a completely different tool, or (3) use the 'chat' tool to explain what you're trying to do and why you're stuck. Do NOT repeat the same call again.",
                             name
                         );
-                        tool_results.push(ContentBlock::ToolResult {
-                            tool_use_id: id.clone(),
-                            content: crate::security::wrap_tool_result(name, &correction, boundary),
-                            is_error: true,
-                        });
                         // Abort after 5 consecutive repeat failures (correction at 4 didn't help)
                         if loop_state.repeat_guard.repeat_fail_count >= 5 {
                             loop_state.abort_tool_loop = true;
-                            break;
                         }
-                        continue;
                     }
+                    push_wrapped_tool_result(
+                        &mut tool_results,
+                        id.clone(),
+                        name,
+                        &msg,
+                        true,
+                        boundary,
+                    );
                     continue;
                 }
 
@@ -945,7 +940,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
                                     "\x1b[33mnsh: repeated invalid semantic store_memory; aborting tool loop\x1b[0m"
                                 );
                                 loop_state.abort_tool_loop = true;
-                                break;
                             }
                             continue;
                         }
@@ -1286,16 +1280,6 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             }
         }
 
-        if loop_state.abort_tool_loop {
-            // Inject a correction and continue the outer loop per plan 11g
-            loop_state.abort_tool_loop = false;
-            messages.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: "Your previous tool calls repeatedly failed with invalid inputs. Try a COMPLETELY DIFFERENT approach. If you cannot proceed, call 'done' with a reason explaining what went wrong.".into() }],
-            });
-            continue;
-        }
-
         // ── Execute intermediate tools ─────────────────
         if !parallel_calls.is_empty() {
             let mut futs: Vec<ToolFuture> = Vec::new();
@@ -1626,6 +1610,14 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             role: Role::Tool,
             content: tool_results.blocks,
         });
+        if loop_state.abort_tool_loop {
+            // Inject a correction and continue the outer loop per plan 11g
+            loop_state.abort_tool_loop = false;
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "Your previous tool calls repeatedly failed with invalid inputs. Try a COMPLETELY DIFFERENT approach. If you cannot proceed, call 'done' with a reason explaining what went wrong.".into() }],
+            });
+        }
     }
 
     loop_state.flush_deferred_chat_renders(session)?;
@@ -2499,6 +2491,23 @@ mod query_loop_tests {
         result.unwrap();
         assert_eq!(requests.len(), 2);
         check_history(&requests[1]);
+    }
+
+    #[tokio::test]
+    async fn every_call_has_one_result_when_the_model_repeats_a_bad_one() {
+        let bad_memory = r#"{"memory_type":"semantic","data":{}}"#;
+        for bad in [("run_command", r#"{"reason":"x"}"#), ("store_memory", bad_memory)] {
+            let good = ("list_directory", r#"{"path":"."}"#);
+            let mut replies = vec![reply("", &[bad], "tool_calls"); 5];
+            replies.push(reply("", &[bad, good], "tool_calls"));
+            replies.push(reply("", &[("done", r#"{"result":"ok"}"#)], "tool_calls"));
+            let (result, requests) = run_script(&test_db(), replies).await;
+            result.unwrap();
+            assert_eq!(requests.len(), 7);
+            for request in &requests {
+                check_history(request);
+            }
+        }
     }
 }
 
