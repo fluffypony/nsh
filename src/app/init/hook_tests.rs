@@ -478,6 +478,22 @@ fn bash_redacts_only_the_command_after_redact_next() {
 }
 
 #[test]
+fn bash_keeps_a_suspended_program() {
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, "", "");
+        let start = shell.output.len();
+        shell.send("sh -c 'echo started; read x'\r");
+        shell.wait("program", |shell| shell.screen().contains("\nstarted"));
+        shell.send("\x1a");
+        shell.wait_for_prompt(start);
+        shell.line("true");
+        let jobs = shell.line("jobs");
+        assert!(jobs.contains("[1]+  Stopped"), "{jobs}");
+        shell.line("kill %1; fg");
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));

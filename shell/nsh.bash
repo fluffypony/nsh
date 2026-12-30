@@ -176,7 +176,7 @@ __nsh_command_start() {
     __nsh_cmd_start_epoch=$(date +%s)
 
     # Mark scrollback position for per-command output capture
-    nsh daemon-send capture-mark --session "$NSH_SESSION_ID" 2>/dev/null
+    : "$(nsh daemon-send capture-mark --session "$NSH_SESSION_ID" 2>/dev/null)"
 
     # OSC 133;C — command output start marker for capture engine
     printf '\033]133;C\007'
@@ -302,7 +302,7 @@ __nsh_prompt_command() {
             --tty "$NSH_TTY" \
             --pid "$$" \
             --shell "bash" >/dev/null 2>&1 &
-        disown 2>/dev/null
+        disown $! 2>/dev/null
     fi
 
     # Heartbeat for cross-TTY detection (~60s)
@@ -311,7 +311,7 @@ __nsh_prompt_command() {
     if (( now - ${__nsh_last_heartbeat:-0} > 60 )); then
         __nsh_last_heartbeat=$now
         nsh daemon-send heartbeat --session "$NSH_SESSION_ID" >/dev/null 2>&1 &
-        disown 2>/dev/null
+        disown $! 2>/dev/null
     fi
 
     # --- Update notifications ---
@@ -357,7 +357,7 @@ __nsh_prompt_command() {
                 --tty "$NSH_TTY" \
                 --pid "$$" \
                 --shell "bash" >/dev/null 2>&1 &
-            disown 2>/dev/null
+            disown $! 2>/dev/null
         fi
     fi
 
@@ -455,7 +455,7 @@ if [[ -z "${NSH_SESSION_ID:-}" ]]; then
     __nsh_restore_last_cwd
 
     nsh session start --session "$NSH_SESSION_ID" --tty "$NSH_TTY" --shell "bash" --pid "$$" >/dev/null 2>&1 &
-    disown 2>/dev/null
+    disown $! 2>/dev/null
 fi
 
 trap '__nsh_cleanup' EXIT
