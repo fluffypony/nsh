@@ -26,7 +26,6 @@ struct JsonRpcRequest {
 #[derive(Serialize)]
 struct JsonRpcResponse {
     jsonrpc: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<serde_json::Value>,
@@ -227,35 +226,72 @@ pub fn run_mcp_server() -> anyhow::Result<()> {
     let stdout = io::stdout();
     let mut stdout_lock = stdout.lock();
 
-    for line in stdin.lock().lines() {
+    for line in stdin.lock().split(b'\n') {
         let line = match line {
             Ok(l) => l,
             Err(_) => break,
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
 
-        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
-                let resp = JsonRpcResponse::error(None, -32700, format!("Parse error: {e}"));
-                write_response(&mut stdout_lock, &resp);
-                continue;
-            }
-        };
-
-        // Ignore notifications (no id)
-        if request.id.is_none() {
-            continue;
+        if let Some(reply) = handle_line(&line, &tool_defs, &config, &db) {
+            write_reply(&mut stdout_lock, &reply);
         }
-
-        let response = handle_request(&request, &tool_defs, &config, &db);
-        write_response(&mut stdout_lock, &response);
     }
 
     Ok(())
+}
+
+/// The reply to one line of input: one response, or a list of them for a batch.
+fn handle_line(
+    line: &[u8],
+    tool_defs: &[ToolDefinition],
+    config: &Config,
+    db: &crate::db::Db,
+) -> Option<serde_json::Value> {
+    let message: serde_json::Value = match serde_json::from_slice(line) {
+        Ok(m) => m,
+        Err(e) => {
+            let resp = JsonRpcResponse::error(None, -32700, format!("Parse error: {e}"));
+            return Some(serde_json::json!(resp));
+        }
+    };
+    match message {
+        // An empty batch is an invalid request.
+        serde_json::Value::Array(batch) if !batch.is_empty() => {
+            let replies: Vec<JsonRpcResponse> = batch
+                .into_iter()
+                .filter_map(|m| handle_message(m, tool_defs, config, db))
+                .collect();
+            (!replies.is_empty()).then(|| serde_json::json!(replies))
+        }
+        message => handle_message(message, tool_defs, config, db).map(|r| serde_json::json!(r)),
+    }
+}
+
+fn handle_message(
+    message: serde_json::Value,
+    tool_defs: &[ToolDefinition],
+    config: &Config,
+    db: &crate::db::Db,
+) -> Option<JsonRpcResponse> {
+    let id = message.get("id").cloned();
+    let request: JsonRpcRequest = match serde_json::from_value(message) {
+        Ok(r) => r,
+        Err(e) => {
+            return Some(JsonRpcResponse::error(
+                id,
+                -32600,
+                format!("Invalid request: {e}"),
+            ));
+        }
+    };
+
+    // Ignore notifications (no id)
+    request.id.as_ref()?;
+
+    Some(handle_request(&request, tool_defs, config, db))
 }
 
 fn handle_request(
@@ -320,11 +356,9 @@ fn handle_request(
     }
 }
 
-fn write_response(w: &mut impl Write, resp: &JsonRpcResponse) {
-    if let Ok(json) = serde_json::to_string(resp) {
-        let _ = writeln!(w, "{json}");
-        let _ = w.flush();
-    }
+fn write_reply(w: &mut impl Write, reply: &serde_json::Value) {
+    let _ = writeln!(w, "{reply}");
+    let _ = w.flush();
 }
 
 #[cfg(test)]
@@ -425,6 +459,42 @@ mod tests {
             text.contains("make watch") && !text.contains("exit"),
             "{text}"
         );
+    }
+
+    fn reply(line: impl AsRef<[u8]>) -> Option<Value> {
+        let config = Config::default();
+        handle_line(line.as_ref(), &get_exposed_tool_defs(), &config, &test_db())
+    }
+
+    #[test]
+    fn a_batch_gets_one_reply_for_each_request() {
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let unknown = json!({"jsonrpc": "2.0", "id": "b", "method": "no/such/method"});
+
+        let replies = reply(json!([ping, notification, unknown, 5]).to_string()).unwrap();
+
+        assert_eq!(replies.as_array().map(Vec::len), Some(3), "{replies}");
+        assert_eq!(replies[0], json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        assert_eq!(replies[1]["id"], "b");
+        assert_eq!(replies[1]["error"]["code"], -32601);
+        assert_eq!(replies[2].get("id"), Some(&Value::Null));
+        assert_eq!(replies[2]["error"]["code"], -32600);
+        assert_eq!(reply(json!([notification]).to_string()), None);
+    }
+
+    #[test]
+    fn unreadable_input_gets_an_error_with_an_id() {
+        for (line, code, id) in [
+            (&b"{\"id\": 1,"[..], -32700, Value::Null),
+            (b"\"\xff\"", -32700, Value::Null),
+            (b"[]", -32600, Value::Null),
+            (b"{\"jsonrpc\": \"2.0\", \"id\": 7}", -32600, json!(7)),
+        ] {
+            let reply = reply(line).unwrap();
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+            assert_eq!(reply.get("id"), Some(&id), "{reply}");
+        }
     }
 
     #[test]
