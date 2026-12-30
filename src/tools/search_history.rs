@@ -81,14 +81,18 @@ fn execute(
         return Ok("No search criteria provided. Use 'query', 'regex', 'command', 'entity', 'since', 'exit_code', or 'failed_only'.".into());
     }
 
-    if let Some(intent) = infer_entity_search_intent(
-        query,
-        regex,
-        command_filter,
-        entity_filter,
-        entity_type_filter,
-        latest_only,
-    ) {
+    // The list of targets does not have the exit codes.
+    if exit_code.is_none()
+        && !failed_only
+        && let Some(intent) = infer_entity_search_intent(
+            query,
+            regex,
+            command_filter,
+            entity_filter,
+            entity_type_filter,
+            latest_only,
+        )
+    {
         let raw_limit = if intent.latest_only || intent.entity.is_some() {
             limit.saturating_mul(20).clamp(200, 500)
         } else {
@@ -119,6 +123,21 @@ fn execute(
         }
     }
 
+    // The history has no column for these filters, so look for their text.
+    let executable = command_filter.and_then(normalize_query_command);
+    let entity = entity_filter.and_then(normalize_query_entity);
+    let words = [query, executable.as_deref(), entity.as_deref()];
+    let words: Vec<&str> = words
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    if words.is_empty() && regex.is_none() && entity_type_filter.is_some() {
+        return Ok("No matching commands found.".into());
+    }
+    let words = words.join(" ");
+    let query = Some(words.as_str()).filter(|words| !words.is_empty());
+
     let matches = db.search_history_advanced(
         query,
         regex,
@@ -143,13 +162,8 @@ fn execute(
         && session == Some("current")
         && (query_mentions_ssh || command_mentions_ssh)
     {
-        let fallback_query = if query.unwrap_or("").trim().is_empty() {
-            command_filter
-        } else {
-            query
-        };
         db.search_history_advanced(
-            fallback_query,
+            query,
             regex,
             resolved_since.as_deref(),
             resolved_until.as_deref(),
@@ -1179,6 +1193,25 @@ mod tests {
         let nothing = serde_json::json!({"query": "", "regex": "", "since": ""});
         let result = execute(&db, &nothing, &Config::default(), "test_sess").unwrap();
         assert!(result.contains("No search criteria"), "{result}");
+    }
+
+    #[test]
+    fn test_execute_does_not_answer_a_filter_with_unrelated_commands() {
+        let db = test_db();
+        insert_test_commands(&db);
+        for (input, found) in [
+            (serde_json::json!({"command": "kubectl"}), false),
+            (serde_json::json!({"query": "", "command": "kubectl"}), false),
+            (serde_json::json!({"entity": "db1.example.com"}), false),
+            (serde_json::json!({"entity_type": "machine"}), false),
+            (serde_json::json!({"command": "git", "failed_only": true}), false),
+            (serde_json::json!({"command": "git", "exit_code": 0}), true),
+            (serde_json::json!({"query": "main", "command": "/usr/bin/git"}), true),
+        ] {
+            let result = execute(&db, &input, &Config::default(), "test_sess").unwrap();
+            assert_eq!(result.contains(">>>git<<< push"), found, "{input}: {result}");
+            assert_eq!(result.contains("No matching commands"), !found, "{input}: {result}");
+        }
     }
 
     #[test]
