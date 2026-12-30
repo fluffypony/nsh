@@ -3405,6 +3405,10 @@ fn handle_sidecar_requests_inline(req: &DaemonRequest) -> Option<DaemonResponse>
 }
 
 fn is_write_request(req: &DaemonRequest) -> bool {
+    #[cfg(feature = "remote")]
+    if matches!(req, DaemonRequest::RemoteRevoke { .. }) {
+        return true;
+    }
     matches!(
         req,
         DaemonRequest::Record { .. }
@@ -3440,7 +3444,6 @@ fn is_write_request(req: &DaemonRequest) -> bool {
             | DaemonRequest::MemoryBootstrapScan
             | DaemonRequest::MemoryClearAll { .. }
             | DaemonRequest::MemoryClearByType { .. }
-            | DaemonRequest::RemoteRevoke { .. }
     )
 }
 
