@@ -818,13 +818,16 @@ fn spawn_final_memory_flush(
     })
 }
 
-fn maybe_reexec_global_daemon(restart_pending: &Arc<AtomicBool>) {
+fn maybe_reexec_global_daemon(restart_pending: &AtomicBool, stop_requested: &AtomicBool) {
     if !restart_pending.load(Ordering::Relaxed) {
         return;
     }
     // An installer may still be writing the new program, and one restart must not follow
     // another without a pause. A client that needs a daemon now starts one itself.
     std::thread::sleep(Duration::from_secs(2));
+    if stop_requested.load(Ordering::Relaxed) {
+        return;
+    }
 
     let args: Vec<String> = std::env::args().collect();
     let core_path = crate::config::Config::nsh_dir()
@@ -941,7 +944,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
         Arc::clone(&active_sessions),
         Arc::clone(&last_activity),
         Arc::clone(&restart_pending),
-        stop_requested,
+        Arc::clone(&stop_requested),
         idle_limit(&config),
         Arc::clone(&state_bus),
     )?;
@@ -969,7 +972,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     }
     log_daemon("server.lifecycle", "stopped global daemon");
 
-    maybe_reexec_global_daemon(&restart_pending);
+    maybe_reexec_global_daemon(&restart_pending, &stop_requested);
     Ok(())
 }
 
@@ -2918,6 +2921,25 @@ pub(crate) mod tests_lifecycle {
         let session = crate::daemon::current_caller_context().session.unwrap();
         let db = crate::daemon_db::DaemonDb::new();
         db.insert_usage(&session, "a-model", "openrouter", &usage).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn daemon_can_be_stopped_while_it_restarts() {
+        let _home = temp_home();
+        let mut daemon = DaemonProcess::start(1);
+        let socket = crate::daemon::global_daemon_socket_path();
+        daemon.signal(libc::SIGHUP);
+        assert!(wait_until(Duration::from_secs(4), || !socket.exists()));
+
+        daemon.signal(libc::SIGTERM);
+
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                daemon.0.try_wait().expect("wait").is_some()
+            }),
+            "the daemon started again"
+        );
     }
 
     #[test]
