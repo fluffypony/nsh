@@ -109,17 +109,18 @@ function global:prompt {
     $noticeFile = Join-Path $global:NshDir "update_notice"
     if (Test-Path $noticeFile) {
         # Auto-reload hooks by re-evaluating init script
+        $noWrap = $env:NSH_NO_WRAP
         try {
             $env:NSH_NO_WRAP = "1"
             Invoke-Expression ((& nsh init powershell 2>$null) | Out-String)
-            Remove-Item Env:\NSH_NO_WRAP -ErrorAction SilentlyContinue
             $env:NSH_HOOK_HASH = (& nsh init powershell --hash 2>$null)
             # Only delete notice after successful reload
             Remove-Item $noticeFile -Force -ErrorAction SilentlyContinue
             Write-Host "  nsh: shell hooks updated - hooks reloaded automatically." -ForegroundColor DarkGray
         } catch {
-            Remove-Item Env:\NSH_NO_WRAP -ErrorAction SilentlyContinue
             # Leave notice in place so reload is retried on next prompt
+        } finally {
+            $env:NSH_NO_WRAP = $noWrap
         }
     }
     $global:LASTEXITCODE = $programExitCode

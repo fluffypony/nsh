@@ -230,9 +230,8 @@ function __nsh_postexec --on-event fish_postexec
             set -l age (math "$now - $mtime")
             if test $age -le 300
                 set -gx _NSH_RELOADING 1
-                set -gx NSH_NO_WRAP 1
+                set -lx NSH_NO_WRAP 1
                 command nsh init fish | source 2>/dev/null
-                set -e NSH_NO_WRAP
                 # Immediately refresh in-memory hash
                 set -gx NSH_HOOK_HASH (command nsh init fish --hash 2>/dev/null)
                 printf '\x1b[2m  nsh: shell hooks updated — hooks reloaded automatically.\x1b[0m\n' >&2
@@ -297,9 +296,8 @@ function __nsh_check_pending --on-event fish_prompt
         set -l _disk_hook_hash (command nsh init fish --hash 2>/dev/null)
         if test -n "$_disk_hook_hash" -a "$_disk_hook_hash" != "$NSH_HOOK_HASH"; and not set -q _NSH_RELOADING
             set -gx _NSH_RELOADING 1
-            set -gx NSH_NO_WRAP 1
+            set -lx NSH_NO_WRAP 1
             command nsh init fish | source 2>/dev/null
-            set -e NSH_NO_WRAP
             set -gx NSH_HOOK_HASH $_disk_hook_hash
             printf '\x1b[2m  nsh: shell hooks updated — hooks reloaded automatically.\x1b[0m\n' >&2
             set -e _NSH_RELOADING

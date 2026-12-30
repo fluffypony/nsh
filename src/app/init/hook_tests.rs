@@ -691,6 +691,20 @@ fn fish_prints_no_errors_when_nsh_is_gone() {
 }
 
 #[test]
+fn a_reload_keeps_nsh_no_wrap() {
+    for (name, show) in [
+        ("fish", "echo \"[$NSH_NO_WRAP]\""),
+        ("pwsh", "\"[$env:NSH_NO_WRAP]\""),
+    ] {
+        for program in installed(name) {
+            let mut shell = Shell::open(&program, "", "");
+            shell.line_with_reload("true");
+            assert!(shell.line(show).contains("\n[1]"), "{}", shell.screen());
+        }
+    }
+}
+
+#[test]
 fn powershell_loads_the_hooks() {
     let hooks = generate_init_script("powershell");
     assert!(include_str!("../../../install.ps1").contains(load_line(&hooks)));
