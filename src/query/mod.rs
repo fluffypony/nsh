@@ -656,10 +656,14 @@ async fn retry_or_fail(
 ) -> anyhow::Result<()> {
     let provider = &session.config.provider.default;
     let text = crate::util::truncate(&error.to_string(), 1000);
-    if matches!(error_status(&error), Some(401 | 403)) {
-        anyhow::bail!(
+    match error_status(&error) {
+        Some(401) => anyhow::bail!(
             "{provider} refused the request. Check your API key with `nsh config edit`: {text}"
-        );
+        ),
+        // OpenRouter sends this for a refusal of the model, a content filter or a region,
+        // and never for a wrong key.
+        Some(403) => anyhow::bail!("{provider} refused the request: {text}"),
+        _ => {}
     }
     let backoff = std::time::Duration::from_secs(1 << loop_state.failures_in_a_row.min(4));
     loop_state.failures_in_a_row += 1;
@@ -2396,7 +2400,11 @@ mod query_loop_tests {
 
     #[tokio::test]
     async fn a_refused_request_fails_the_query() {
-        for (status, text) in [(401, "no such key"), (400, "about 214031 tokens")] {
+        for (status, text) in [
+            (401, "no such key"),
+            (403, "flagged by a content filter"),
+            (400, "about 214031 tokens"),
+        ] {
             let error = ResponseTemplate::new(status).set_body_string(text);
             let (result, _) = run_script(&test_db(), vec![error]).await;
             let message = result.unwrap_err().to_string();
