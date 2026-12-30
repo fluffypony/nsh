@@ -1,3 +1,4 @@
+use hickory_resolver::{ResolverBuilder, name_server::TokioConnectionProvider};
 use sha2::{Digest, Sha256};
 
 pub(super) fn handle_autoconfigure_command(interactive: bool) -> anyhow::Result<()> {
@@ -175,10 +176,17 @@ fn parse_dns_txt_records(raw: &str) -> Vec<(String, String, String)> {
 }
 
 async fn resolve_update_txt() -> anyhow::Result<Vec<(String, String, String)>> {
-    use hickory_resolver::Resolver;
+    lookup_update_txt(hickory_resolver::Resolver::builder_tokio()?).await
+}
 
-    let resolver = Resolver::builder_tokio()?.build();
-    let response = resolver.txt_lookup("update.nsh.tools").await?;
+async fn lookup_update_txt(
+    mut builder: ResolverBuilder<TokioConnectionProvider>,
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    // The records of all targets need more than the 512 bytes that a lookup accepts without EDNS.
+    // Some routers send them anyway, and the lookup then ends in a timeout.
+    builder.options_mut().edns0 = true;
+    // With the dot at the end, a failed lookup does not go on to the search domains.
+    let response = builder.build().txt_lookup("update.nsh.tools.").await?;
     let mut raw = String::new();
     for record in response.iter() {
         let txt = record.to_string();
@@ -406,6 +414,39 @@ mod tests {
     fn parse_dns_txt_records_empty_input() {
         assert!(parse_dns_txt_records("").is_empty());
         assert!(parse_dns_txt_records("\n\n").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_records_arrive_from_a_router_that_ignores_the_udp_limit() {
+        use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig};
+        use hickory_resolver::proto::op::{Message, MessageType};
+        use hickory_resolver::proto::rr::{RData, Record, rdata::TXT};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let router = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = [0; 1500];
+            while let Ok((length, client)) = socket.recv_from(&mut buffer).await {
+                let mut message = Message::from_vec(&buffer[..length]).unwrap();
+                let name = message.queries()[0].name().clone();
+                message.set_message_type(MessageType::Response);
+                for target in 0..7 {
+                    let text =
+                        format!("0.2.0:target-{target}-unknown-linux-gnu:{}", "a".repeat(64));
+                    let data = RData::TXT(TXT::new(vec![text]));
+                    message.add_answer(Record::from_rdata(name.clone(), 60, data));
+                }
+                let answer = message.to_vec().unwrap();
+                assert!(answer.len() > 512);
+                socket.send_to(&answer, client).await.unwrap();
+            }
+        });
+
+        let servers = NameServerConfigGroup::from_ips_clear(&[router.ip()], router.port(), true);
+        let config = ResolverConfig::from_parts(None, Vec::new(), servers);
+        let builder = hickory_resolver::Resolver::builder_with_config(config, Default::default());
+        let records = lookup_update_txt(builder).await.unwrap();
+        assert_eq!(records.len(), 7);
     }
 
     #[test]
