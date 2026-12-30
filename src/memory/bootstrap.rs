@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
 use rusqlite::Connection;
 
 // no direct imports needed now; helpers below are used by MemorySystem
@@ -23,6 +26,64 @@ pub fn parse_bootstrap_response(
     } else {
         (default_desc.to_string(), String::new())
     }
+}
+
+/// What a shell start-up file sets up, by name only. A value can be a secret in a
+/// form that no redaction pattern knows, so no value is passed on.
+pub fn shell_outline(content: &str) -> String {
+    static KINDS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+        [
+            ("alias", r"^alias\s+(?:-\w+\s+)*([\w.+-]+)="),
+            // `text=` without a value can be the last line of a base64 text
+            (
+                "variable",
+                r#"^(?:(?:export|declare|typeset|readonly)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=["']?[^=\s"'\\;,)]"#,
+            ),
+            ("function", r"^function\s+([\w.-]+)"),
+            ("function", r"^([\w.-]+)\s*\(\)"),
+            (
+                "",
+                r"^((?:un)?setopt(?:\s+\w+)+|shopt\s+-[su](?:\s+\w+)+|set\s+[-+]o\s+\w+|bindkey\s+-[ev])$",
+            ),
+            (
+                "runs",
+                r#"^(?:eval\s+"?(?:\$\(|`)|(?:source|\.)\s+<\()\s*([\w./~-]+)[\s)`]"#,
+            ),
+            (
+                "source",
+                r#"(?:^|[;&|]\s*|\bthen\s+)(?:source|\\?\.)\s+["']?([^\s"'`;&|<>()=]+)"#,
+            ),
+        ]
+        .map(|(kind, pattern)| (kind, Regex::new(pattern).unwrap()))
+        .into()
+    });
+    let mut seen = std::collections::HashSet::new();
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            KINDS.iter().find_map(|(kind, pattern)| {
+                let name = pattern.captures(line)?.get(1)?.as_str();
+                Some(format!("{kind} {name}").trim_start().to_string())
+            })
+        })
+        .filter(|name| seen.insert(name.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// In a git or cargo config, the name of a setting or its place in a URL says that
+/// a value is secret, whatever the value looks like.
+pub fn hide_secret_settings(content: &str) -> String {
+    static SETTING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)^(\s*[\w.-]*(?:token|secret|pass|auth|header|cookie|key)[\w.-]*\s*=).*$")
+            .unwrap()
+    });
+    static URL_USER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"://[^/\s@"']+@"#).unwrap());
+    let content = SETTING.replace_all(content, "$1 [REDACTED]");
+    URL_USER.replace_all(&content, "://[REDACTED]@").into_owned()
 }
 
 pub fn detect_installed_tools() -> Vec<String> {

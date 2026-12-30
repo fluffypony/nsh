@@ -125,10 +125,7 @@ impl<'a> MemoryMaintenance<'a> {
             (".bash_profile", "Bash profile"),
             (".profile", "Shell profile"),
             (".gitconfig", "Git configuration"),
-            (".ssh/config", "SSH configuration"),
             (".cargo/config.toml", "Cargo configuration"),
-            (".npmrc", "npm configuration"),
-            (".docker/config.json", "Docker configuration"),
         ];
 
         let mut report = BootstrapReport::default();
@@ -146,8 +143,20 @@ impl<'a> MemoryMaintenance<'a> {
                 continue;
             }
             let redacted = crate::memory::privacy::redact_secrets_for_memory(&content);
+            let (shown, note) = match *filename {
+                ".gitconfig" | ".cargo/config.toml" => {
+                    (crate::memory::bootstrap::hide_secret_settings(&redacted), "")
+                }
+                _ => (
+                    crate::memory::bootstrap::shell_outline(&redacted),
+                    ", names without their values",
+                ),
+            };
+            if shown.is_empty() {
+                continue;
+            }
             let prompt = format!(
-                "Summarize this config file in 2-3 sentences. What tools, settings, and preferences does it reveal?\n\nFile: {filename} ({description})\n\n```\n{redacted}\n```\n\nAlso provide 5-10 search keywords as a space-separated string.\n\nRespond with JSON: {{\"summary\": \"...\", \"keywords\": \"...\"}}"
+                "Summarize this config file in 2-3 sentences. What tools, settings, and preferences does it reveal?\n\nFile: {filename} ({description}{note})\n\n```\n{shown}\n```\n\nAlso provide 5-10 search keywords as a space-separated string.\n\nRespond with JSON: {{\"summary\": \"...\", \"keywords\": \"...\"}}"
             );
 
             if let Ok(response) = llm.complete_json(&prompt).await {
@@ -211,7 +220,7 @@ impl<'a> MemoryMaintenance<'a> {
 #[cfg(test)]
 mod tests {
     use super::MemoryMaintenance;
-    use crate::memory::test_support::{setup_memory, MockLlm};
+    use crate::memory::test_support::{setup_memory, MockLlm, RecordingLlm};
     use rusqlite::Connection;
 
     fn insert_unconsolidated_event(conn: &Connection) -> String {
@@ -228,6 +237,102 @@ mod tests {
         };
         let lock = conn;
         crate::memory::store::episodic::insert(lock, &event).unwrap()
+    }
+
+    /// Everything secret here contains `hunter2`, in forms that no pattern knows.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bootstrap_sends_no_secrets_from_config_files() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        let shell = r#"
+# the old pin was hunter2
+setopt HIST_IGNORE_DUPS share_history
+export EDITOR=nvim
+export DEPLOY_PIN=hunter2
+export -x CERTIFICATE="hunter2abc
+hunter2abc
+  hunter2abc="
+typeset -gx LOGIN='bob hunter2'
+LOGINS[prod]=hunter2
+plugins=(git hunter2)
+[ -f ~/.pin ] && export PIN=hunter2
+OPTIONS="--pin=hunter2 ; source hunter2"
+alias prod='ssh -p 22 bob:hunter2@prod; source hunter2'
+alias -g NOPIN="| grep -v hunter2"
+cat > ~/.pgpass <<EOF
+db:5432:shop:bob:hunter2
+EOF
+eval "$(starship init zsh --pin hunter2)"
+eval "$(PIN=hunter2 mise activate)"
+source <(kubectl completion zsh hunter2)
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" hunter2
+if [ -f ~/.fzf.zsh ]; then source ~/.fzf.zsh; fi
+mkcd() { mkdir hunter2 }
+function greet { echo hunter2 }
+"#;
+        for (name, text) in [
+            (".zshrc", shell),
+            (".bashrc", shell),
+            (".bash_profile", shell),
+            (".profile", shell),
+            (
+                ".gitconfig",
+                "[core]\n\teditor = vim\n[credential]\n\thelper = osxkeychain\n\
+                 [github]\n\ttoken = hunter2\n[sendemail]\n\tsmtpPass = hunter2\n\
+                 [http]\n\textraHeader = AUTHORIZATION: basic hunter2\n\
+                 [url \"https://bob:hunter2@git.example.com/\"]\n",
+            ),
+            (
+                ".cargo/config.toml",
+                "[build]\njobs = 4\n[registries.shop]\ntoken = \"hunter2\"\n",
+            ),
+            (".npmrc", "//npm.example.com/:_password=hunter2\n"),
+            (".docker/config.json", r#"{"auths": {"ghcr.io": {"auth": "hunter2"}}}"#),
+            (".ssh/config", "Host hunter2\n"),
+        ] {
+            let path = home.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        let (db, config) = setup_memory();
+        let llm = RecordingLlm {
+            response: serde_json::json!({"summary": "a summary", "keywords": "zsh"}),
+            ..Default::default()
+        };
+        let report = MemoryMaintenance::new(&db, &config)
+            .bootstrap_scan(&llm)
+            .await
+            .unwrap();
+
+        let prompts = llm.prompts.lock().unwrap();
+        for prompt in prompts.iter() {
+            assert!(!prompt.contains("hunter2"), "{prompt}");
+        }
+        assert_eq!(report.files_scanned, 6);
+        for name in [
+            "setopt HIST_IGNORE_DUPS share_history",
+            "variable EDITOR",
+            "variable DEPLOY_PIN",
+            "variable CERTIFICATE",
+            "variable LOGIN",
+            "variable LOGINS",
+            "variable plugins",
+            "alias prod",
+            "alias NOPIN",
+            "runs starship",
+            "runs kubectl",
+            "source $NVM_DIR/nvm.sh",
+            "source ~/.fzf.zsh",
+            "function mkcd",
+            "function greet",
+        ] {
+            assert!(prompts[0].lines().any(|line| line == name), "{name}: {}", prompts[0]);
+        }
+        assert!(prompts[4].contains("editor = vim"), "{}", prompts[4]);
+        assert!(prompts[4].contains("helper = osxkeychain"), "{}", prompts[4]);
+        assert!(prompts[5].contains("jobs = 4"), "{}", prompts[5]);
     }
 
     #[tokio::test]
