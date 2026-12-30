@@ -327,6 +327,34 @@ use rusqlite::params;
     }
 
     #[test]
+    fn test_prune_accepts_any_number_of_days() {
+        let db = test_db();
+        let started_at = "2020-01-01T00:00:00Z";
+        db.insert_command("s1", "old", "/", Some(0), started_at, None, None, "", "", 0)
+            .unwrap();
+        assert_eq!(db.prune(u32::MAX).unwrap(), 0);
+        assert_eq!(db.prune(1).unwrap(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_open_gives_the_reason_of_a_failed_migration() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        let db = Db::open().unwrap();
+        db.set_meta("schema_version", "4").unwrap();
+        // The migration makes an index for this table, and a view cannot have one.
+        db.conn
+            .execute_batch(
+                "DROP TABLE command_entities; CREATE VIEW command_entities AS SELECT 1 AS id",
+            )
+            .unwrap();
+        drop(db);
+        let error = Db::open().err().unwrap();
+        assert!(format!("{error:#}").contains("views may not be indexed"), "{error:#}");
+    }
+
+    #[test]
     fn test_prune_old_commands() {
         let db = test_db();
         db.insert_command(

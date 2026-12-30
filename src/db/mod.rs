@@ -80,6 +80,8 @@ impl Db {
                 Ok(()) => break,
                 Err(e) if attempts < 3 => {
                     attempts += 1;
+                    // A migration that failed leaves its transaction open.
+                    let _ = conn.execute_batch("ROLLBACK");
                     tracing::debug!(
                         "Db::open init_db attempt {attempts}/3 failed: {e}, retrying..."
                     );

@@ -9,7 +9,9 @@ use super::types::DoctorReport;
 impl Db {
     /// Prune old data beyond retention period
     pub fn prune(&self, retention_days: u32) -> rusqlite::Result<usize> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
+        let cutoff = chrono::Utc::now()
+            .checked_sub_signed(chrono::Duration::days(retention_days.into()))
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
         let cutoff_str = cutoff.to_rfc3339();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
