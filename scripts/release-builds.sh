@@ -239,11 +239,12 @@ package_target() {
   tmp="$(mktemp -d)"
   trap 'rm -rf "${tmp}"' RETURN
   # Archive layout:
-  #   - 'nsh' is the core binary (for auto-update compatibility)
+  #   - 'nsh' is the core binary (what 'nsh update' unpacks)
   #   - 'nsh-shim' is the shim binary (installed once if missing)
   cp "${bin_core}" "${tmp}/nsh${exe}"
   cp "${bin_shim}" "${tmp}/nsh-shim${exe}"
 
+  # Without these two, a macOS tar adds metadata that GNU tar warns about.
   local archive="${out_dir}/nsh-${target}.tar.gz"
   COPYFILE_DISABLE=1 tar --no-xattrs -C "${tmp}" -czf "${archive}" "nsh${exe}" "nsh-shim${exe}"
 
@@ -330,14 +331,10 @@ fi
 # De-duplicate while preserving order.
 uniq_targets=()
 for t in "${TARGETS[@]}"; do
-  skip=0
-  for u in "${uniq_targets[@]}"; do
-    if [[ "${u}" == "${t}" ]]; then
-      skip=1
-      break
-    fi
-  done
-  (( skip )) || uniq_targets+=("${t}")
+  case " ${uniq_targets[*]-} " in
+    *" ${t} "*) ;;
+    *) uniq_targets+=("${t}") ;;
+  esac
 done
 TARGETS=("${uniq_targets[@]}")
 

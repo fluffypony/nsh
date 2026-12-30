@@ -242,6 +242,13 @@ if ! install_from_release; then
 fi
 
 # ── Verify ──────────────────────────────────────────────
+# Without Rust, nothing has put the install dir on PATH: new shells need it too.
+NEEDS_PATH=0
+case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *) NEEDS_PATH=1 ;;
+esac
+
 if ! command -v nsh &>/dev/null; then
     if [[ -x "$INSTALL_DIR/nsh" ]]; then
         export PATH="$INSTALL_DIR:$PATH"
@@ -263,17 +270,17 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
         info "nsh needs an LLM provider API key."
         echo "  Get an OpenRouter key at: https://openrouter.ai/keys"
         echo "  Or a Requesty key at:     https://requesty.ai"
-        echo "  Or a MartLLM key at:     https://martllm.com/signup"
+        echo "  Or a MartLLM key at:      https://martllm.com/signup"
         echo ""
         printf "  Enter your API key (or press Enter to skip): "
         read -r api_key
     fi
 
+    # nsh picks current models for the providers it has defaults for.
     PROVIDER="openrouter"
-    MODEL="google/gemini-2.5-flash"
+    MODEL=""
     if [[ "$api_key" == sk-ant-* ]]; then
         PROVIDER="anthropic"
-        MODEL="claude-sonnet-4-20250514"
     elif [[ "$api_key" == rqsty-sk-* ]]; then
         PROVIDER="requesty"
         MODEL="openai/gpt-4o-mini"
@@ -282,29 +289,23 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
         MODEL="google/gemini-3-flash-preview"
     elif [[ "$api_key" == sk-* ]] && [[ "$api_key" != sk-or-* ]]; then
         PROVIDER="openai"
-        MODEL="gpt-4.1-nano"
     fi
 
-    if [[ -n "$api_key" ]]; then
-        cat > "$CONFIG_FILE" <<EOF
-[provider]
-default = "$PROVIDER"
-model = "$MODEL"
-
-[provider.$PROVIDER]
-api_key = "$api_key"
-EOF
-    else
-        cat > "$CONFIG_FILE" <<'EOF'
-[provider]
-default = "openrouter"
-model = "google/gemini-2.5-flash"
-
-[provider.openrouter]
-# api_key = "sk-or-v1-..."
-EOF
-    fi
-    chmod 600 "$CONFIG_FILE"
+    (
+        umask 077
+        {
+            echo "[provider]"
+            echo "default = \"$PROVIDER\""
+            [[ -z "$MODEL" ]] || echo "model = \"$MODEL\""
+            echo ""
+            echo "[provider.$PROVIDER]"
+            if [[ -n "$api_key" ]]; then
+                echo "api_key = \"$api_key\""
+            else
+                echo '# api_key = "sk-or-v1-..."'
+            fi
+        } > "$CONFIG_FILE"
+    )
     ok "Created config at $CONFIG_FILE"
 else
     ok "Config already exists at $CONFIG_FILE"
@@ -322,6 +323,7 @@ add_shell_integration() {
     {
         echo ""
         echo "# nsh — Natural Shell (https://github.com/${REPO})"
+        (( NEEDS_PATH )) && echo "export PATH=\"$INSTALL_DIR:\$PATH\""
         echo "$init_line"
     } >> "$rc_file"
     ok "Added nsh integration to $rc_file"
@@ -344,10 +346,11 @@ add_shell_integration_for() {
             local FISH_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
             mkdir -p "$FISH_DIR/conf.d"
             if [[ ! -f "$FISH_DIR/conf.d/nsh.fish" ]]; then
-                cat > "$FISH_DIR/conf.d/nsh.fish" <<'FISHCONF'
-# nsh — Natural Shell integration
-nsh init fish | source
-FISHCONF
+                {
+                    echo "# nsh — Natural Shell integration"
+                    (( NEEDS_PATH )) && echo "fish_add_path --path \"$INSTALL_DIR\""
+                    echo "nsh init fish | source"
+                } > "$FISH_DIR/conf.d/nsh.fish"
                 ok "Added nsh integration to $FISH_DIR/conf.d/nsh.fish"
             else
                 ok "Fish integration already present"
@@ -363,13 +366,10 @@ SHELLS_FOUND=()
 [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/fish" ]] && SHELLS_FOUND+=(fish)
 
 # If current shell not in detected list, add it
-found_current=false
-for s in "${SHELLS_FOUND[@]}"; do
-    [[ "$s" == "$CURRENT_SHELL" ]] && found_current=true
-done
-if ! $found_current; then
-    SHELLS_FOUND+=("$CURRENT_SHELL")
-fi
+case " ${SHELLS_FOUND[*]-} " in
+    *" $CURRENT_SHELL "*) ;;
+    *) SHELLS_FOUND+=("$CURRENT_SHELL") ;;
+esac
 
 if (( ${#SHELLS_FOUND[@]} > 1 )); then
     echo ""
