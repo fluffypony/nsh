@@ -628,7 +628,9 @@ mod tests {
         }
 
         #[test]
+        #[serial]
         fn is_daemon_running_true_when_socket_accepts() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
             let session_id = format!("test_running_{}", std::process::id());
             let sock_path = crate::daemon::daemon_socket_path(&session_id);
             if let Some(parent) = sock_path.parent() {
@@ -642,7 +644,9 @@ mod tests {
         }
 
         #[test]
+        #[serial]
         fn send_request_with_mock_server() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
             let session_id = format!("test_send_{}", std::process::id());
             let sock_path = crate::daemon::daemon_socket_path(&session_id);
             if let Some(parent) = sock_path.parent() {
@@ -676,7 +680,9 @@ mod tests {
         }
 
         #[test]
+        #[serial]
         fn try_send_request_returns_some_on_success() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
             let session_id = format!("test_try_{}", std::process::id());
             let sock_path = crate::daemon::daemon_socket_path(&session_id);
             if let Some(parent) = sock_path.parent() {
@@ -702,7 +708,9 @@ mod tests {
         }
 
         #[test]
+        #[serial]
         fn send_request_fails_on_invalid_json_response() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
             let session_id = format!("test_bad_json_{}", std::process::id());
             let sock_path = crate::daemon::daemon_socket_path(&session_id);
             if let Some(parent) = sock_path.parent() {
@@ -727,7 +735,9 @@ mod tests {
         }
 
         #[test]
+        #[serial]
         fn send_request_fails_when_server_closes_immediately() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
             let session_id = format!("test_close_{}", std::process::id());
             let sock_path = crate::daemon::daemon_socket_path(&session_id);
             if let Some(parent) = sock_path.parent() {
@@ -749,7 +759,9 @@ mod tests {
         }
 
         #[test]
+        #[serial]
         fn send_request_heartbeat_roundtrip_through_mock() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
             let session_id = format!("test_hb_rt_{}", std::process::id());
             let sock_path = crate::daemon::daemon_socket_path(&session_id);
             if let Some(parent) = sock_path.parent() {
