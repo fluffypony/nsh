@@ -75,10 +75,11 @@ pub fn validate_read_path_with_access(
             if canonical.starts_with(&dir_canonical) {
                 if sensitive_file_access == SensitiveFileAccess::Ask {
                     let th = crate::tui::theme::current_theme();
+                    // The real path, because a link can have any name
                     eprintln!(
                         "{}⚠ '{}' is in a sensitive directory{}",
                         th.warning,
-                        crate::util::visible_line(raw_path),
+                        crate::util::visible_line(canonical.display()),
                         th.reset
                     );
                     eprint!("{}Allow access? [y/N]{} ", th.warning, th.reset);
