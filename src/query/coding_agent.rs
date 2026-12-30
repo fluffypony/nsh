@@ -1266,6 +1266,7 @@ mod tests {
         config.models.coding = vec!["test-model".into()];
         config.execution.max_tool_iterations = 3;
         let db = crate::db::Db::open_in_memory().unwrap();
+        let query = crate::tools::ToolInvocationContext::query;
         let result = run_coding_agent(CodingAgentRequest {
             task: "fix the bug",
             context: "",
@@ -1274,6 +1275,7 @@ mod tests {
             project_context_xml: "",
             cancelled: &Arc::default(),
             force_autorun: false,
+            tool_ctx: &query("", &db, "s", false, &config, false),
         })
         .await;
 

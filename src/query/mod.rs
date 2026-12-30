@@ -741,7 +741,11 @@ fn handle_cut_reply(
 ) -> anyhow::Result<bool> {
     let note = "Your reply was cut at the token limit. The user saw its text up to the cut, but no tool call in it ran. Go on after that text, and send a large tool call in smaller parts.";
     let mut answered = false;
-    let mut results = Vec::new();
+    let mut results = ToolResults {
+        blocks: Vec::new(),
+        open_calls: reply.content.iter().collect(),
+        ctx,
+    };
     for block in &reply.content {
         if let ContentBlock::ToolUse { id, name, input } = block {
             if name == "chat" && !input["response"].as_str().unwrap_or("").trim().is_empty() {
@@ -751,6 +755,7 @@ fn handle_cut_reply(
             push_wrapped_tool_result(&mut results, id.clone(), name, note, true, boundary);
         }
     }
+    let results = results.blocks;
     if !results.is_empty() {
         messages.push(reply);
         messages.push(Message {
