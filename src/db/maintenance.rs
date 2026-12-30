@@ -335,6 +335,14 @@ impl Db {
                             |row| row.get(0),
                         )
                         .unwrap_or(false);
+                    // A shell that works has no row after somebody replaced the database, and
+                    // PowerShell has none before its first command.
+                    #[cfg(unix)]
+                    let session_active = session_active
+                        || std::os::unix::net::UnixStream::connect(
+                            crate::daemon::daemon_socket_path(session_id),
+                        )
+                        .is_ok();
                     if !session_active {
                         let _ = std::fs::remove_file(entry.path());
                         orphaned_count += 1;

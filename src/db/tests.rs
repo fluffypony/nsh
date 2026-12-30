@@ -8228,6 +8228,29 @@ use rusqlite::params;
         assert!(!report.failed, "{}", report.text);
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_doctor_keeps_the_files_of_a_working_shell_that_has_no_row() {
+        let (_home, _home_guard, _xdg_data_guard, _xdg_config_guard) = temp_home_env();
+        std::fs::create_dir_all(crate::config::Config::nsh_dir()).unwrap();
+        let files = |session| {
+            [crate::daemon::daemon_socket_path(session), crate::daemon::daemon_pid_path(session)]
+        };
+        let start = |session| {
+            let [socket, pid] = files(session);
+            std::fs::write(pid, "1").unwrap();
+            std::os::unix::net::UnixListener::bind(socket).unwrap()
+        };
+        let _works = start("works");
+        drop(start("crashed"));
+
+        test_db().run_doctor(30, true, true, &crate::config::Config::default()).unwrap();
+
+        assert_eq!(files("works").map(|file| file.exists()), [true, true]);
+        assert_eq!(files("crashed").map(|file| file.exists()), [false, false]);
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_doctor_finds_the_start_line_of_each_shell() {
