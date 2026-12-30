@@ -19,33 +19,7 @@ fn around_first_match(marked_output: String) -> String {
 
 impl Db {
     pub fn search_history(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<HistoryMatch>> {
-        let fts_query = Self::to_fts_literal_query(query);
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT c.id, c.session_id, c.command, c.cwd,
-                    c.exit_code, c.started_at, SUBSTR(c.output, 1, 2000), c.summary,
-                    highlight(commands_fts, 0, '>>>', '<<<') as cmd_hl,
-                    highlight(commands_fts, 1, char(1), char(2)) as out_hl
-             FROM commands_fts f
-             JOIN commands c ON c.id = f.rowid
-             WHERE commands_fts MATCH ?
-             ORDER BY c.started_at DESC, c.id DESC
-             LIMIT ?",
-        )?;
-        let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
-            Ok(HistoryMatch {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                command: row.get(2)?,
-                cwd: row.get(3)?,
-                exit_code: row.get(4)?,
-                started_at: row.get(5)?,
-                output: row.get(6)?,
-                summary: row.get(7)?,
-                cmd_highlight: row.get(8)?,
-                output_highlight: row.get::<_, Option<String>>(9)?.map(around_first_match),
-            })
-        })?;
-        rows.collect()
+        self.search_history_advanced(Some(query), None, None, None, None, false, None, None, limit)
     }
 
     pub fn recent_commands_with_summaries(
@@ -189,15 +163,6 @@ impl Db {
         }
         if let Some(fts) = fts_query {
             let fts = Self::to_fts_literal_query(fts);
-            let mut sql = String::from(
-                "SELECT c.id, c.session_id, c.command, c.cwd,
-                        c.exit_code, c.started_at, SUBSTR(c.output, 1, 2000), c.summary,
-                        highlight(commands_fts, 0, '>>>', '<<<') as cmd_hl,
-                        highlight(commands_fts, 1, char(1), char(2)) as out_hl
-                 FROM commands_fts f
-                 JOIN commands c ON c.id = f.rowid
-                 WHERE commands_fts MATCH ?1",
-            );
             let mut param_idx = 2;
             let mut conditions = Vec::new();
 
@@ -238,12 +203,30 @@ impl Db {
                 }
                 param_idx += 1;
             }
-            let _ = param_idx;
 
-            for cond in &conditions {
-                sql.push_str(cond);
-            }
-            sql.push_str(" ORDER BY c.started_at DESC, c.id DESC LIMIT ?");
+            // The index has the folder too, and in a folder "terraform" every command matches
+            // that word. So the commands that have it themselves come first.
+            let order = "c.id IN (SELECT rowid FROM commands_fts
+                           WHERE commands_fts MATCH '{command} : (' || ?1 || ')') DESC,
+                         c.started_at DESC, c.id DESC";
+            // highlight() reads whole outputs, so it gets only the rows of the answer.
+            let sql = format!(
+                "SELECT c.id, c.session_id, c.command, c.cwd,
+                        c.exit_code, c.started_at, SUBSTR(c.output, 1, 2000), c.summary,
+                        highlight(commands_fts, 0, '>>>', '<<<') as cmd_hl,
+                        highlight(commands_fts, 1, char(1), char(2)) as out_hl
+                 FROM commands_fts f
+                 JOIN commands c ON c.id = f.rowid
+                 WHERE commands_fts MATCH ?1 AND c.id IN (
+                     SELECT c.id
+                     FROM commands_fts f
+                     JOIN commands c ON c.id = f.rowid
+                     WHERE commands_fts MATCH ?1{}
+                     ORDER BY {order}
+                     LIMIT ?{param_idx})
+                 ORDER BY {order}",
+                conditions.concat()
+            );
 
             // Build params dynamically - collect into Vec<Box<dyn rusqlite::types::ToSql>>
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();

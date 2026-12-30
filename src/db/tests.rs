@@ -1978,6 +1978,44 @@ use rusqlite::params;
     }
 
     #[test]
+    fn a_history_search_finds_the_command_before_newer_ones_in_a_folder_of_that_name() {
+        let db = test_db();
+        let ran = |command: &str, exit_code: i32, output: &str, minute: usize| {
+            let started_at = format!("2025-06-01T00:{minute:02}:00Z");
+            db.insert_command(
+                "s1", command, "/work/terraform", Some(exit_code), &started_at, None, Some(output), "", "", 0,
+            )
+            .unwrap();
+        };
+        ran("terraform plan", 0, "Plan: 1 to add", 0);
+        ran("terraform apply", 1, "Error: terraform has no credentials", 1);
+        for minute in 2..30 {
+            ran("ls", 0, "main.tf", minute);
+        }
+        ran("make", 2, "stopped", 30);
+
+        let commands = |matches: rusqlite::Result<Vec<HistoryMatch>>| {
+            matches.unwrap().into_iter().map(|found| found.command).collect::<Vec<_>>()
+        };
+        let found = db.search_history("terraform", 4).unwrap();
+        assert_eq!(found[0].cmd_highlight, ">>>terraform<<< apply");
+        let output = found[0].output_highlight.as_deref().unwrap();
+        assert!(output.contains(">>>terraform<<< has no credentials"), "{output}");
+        assert_eq!(commands(Ok(found)), ["terraform apply", "terraform plan", "make", "ls"]);
+
+        let failed = |limit: usize| {
+            db.search_history_advanced(
+                Some("terraform"), None, Some("2025-06-01"), None, None, true, Some("s1"), None, limit,
+            )
+        };
+        assert_eq!(commands(failed(10)), ["terraform apply", "make"]);
+        assert_eq!(commands(failed(1)), ["terraform apply"]);
+        for odd in ["say \"hi\"", "a:b", "{command}", "it's", "(", "NOT x", "terraform AND"] {
+            assert!(db.search_history(odd, 5).unwrap().is_empty(), "{odd}");
+        }
+    }
+
+    #[test]
     fn test_search_history_respects_limit() {
         let db = test_db();
         for i in 0..10 {
