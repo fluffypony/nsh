@@ -108,15 +108,7 @@ impl Db {
 
         // 2. API key reachability
         eprint!("  API key ({})... ", config.provider.default);
-        let auth = match config.provider.default.as_str() {
-            "openrouter" => config.provider.openrouter.as_ref(),
-            "anthropic" => config.provider.anthropic.as_ref(),
-            "openai" => config.provider.openai.as_ref(),
-            "ollama" => config.provider.ollama.as_ref(),
-            "gemini" => config.provider.gemini.as_ref(),
-            _ => None,
-        };
-        match auth {
+        match config.provider.auth(&config.provider.default) {
             Some(a) => match a.resolve_api_key(&config.provider.default) {
                 Ok(_) => eprintln!("OK"),
                 Err(e) => eprintln!("MISSING: {e}"),

@@ -97,7 +97,7 @@ pub fn resolve_openai_compat_config(
             }
         }
         "z_ai" | "minimax" | "kimi" | "deepseek" => {
-            let auth = provider_auth(provider_name, &config.provider);
+            let auth = config.provider.auth(provider_name);
             let (transport, api_key) =
                 resolve_byok_or_sidecar(provider_name, auth, &config.cliproxy_base_url)?;
             OpenAICompatProviderConfig {
@@ -114,19 +114,6 @@ pub fn resolve_openai_compat_config(
     };
 
     Ok(Some(cfg))
-}
-
-fn provider_auth<'a>(
-    provider_name: &str,
-    provider: &'a crate::config::ProviderConfig,
-) -> Option<&'a ProviderAuth> {
-    match provider_name {
-        "z_ai" => provider.z_ai.as_ref(),
-        "minimax" => provider.minimax.as_ref(),
-        "kimi" => provider.kimi.as_ref(),
-        "deepseek" => provider.deepseek.as_ref(),
-        _ => None,
-    }
 }
 
 fn resolve_byok_or_sidecar(

@@ -440,6 +440,40 @@ pub struct ProviderConfig {
     pub timeout_seconds: u64,
 }
 
+impl ProviderConfig {
+    /// Every provider nsh knows, with its credentials if it has any.
+    fn auths(&self) -> [(&'static str, &Option<ProviderAuth>); 19] {
+        [
+            ("openrouter", &self.openrouter),
+            ("requesty", &self.requesty),
+            ("martllm", &self.martllm),
+            ("opper", &self.opper),
+            ("anthropic", &self.anthropic),
+            ("openai", &self.openai),
+            ("ollama", &self.ollama),
+            ("gemini", &self.gemini),
+            ("copilot", &self.copilot),
+            ("kiro", &self.kiro),
+            ("qwen", &self.qwen),
+            ("iflow", &self.iflow),
+            ("z_ai", &self.z_ai),
+            ("minimax", &self.minimax),
+            ("kimi", &self.kimi),
+            ("claude_sub", &self.claude_sub),
+            ("codex_sub", &self.codex_sub),
+            ("gemini_sub", &self.gemini_sub),
+            ("deepseek", &self.deepseek),
+        ]
+    }
+
+    pub fn auth(&self, name: &str) -> Option<&ProviderAuth> {
+        self.auths()
+            .into_iter()
+            .find(|(known, _)| *known == name)
+            .and_then(|(_, auth)| auth.as_ref())
+    }
+}
+
 impl Default for ProviderConfig {
     #[allow(deprecated)]
     fn default() -> Self {
@@ -449,14 +483,15 @@ impl Default for ProviderConfig {
             model: defaults.default_model.into(),
             fallback_model: Some(model_defaults::DEFAULT_FALLBACK_MODEL.into()),
             web_search_model: model_defaults::DEFAULT_WEB_SEARCH_MODEL.into(),
+            // These read their key from the environment when the config has none.
             openrouter: Some(ProviderAuth::default()),
-            requesty: None,
-            martllm: None,
-            opper: None,
-            anthropic: None,
-            openai: None,
+            requesty: Some(ProviderAuth::default()),
+            martllm: Some(ProviderAuth::default()),
+            opper: Some(ProviderAuth::default()),
+            anthropic: Some(ProviderAuth::default()),
+            openai: Some(ProviderAuth::default()),
             ollama: None,
-            gemini: None,
+            gemini: Some(ProviderAuth::default()),
             copilot: None,
             kiro: None,
             qwen: None,
@@ -1493,27 +1528,7 @@ fn append_provider_section(x: &mut String, config: &Config) {
         None,
     );
     x.push_str("    <configured_providers>\n");
-    for (name, auth) in [
-        ("openrouter", &config.provider.openrouter),
-        ("requesty", &config.provider.requesty),
-        ("martllm", &config.provider.martllm),
-        ("opper", &config.provider.opper),
-        ("anthropic", &config.provider.anthropic),
-        ("openai", &config.provider.openai),
-        ("ollama", &config.provider.ollama),
-        ("gemini", &config.provider.gemini),
-        ("copilot", &config.provider.copilot),
-        ("kiro", &config.provider.kiro),
-        ("qwen", &config.provider.qwen),
-        ("iflow", &config.provider.iflow),
-        ("z_ai", &config.provider.z_ai),
-        ("minimax", &config.provider.minimax),
-        ("kimi", &config.provider.kimi),
-        ("claude_sub", &config.provider.claude_sub),
-        ("codex_sub", &config.provider.codex_sub),
-        ("gemini_sub", &config.provider.gemini_sub),
-        ("deepseek", &config.provider.deepseek),
-    ] {
+    for (name, auth) in config.provider.auths() {
         let has_key = auth
             .as_ref()
             .and_then(|provider_auth| provider_auth.resolve_api_key(name).ok())
@@ -2655,7 +2670,7 @@ base_url = "https://oai.example.com"
         assert_eq!(oai.base_url.as_deref(), Some("https://oai.example.com"));
 
         assert!(config.provider.ollama.is_none());
-        assert!(config.provider.gemini.is_none());
+        assert!(config.provider.gemini.unwrap().api_key.is_none());
     }
 
     #[test]
@@ -4364,10 +4379,7 @@ key = "value"
         );
         assert_eq!(p.web_search_model, "perplexity/sonar");
         assert!(p.openrouter.is_some());
-        assert!(p.anthropic.is_none());
-        assert!(p.openai.is_none());
         assert!(p.ollama.is_none());
-        assert!(p.gemini.is_none());
         assert_eq!(p.timeout_seconds, 120);
     }
 
@@ -4416,6 +4428,28 @@ key = "value"
     fn test_deep_merge_toml_bool_values() {
         let mut base = toml::Value::Boolean(false);
         let overlay = toml::Value::Boolean(true);
+    #[test]
+    fn provider_auth_is_found_by_name() {
+        let config: Config = toml::from_str("[provider.kimi]\napi_key = \"k\"\n").unwrap();
+        assert_eq!(
+            config.provider.auth("kimi").unwrap().api_key.as_deref(),
+            Some("k")
+        );
+        // Documented environment keys need no section of their own.
+        for name in [
+            "openai",
+            "anthropic",
+            "gemini",
+            "requesty",
+            "martllm",
+            "opper",
+        ] {
+            assert!(config.provider.auth(name).is_some(), "{name}");
+        }
+        assert!(config.provider.auth("deepseek").is_none());
+        assert!(config.provider.auth("nope").is_none());
+    }
+
         deep_merge_toml(&mut base, &overlay);
         assert_eq!(base.as_bool(), Some(true));
     }
