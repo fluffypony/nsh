@@ -28,12 +28,13 @@ pub(super) async fn handle_query_command(
         use std::io::Read;
 
         let max_pipe_bytes: u64 = 33000;
-        let mut piped = String::new();
+        let mut piped = Vec::new();
         std::io::stdin()
             .take(max_pipe_bytes)
-            .read_to_string(&mut piped)?;
+            .read_to_end(&mut piped)?;
         if !piped.is_empty() {
-            let truncated = crate::util::truncate(&piped, 32000);
+            // The limit can cut a character, and not every file is UTF-8.
+            let truncated = crate::util::truncate(&String::from_utf8_lossy(&piped), 32000);
             query_text = format!("<piped_input>\n{truncated}\n</piped_input>\n\n{query_text}");
         }
     }
