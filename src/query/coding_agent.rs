@@ -779,14 +779,19 @@ async fn execute_bash(
             .as_secs(),
     ));
 
+    #[cfg(unix)]
+    let pipes = [
+        crate::tools::process_pump::second_handle(Some(&stdout)),
+        crate::tools::process_pump::second_handle(Some(&stderr)),
+    ];
     let stdout_text = Arc::new(Mutex::new(Some(String::new())));
-    let stdout_task = tokio::spawn(read_output_stream(
+    let mut stdout_task = tokio::spawn(read_output_stream(
         stdout,
         Arc::clone(&last_output_epoch),
         Arc::clone(&stdout_text),
     ));
     let stderr_text = Arc::new(Mutex::new(Some(String::new())));
-    let stderr_task = tokio::spawn(read_output_stream(
+    let mut stderr_task = tokio::spawn(read_output_stream(
         stderr,
         Arc::clone(&last_output_epoch),
         Arc::clone(&stderr_text),
@@ -859,12 +864,23 @@ async fn execute_bash(
     };
 
     // A background process can hold the pipes open for hours, so do not wait for their end
-    let readers = async { (stdout_task.await, stderr_task.await) };
+    let readers = async { ((&mut stdout_task).await, (&mut stderr_task).await) };
     if let Ok((stdout, stderr)) =
         tokio::time::timeout(std::time::Duration::from_millis(500), readers).await
     {
         stdout.map_err(|e| anyhow::anyhow!("stdout task failed: {e}"))??;
         stderr.map_err(|e| anyhow::anyhow!("stderr task failed: {e}"))??;
+    }
+    // These tasks end with nsh, and then the background process would have no reader
+    #[cfg(unix)]
+    for (task, pipe) in [stdout_task, stderr_task].into_iter().zip(pipes) {
+        if let Some(pipe) = pipe
+            && !task.is_finished()
+        {
+            task.abort();
+            let _ = task.await;
+            crate::tools::process_pump::keep_empty(pipe);
+        }
     }
 
     let mut combined = stdout_text.lock().unwrap().take().unwrap_or_default();
@@ -1579,6 +1595,37 @@ mod tests {
         let pid: i32 = output.strip_prefix("exit_code=0\n").unwrap().parse().unwrap();
         // SAFETY: the test started this process. It has to be alive, and must not outlive the test.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "sleep is gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_background_process_of_bash_can_go_on_printing_without_nsh() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let end = dir.path().join("end");
+        let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(mkfifo.unwrap().success());
+        let command = format!(
+            "cat '{}' && echo done > '{}' & echo started",
+            fifo.display(),
+            end.display()
+        );
+        let input = json!({ "command": command });
+        let nsh = tokio::runtime::Runtime::new().unwrap();
+
+        let output = nsh
+            .block_on(execute_bash(&input, &Config::default(), &Arc::default(), dir.path()))
+            .unwrap();
+        drop(nsh);
+
+        assert_eq!(output, "exit_code=0\nstarted");
+        // `cat` prints this line now. In a thread, because the write waits for `cat`.
+        std::thread::spawn(move || std::fs::write(fifo, "a line\n"));
+        let start = std::time::Instant::now();
+        while !end.exists() && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(end.exists(), "cat could not print");
     }
 
     #[test]

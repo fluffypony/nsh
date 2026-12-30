@@ -96,9 +96,16 @@ fn descendants(root: u32) -> Vec<libc::pid_t> {
 /// Leaves a `cat` that reads the pipe until its last writer ends. Without a reader, a
 /// background server would fail or die at its first output after nsh has exited.
 #[cfg(unix)]
-fn keep_empty(pipe: std::os::fd::OwnedFd) {
+pub(crate) fn keep_empty(pipe: std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
+    // The pipes of tokio do not wait for data, and `cat` would take that for an error
+    // SAFETY: fcntl only gets and sets the flags of a descriptor that is open here.
+    unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+    }
     let _ = std::process::Command::new("cat")
         .stdin(pipe)
         .stdout(std::process::Stdio::null())
@@ -108,7 +115,7 @@ fn keep_empty(pipe: std::os::fd::OwnedFd) {
 }
 
 #[cfg(unix)]
-fn second_handle(pipe: Option<&impl std::os::fd::AsFd>) -> Option<std::os::fd::OwnedFd> {
+pub(crate) fn second_handle(pipe: Option<&impl std::os::fd::AsFd>) -> Option<std::os::fd::OwnedFd> {
     pipe?.as_fd().try_clone_to_owned().ok()
 }
 
