@@ -132,12 +132,17 @@ impl<'a> MemoryRetrievalEngine<'a> {
         }
 
         crate::memory::retrieval::ranker::enforce_budget(&mut memories, 4000);
-        for item in &memories.semantic {
-            let _ = crate::memory::store::semantic::increment_access(&conn, &item.id);
-        }
-        for item in &memories.procedural {
-            let _ = crate::memory::store::procedural::increment_access(&conn, &item.id);
-        }
+        let semantic = memories
+            .semantic
+            .iter()
+            .map(|item| crate::memory::store::semantic::increment_access(&conn, &item.id));
+        let procedural = memories
+            .procedural
+            .iter()
+            .map(|item| crate::memory::store::procedural::increment_access(&conn, &item.id));
+        // Each count waits while another program has the database locked, so the first
+        // failure ends them all
+        let _ = semantic.chain(procedural).collect::<anyhow::Result<()>>();
 
         Ok(memories)
     }
@@ -419,6 +424,46 @@ mod tests {
             assert_eq!(result.core.len(), 3, "{broken}");
             assert_eq!(result.semantic.len(), 1, "{broken}");
         }
+    }
+
+    /// When another program has locked the database, each count waits for seconds.
+    #[tokio::test]
+    async fn counting_uses_stops_at_the_first_failure() {
+        let (db, config) = setup_memory();
+        with_db(&db, |conn| {
+            for summary in ["Deploy the app", "Deploy the docs", "Deploy the site"] {
+                crate::memory::store::procedural::store(
+                    conn,
+                    &crate::memory::store::procedural::ProceduralWrite {
+                        entry_type: "workflow",
+                        trigger_pattern: "deploy",
+                        summary,
+                        steps: r#"["make deploy"]"#,
+                        search_keywords: "deploy",
+                    },
+                )
+                .unwrap();
+            }
+            conn.execute_batch(
+                "CREATE TABLE tries (n);
+                 CREATE TRIGGER locked BEFORE UPDATE ON procedural_memory BEGIN
+                     INSERT INTO tries VALUES (1);
+                     SELECT RAISE(FAIL, 'database is locked');
+                 END;",
+            )
+            .unwrap();
+        });
+
+        let engine = MemoryRetrievalEngine::new(&db, &config);
+        let ctx = make_query_ctx("deploy", InteractionMode::NaturalLanguage);
+        let result = engine.retrieve_for_query(&ctx, None).await.unwrap();
+
+        assert_eq!(result.procedural.len(), 3);
+        with_db(&db, |conn| {
+            let tries: i64 =
+                conn.query_row("SELECT COUNT(*) FROM tries", [], |r| r.get(0)).unwrap();
+            assert_eq!(tries, 1);
+        });
     }
 
     #[tokio::test]
