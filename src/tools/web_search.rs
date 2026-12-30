@@ -247,6 +247,12 @@ mod tests {
             )
             .mount(&server)
             .await;
+        Mock::given(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
         let arguments = json!({"objective": "latest rust", "search_queries": ["latest rust"]});
         Mock::given(body_partial_json(json!({"method": "tools/call",
             "params": {"name": "web_search", "arguments": arguments}})))

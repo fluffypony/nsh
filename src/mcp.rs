@@ -250,6 +250,7 @@ impl McpServer {
                 let mut req = client
                     .post(url.as_str())
                     .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
                     .json(&notification);
                 if let Some(sid) = session_id {
                     req = req.header("Mcp-Session-Id", sid.as_str());
@@ -257,7 +258,7 @@ impl McpServer {
                 for (k, v) in headers.iter() {
                     req = req.header(k.as_str(), v.as_str());
                 }
-                let _ = req.send().await;
+                req.send().await?.error_for_status()?;
             }
         }
         Ok(())
@@ -519,8 +520,7 @@ impl McpClient {
 
         server
             .send_notification("notifications/initialized", None)
-            .await
-            .ok();
+            .await?;
 
         Ok(())
     }
@@ -694,7 +694,8 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
-    /// An MCP server that answers `initialize`, and every tool call with `reply`.
+    /// An MCP server that answers `initialize`, and every tool call with `reply`. Like a strict
+    /// server, it refuses a notification without the Accept header.
     async fn mock_server(reply: wiremock::ResponseTemplate) -> wiremock::MockServer {
         use wiremock::{matchers::body_partial_json, Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -705,6 +706,18 @@ mod tests {
             )
             .mount(&server)
             .await;
+        Mock::given(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .and(|request: &wiremock::Request| {
+            request
+                .headers
+                .get("accept")
+                .is_some_and(|accept| accept == "application/json, text/event-stream")
+        })
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
         Mock::given(body_partial_json(json!({"method": "tools/call"})))
             .respond_with(reply)
             .mount(&server)
@@ -901,6 +914,28 @@ mod tests {
             tool_names(&client),
             ["mcp_srv_get", "mcp_srv_list", "mcp_srv_put"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_notification_is_an_error() {
+        use wiremock::{matchers::body_partial_json, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(406))
+        .mount(&server)
+        .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(text_reply("ok"))
+            .mount(&server)
+            .await;
+
+        let error = call_http_tool(&server.uri(), Duration::from_secs(5), "lookup", json!({}))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("406"), "{error}");
     }
 
     #[tokio::test]
