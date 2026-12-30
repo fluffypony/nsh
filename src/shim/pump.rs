@@ -978,6 +978,9 @@ pub fn pump_loop(
     let mut last_flush = Instant::now();
     let mut pending_pty_write: Vec<u8> = Vec::new();
     const MAX_PENDING: usize = 256 * 1024;
+    // When to look next whether the shell has ended, and how often to read after that
+    let mut shell_check = Instant::now();
+    let mut reads_left: Option<u32> = None;
 
     loop {
         if winch_pending.swap(false, Ordering::Relaxed) {
@@ -992,7 +995,11 @@ pub fn pump_loop(
         }
 
         let idle = last_activity.elapsed() > Duration::from_secs(5);
-        let timeout_ns = if idle { 1_000_000_000 } else { 10_000_000 };
+        let timeout_ns = match reads_left {
+            Some(_) => 0,
+            None if idle => 1_000_000_000,
+            None => 10_000_000,
+        };
         let timeout = Timespec {
             tv_sec: timeout_ns / 1_000_000_000,
             tv_nsec: timeout_ns % 1_000_000_000,
@@ -1031,12 +1038,8 @@ pub fn pump_loop(
         });
 
         match poll(&mut poll_fds, Some(&timeout)) {
-            Ok(0) => {
-                if child_exited(child_pid) {
-                    break;
-                }
-                continue;
-            }
+            Ok(0) if reads_left.is_some() => break,
+            Ok(0) => shell_check = Instant::now(),
             Ok(_) => {
                 if handle_io(
                     &poll_fds[0],
@@ -1090,6 +1093,18 @@ pub fn pump_loop(
                 continue;
             }
         }
+
+        // A program that the shell left in the background can keep the terminal open and
+        // print without end. So read what the shell has printed, and then stop
+        match &mut reads_left {
+            Some(0) => break,
+            Some(reads) => *reads -= 1,
+            None if Instant::now() >= shell_check => {
+                reads_left = child_exited(child_pid).then_some(64);
+                shell_check = Instant::now() + Duration::from_millis(100);
+            }
+            None => {}
+        }
     }
 
     signal_thread.close_and_join();
@@ -1117,17 +1132,22 @@ fn handle_io(
 ) -> bool {
     use rustix::event::PollFlags;
 
+    // Linux reports only HUP when the other side is gone and everything was read. A read
+    // tells the end in every case
+    let readable = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+
     if pty_poll.revents().contains(PollFlags::OUT) && !pending_pty_write.is_empty() {
         match rustix::io::write(pty_master, pending_pty_write) {
             Ok(n) => {
                 pending_pty_write.drain(0..n);
             }
             Err(e) if e == rustix::io::Errno::INTR || e == rustix::io::Errno::AGAIN => {}
-            Err(_) => return true,
+            // The shell has ended. The read below gets its last output and then the end
+            Err(_) => pending_pty_write.clear(),
         }
     }
 
-    if stdin_poll.revents().contains(PollFlags::IN) {
+    if stdin_poll.revents().intersects(readable) {
         match rustix::io::read(real_stdin, &mut *buf) {
             Ok(0) => return true,
             Ok(n) => {
@@ -1143,7 +1163,7 @@ fn handle_io(
                         Err(e) if e == rustix::io::Errno::INTR => {
                             pending_pty_write.extend_from_slice(&buf[..n]);
                         }
-                        Err(_) => return true,
+                        Err(_) => {}
                     }
                 } else {
                     pending_pty_write.extend_from_slice(&buf[..n]);
@@ -1155,7 +1175,7 @@ fn handle_io(
         }
     }
 
-    if pty_poll.revents().contains(PollFlags::IN) {
+    if pty_poll.revents().intersects(readable) {
         match rustix::io::read(pty_master, &mut *buf) {
             Ok(0) => return true,
             Ok(n) => {
@@ -1898,6 +1918,149 @@ mod tests {
         assert_eq!(eng.get_lines(3), expected(&numbered(98..=100)));
     }
 
+    fn remote_state(capture: &Arc<Mutex<CaptureEngine>>) -> Arc<PtyRemoteState> {
+        Arc::new(PtyRemoteState {
+            output_subscribers: Mutex::new(Vec::new()),
+            subscriber_count: std::sync::atomic::AtomicUsize::new(0),
+            remote_input_write: -1,
+            pty_master_fd: -1,
+            stdin_fd: -1,
+            capture: Arc::clone(capture),
+            replay_buffer: Mutex::new(ReplayBuffer::new(1024)),
+            control_lease: Mutex::new(None),
+            remote_resized: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Runs the pump for `shell` until it ends, and returns what the terminal showed.
+    fn pumped(master: std::os::fd::OwnedFd, shell: std::process::Child) -> Option<String> {
+        use std::io::{Read, Seek};
+        use std::os::fd::AsFd;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path());
+        let (stdin, _keyboard) = std::io::pipe().unwrap();
+        let mut terminal = tempfile::tempfile().unwrap();
+        let stdout = terminal.try_clone().unwrap();
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            pump_loop(
+                stdin.as_fd(),
+                stdout.as_fd(),
+                master.as_fd(),
+                &crate::shim::ShimWrapConfig::default(),
+                Arc::new(Mutex::new(engine_with_earlier_output(0))),
+                rustix::process::Pid::from_child(&shell),
+            );
+            ended.send(()).unwrap();
+        });
+        end.recv_timeout(Duration::from_secs(20)).ok()?;
+
+        let mut shown = Vec::new();
+        terminal.rewind().unwrap();
+        terminal.read_to_end(&mut shown).unwrap();
+        Some(String::from_utf8_lossy(&shown).into_owned())
+    }
+
+    fn shell(script: &str, terminal: std::os::fd::OwnedFd) -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(terminal)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Lets the pump handle what `poll` reports for the terminal of the shell when `keys`
+    /// were typed. Returns whether the shell has ended, and what it printed.
+    fn one_round(
+        master: BorrowedFd,
+        events: rustix::event::PollFlags,
+        keys: &str,
+    ) -> (bool, String) {
+        use rustix::event::{PollFd, PollFlags, poll};
+        use std::io::{Read, Seek, Write};
+        use std::os::fd::AsFd;
+
+        let (stdin, mut keyboard) = std::io::pipe().unwrap();
+        keyboard.write_all(keys.as_bytes()).unwrap();
+        let mut terminal = tempfile::tempfile().unwrap();
+        let mut polled = [
+            PollFd::new(&stdin, PollFlags::IN),
+            PollFd::from_borrowed_fd(master, events),
+        ];
+        poll(&mut polled, None).unwrap();
+        let capture = Arc::new(Mutex::new(engine_with_earlier_output(0)));
+        let no_file = std::path::Path::new("/nonexistent/file");
+        let ended = handle_io(
+            &polled[0],
+            &polled[1],
+            &stdin.as_fd(),
+            &terminal.as_fd(),
+            &master,
+            &mut [0; 64],
+            &capture,
+            &remote_state(&capture),
+            &mut Instant::now(),
+            &mut Instant::now(),
+            no_file,
+            no_file,
+            &mut Vec::new(),
+        );
+        let mut shown = String::new();
+        terminal.rewind().unwrap();
+        terminal.read_to_string(&mut shown).unwrap();
+        (ended, shown)
+    }
+
+    // When the shell has closed the terminal and everything was read, Linux reports only HUP.
+    #[test]
+    fn a_terminal_that_only_hangs_up_has_ended() {
+        use std::os::fd::AsFd;
+
+        let pty = crate::pty::create_pty().unwrap();
+        drop(pty.slave);
+        let events = rustix::event::PollFlags::HUP;
+        assert!(one_round(pty.master.as_fd(), events, "").0);
+    }
+
+    #[test]
+    fn a_key_after_the_end_does_not_cut_off_the_last_output() {
+        use rustix::event::PollFlags;
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        let (master, mut shell) = std::os::unix::net::UnixStream::pair().unwrap();
+        shell.write_all(b"last words").unwrap();
+        drop(shell);
+        assert_eq!(one_round(master.as_fd(), PollFlags::IN, "k").1, "last words");
+        assert!(one_round(master.as_fd(), PollFlags::IN, "k").0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_pump_ends_with_the_shell() {
+        let pty = crate::pty::create_pty().unwrap();
+        let script = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo line $i; done";
+        let shown = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
+        // macOS throws away what was not read when the last program closes the terminal
+        assert!(cfg!(target_os = "macos") || shown.ends_with("line 3000\r\n"));
+    }
+
+    // A program that the shell left in the background keeps the terminal open and busy.
+    #[test]
+    #[serial_test::serial]
+    fn the_pump_ends_with_the_shell_although_the_terminal_is_busy() {
+        let pty = crate::pty::create_pty().unwrap();
+        for _ in 0..4 {
+            let terminal = pty.slave.try_clone().unwrap();
+            std::thread::spawn(move || while rustix::io::write(&terminal, b"tick\n").is_ok() {});
+        }
+        let script = "sleep 0.3; echo last words";
+        let shown = pumped(pty.master, shell(script, pty.slave)).expect("the pump goes on");
+        assert!(shown.contains("last words"));
+    }
+
     // A client that writes late and reads slowly gets the whole reply, although the
     // socket starts non-blocking as it does on macOS.
     #[test]
@@ -1909,17 +2072,7 @@ mod tests {
             engine.process(format!("line {i} {}\r\n", "x".repeat(60)).as_bytes());
         }
         let capture = Arc::new(Mutex::new(engine));
-        let state = Arc::new(PtyRemoteState {
-            output_subscribers: Mutex::new(Vec::new()),
-            subscriber_count: std::sync::atomic::AtomicUsize::new(0),
-            remote_input_write: -1,
-            pty_master_fd: -1,
-            stdin_fd: -1,
-            capture: Arc::clone(&capture),
-            replay_buffer: Mutex::new(ReplayBuffer::new(1024)),
-            control_lease: Mutex::new(None),
-            remote_resized: std::sync::atomic::AtomicBool::new(false),
-        });
+        let state = remote_state(&capture);
 
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
