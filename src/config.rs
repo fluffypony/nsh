@@ -977,7 +977,7 @@ impl Default for RedactionConfig {
                 r"sk_live_[a-zA-Z0-9]{24,}".into(),
                 r"rk_live_[a-zA-Z0-9]{24,}".into(),
                 r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}".into(),
-                r"(?i)(password|passwd|pwd)\s*[=:]\s*\S+".into(),
+                r#"(?i)(password|passwd|pwd)\s*[=:]\s*("(\\.|[^"\\\n])*"|'[^'\n]*'|\S+)"#.into(),
                 r"mongodb(\+srv)?://[^\s]+@".into(),
                 r"postgres(ql)?://[^\s]+@".into(),
                 r"mysql://[^\s]+@".into(),

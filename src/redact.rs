@@ -735,6 +735,12 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         keywords: &["authorization"],
         case_insensitive: true,
     },
+    SecretPattern {
+        id: "authorization-token",
+        pattern: r#"(?i)authorization\\?['"]?\s*[:=,]\s*\\?['"]?token\s+(?P<secret>[a-z0-9._=+/-]{16,})"#,
+        keywords: &["authorization"],
+        case_insensitive: true,
+    },
     // Azure connection strings
     SecretPattern {
         id: "azure-account-key",
@@ -1138,6 +1144,7 @@ YcMMDktXP/tKsf2rcDkdfr==";
         ("APP_KEY=base64:{}", "B9E8RH4zBR7u+Vpg5WFD1sQ7ytdsAIqbCmtfyTMVSm0="),
         ("AccountName=shop;AccountKey={};EndpointSuffix=core.windows.net", "5+7nYV7zXzDkm0guFcrnUAcgHhJhew/tp+Fkd5b/AivqjtAqgqF1kw8jN803lMUiCABtaxrwwMvWJWWKrCyfqg=="),
         ("curl -H 'Authorization: Basic {}' https://example.com", "dXNlcjpzM2NyZXRQdw=="),
+        ("curl -H 'Authorization: token {}' https://example.com", "3f786850e387550fdab836ed7e6dc881de23001b"),
         ("sshpass -p {} ssh root@db", "S3cretPw99"),
         ("sshpass -p'{}' ssh root@db", "S3cret Pw99"),
         ("redis-cli -h cache -a {} ping", "S3cretPw99"),
@@ -1198,6 +1205,18 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
+    }
+
+    #[test]
+    fn a_quoted_password_with_spaces_is_redacted() {
+        for text in [
+            r#"export DB_PASSWORD="correct horse battery staple""#,
+            r#"password = "correct \"horse\" battery staple""#,
+            "pwd: 'correct horse battery staple'",
+        ] {
+            let output = redact_secrets(text, &RedactionConfig::default());
+            assert!(!output.contains("staple"), "{output}");
+        }
     }
 
     #[test]
@@ -1286,6 +1305,7 @@ mod tests {
             "CACHE_KEY=linux-x86_64-node-modules",
             "Authorization: Basic authentication",
             "Authorization: Basic <credentials>",
+            "Authorization: token <token>",
             "docker login -u bob --password-stdin ghcr.io",
             "docker login -u bob -p $REGISTRY_TOKEN ghcr.io",
             "sshpass -e ssh -p 2222 root@db",
