@@ -216,6 +216,16 @@ pub struct QueryOptions {
     pub json_output: bool,
 }
 
+impl QueryOptions {
+    fn max_reply_tokens(&self) -> u32 {
+        if self.think {
+            MAX_THINKING_REPLY_TOKENS
+        } else {
+            MAX_REPLY_TOKENS
+        }
+    }
+}
+
 struct QueryPromptState {
     query: String,
     original_query: String,
@@ -267,7 +277,7 @@ impl<'a> QuerySession<'a> {
             messages: self.prompt.messages.clone(),
             tools: tool_defs.to_vec(),
             tool_choice: ToolChoice::Required,
-            max_tokens: MAX_REPLY_TOKENS,
+            max_tokens: self.opts.max_reply_tokens(),
             stream: true,
             extra_body: None,
             response_format: None,
@@ -281,6 +291,8 @@ impl<'a> QuerySession<'a> {
 
 /// Providers refuse a higher limit to some accounts.
 const MAX_REPLY_TOKENS: u32 = 8192;
+/// In thinking mode, the thoughts of the model count too.
+const MAX_THINKING_REPLY_TOKENS: u32 = 16384;
 
 struct QueryLoopState {
     tool_health: tool_health::ToolHealthTracker,
@@ -876,8 +888,8 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
 
         if reply.truncated {
             let answered = handle_cut_reply(messages, response, &public_tool_ctx, boundary)?;
-            let note =
-                format!("the reply was cut at the token limit ({MAX_REPLY_TOKENS} for one reply)");
+            let limit = opts.max_reply_tokens();
+            let note = format!("the reply was cut at the token limit ({limit} for one reply)");
             if opts.json_output {
                 emit(&serde_json::json!({"type": "notice", "message": note}));
             } else {
@@ -889,7 +901,7 @@ async fn run_agent_tool_loop(session: &mut QuerySession<'_>) -> anyhow::Result<(
             }
             anyhow::ensure!(
                 answered,
-                "the token limit ({MAX_REPLY_TOKENS} for one reply) cut two replies in a row"
+                "the token limit ({limit} for one reply) cut two replies in a row"
             );
             return Ok(());
         }
