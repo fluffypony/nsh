@@ -694,22 +694,23 @@ const BUILTIN_PATTERNS: &[SecretPattern] = &[
         keywords: &["cnv"],
         case_insensitive: false,
     },
-    // Generic patterns
+    // Generic patterns. Upstream excludes placeholders with look-aheads, which the
+    // `regex` crate rejects; `is_generic_false_positive` holds those rules instead.
     SecretPattern {
         id: "api-key",
-        pattern: r#"(?i)(?:[a-z0-9_ .,-]{0,25}api[-_](?:key|token)(?!length|count|max|min|maxlength|_length|_count|_min|_maxlength)[a-z0-9_ .,-]{0,25})\s*(?:=|>|:=|\|\|:|<=|=>|:)\s*['"]?((?!.*(?:api|key|secret|foo|example|dummy|password|12345|abcde|placeholder|fake|token))[a-z0-9+/_-]{6,128})['"]?(?=\s|$|[;,\]})'"])"#,
+        pattern: r#"(?i)api[-_](?:key|token)(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/_-]{6,128})(?:['"\s;,\]})]|$)"#,
         keywords: &["api-key", "api_key", "api-token", "api_token"],
         case_insensitive: true,
     },
     SecretPattern {
         id: "webhook-secret",
-        pattern: r#"(?i)(?:[a-z0-9_ .,-]{0,25}webhook[-_]secret(?!length|count|max|min|maxlength|_length|_count|_min|_maxlength)[a-z0-9_ .,-]{0,25})\s*(?:=|>|:=|\|\|:|<=|=>|:)\s*['"]?((?!.*(?:api|key|secret|foo|example|dummy|password|12345|abcde|placeholder|fake|token|webhook))[a-z0-9+/=_-]{6,128})['"]?(?=\s|$|[;,\]})'"])"#,
+        pattern: r#"(?i)webhook[-_]secret(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"\s;,\]})]|$)"#,
         keywords: &["webhook-secret", "webhook_secret"],
         case_insensitive: true,
     },
     SecretPattern {
         id: "password",
-        pattern: r#"(?i)(?:[a-z0-9_ .,-]{0,25}password(?!length|count|max|min|maxlength|_length|_count|_min|_maxlength)[a-z0-9_ .,-]{0,25})\s*(?:=|>|:=|\|\|:|<=|=>|:)\s*['"]?((?!.*(?:api|key|secret|foo|example|dummy|password|12345|abcde|placeholder|fake|token|password|pass|pwd))[a-z0-9+/=_-]{6,128})['"]?(?=\s|$|[;,\]})'"])"#,
+        pattern: r#"(?i)password(?P<suffix>[a-z0-9_ .,-]{0,25})['"]?(?P<assign>\s*(?:=>|:=|\|\|:|<=|[=>:])\s*['"]?)(?P<secret>[a-z0-9+/=_-]{6,128})(?:['"\s;,\]})]|$)"#,
         keywords: &["password"],
         case_insensitive: true,
     },
@@ -746,6 +747,41 @@ static COMPILED_BUILTINS: LazyLock<Vec<CompiledSecretPattern>> = LazyLock::new(|
         })
         .collect()
 });
+
+/// Whether a generic `name = value` match is a measurement (`password_length`), a
+/// type (`password: string`) or a placeholder rather than a secret.
+fn is_generic_false_positive(caps: &regex::Captures) -> bool {
+    const MEASURES: &[&str] = &["length", "count", "max", "min"];
+    const PLACEHOLDERS: &[&str] = &[
+        "api",
+        "key",
+        "secret",
+        "token",
+        "pass",
+        "pwd",
+        "webhook",
+        "foo",
+        "example",
+        "dummy",
+        "fake",
+        "placeholder",
+        "12345",
+        "abcde",
+    ];
+    let (Some(suffix), Some(assign), Some(secret)) = (
+        caps.name("suffix"),
+        caps.name("assign"),
+        caps.name("secret"),
+    ) else {
+        return false;
+    };
+    let suffix = suffix.as_str().to_lowercase();
+    let suffix = suffix.trim_start_matches(['_', '-']);
+    let secret = secret.as_str().to_lowercase();
+    MEASURES.iter().any(|word| suffix.starts_with(word))
+        || (assign.as_str().trim() == ":" && secret.bytes().all(|b| b.is_ascii_alphabetic()))
+        || PLACEHOLDERS.iter().any(|word| secret.contains(word))
+}
 
 fn compiled_builtins() -> &'static [CompiledSecretPattern] {
     &COMPILED_BUILTINS
@@ -792,7 +828,10 @@ pub fn redact_secrets(text: &str, config: &RedactionConfig) -> String {
             result = pat
                 .regex
                 .replace_all(&result, |caps: &regex::Captures| {
-                    if let Some(m) = caps.get(1) {
+                    if is_generic_false_positive(caps) {
+                        return caps[0].to_string();
+                    }
+                    if let Some(m) = caps.name("secret").or_else(|| caps.get(1)) {
                         let full = caps.get(0).unwrap().as_str();
                         full.replace(m.as_str(), &format!("[REDACTED:{}]", pat.id))
                     } else {
@@ -926,6 +965,50 @@ mod tests {
             patterns: vec![],
             replacement: "[REDACTED]".into(),
             disable_builtin: false,
+        }
+    }
+
+    #[test]
+    fn every_builtin_pattern_compiles() {
+        assert_eq!(compiled_builtins().len(), BUILTIN_PATTERNS.len());
+    }
+
+    #[test]
+    fn generic_assignments_are_redacted() {
+        for (text, expected) in [
+            (
+                "export API_KEY=a8f5f167f44f4964e6c9",
+                "export API_KEY=[REDACTED:api-key]",
+            ),
+            ("api_token: 'zx81QQrt99'", "api_token: '[REDACTED:api-key]'"),
+            (
+                "DB_PASSWORD=hunter22 make up",
+                "DB_PASSWORD=[REDACTED:password] make up",
+            ),
+            (
+                r#"{"password": "correct-horse", "user": "bob"}"#,
+                r#"{"password": "[REDACTED:password]", "user": "bob"}"#,
+            ),
+            (
+                "webhook_secret = 9f8e7d6c5b4a",
+                "webhook_secret = [REDACTED:webhook-secret]",
+            ),
+        ] {
+            assert_eq!(redact_secrets(text, &test_config()), expected);
+        }
+    }
+
+    #[test]
+    fn generic_assignments_skip_what_is_not_a_secret() {
+        for text in [
+            "password_length = 128000",
+            "api_key_max: 1000000",
+            "API_KEY=your-api-key-here",
+            "password=changeme-placeholder",
+            "password: string;",
+            "pub api_key: String,",
+        ] {
+            assert_eq!(redact_secrets(text, &test_config()), text);
         }
     }
 
