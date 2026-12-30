@@ -111,7 +111,8 @@ install_from_release() {
             warn "No checksum file available, skipping verification"
         fi
 
-        tar xzf "$TMP/nsh_archive" -C "$TMP"
+        # The caller tests this function, so `set -e` does not stop it here.
+        tar xzf "$TMP/nsh_archive" -C "$TMP" || error "Could not unpack the release"
 
         # Compute SHA256 of extracted core binary (nsh) used by DNS TXT update records
         local binary_sha=""
@@ -149,21 +150,21 @@ install_from_release() {
         #  - Core: always install/update to $NSH_DIR/bin/nsh-core
         mkdir -p "$INSTALL_DIR"
         local NSH_BIN_DIR="$NSH_DIR/bin"
-        mkdir -p "$NSH_BIN_DIR"
+        mkdir -p "$NSH_BIN_DIR" || error "Could not create $NSH_BIN_DIR"
 
         # Unix archive: nsh (core), nsh-shim (shim)
         if [[ -f "$TMP/nsh-shim" ]]; then
             if [[ ! -f "$INSTALL_DIR/nsh" ]]; then
-                install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh"
+                install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
                 ok "Installed shim to $INSTALL_DIR/nsh"
             else
                 ok "Shim already present at $INSTALL_DIR/nsh (left unchanged)"
             fi
         else
             # Back-compat: only one binary; install it as the shim
-            install -m 755 "$TMP/nsh" "$INSTALL_DIR/nsh"
+            install -m 755 "$TMP/nsh" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
         fi
-        install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core"
+        install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core" || error "Could not write $NSH_BIN_DIR/nsh-core"
         ok "Installed core to $NSH_BIN_DIR/nsh-core"
         return 0
     fi
