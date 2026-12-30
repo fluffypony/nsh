@@ -301,7 +301,8 @@ use IO::Socket::INET;
 $SIG{PIPE} = "IGNORE";
 my ($config) = "@ARGV" =~ /--config (\S+)/ or exit 1;
 open(my $file, "<", $config) or exit 1;
-my ($logins) = join("", <$file>) =~ /auth-dir: "(.*)"/;
+my $settings = join("", <$file>);
+my ($logins) = $settings =~ /auth-dir: "(.*)"/;
 if (grep { $_ eq "--claude-login" } @ARGV) {
     open(my $count, ">>", "$ENV{HOME}/count");
     print $count "x";
@@ -310,7 +311,7 @@ if (grep { $_ eq "--claude-login" } @ARGV) {
     print $login '{"type": "claude", "token": "fresh"}';
     exit 0;
 }
-my ($port) = "@ARGV" =~ /--port (\d+)/;
+my ($port) = $settings =~ /^port: (\d+)/m;
 my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $port, Listen => 5) or die;
 while (my $client = $server->accept) {
     my $length = 0;
