@@ -1228,7 +1228,9 @@ fn find_project_config() -> Option<PathBuf> {
 }
 
 fn is_project_config_candidate_allowed(candidate: &Path, global_config_path: &Path) -> bool {
-    candidate != global_config_path
+    // The home folder can be a link, and the shell then gives its real path as the current folder
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    real(candidate) != real(global_config_path)
 }
 
 /// Fill in the model settings the user left out so they fit the provider and
@@ -3720,6 +3722,20 @@ key = "overridden"
         let global = PathBuf::from("/Users/example/.nsh/config.toml");
         let project = PathBuf::from("/Users/example/work/repo/.nsh.toml");
         assert!(is_project_config_candidate_allowed(&project, &global));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_users_config_is_no_project_config_when_the_home_folder_is_a_link() {
+        let disk = tempfile::tempdir().unwrap();
+        let home = disk.path().join("home");
+        std::os::unix::fs::symlink(disk.path(), &home).unwrap();
+        std::fs::create_dir(disk.path().join(".nsh")).unwrap();
+        std::fs::write(disk.path().join(".nsh/config.toml"), "").unwrap();
+        assert!(!is_project_config_candidate_allowed(
+            &disk.path().join(".nsh/config.toml"),
+            &home.join(".nsh/config.toml")
+        ));
     }
 
     #[test]
