@@ -39,6 +39,16 @@ fn check_file(keys: &mut Vec<DetectedKey>, path: &std::path::Path, provider: &st
     }
 }
 
+/// The value at the start of `text`, without what follows it on the line. None if it refers
+/// to a variable or a command, because then it is not the key.
+fn literal_value(text: &str) -> Option<&str> {
+    let value = match text.chars().next()? {
+        quote @ ('"' | '\'') => text[1..].split_once(quote)?.0,
+        _ => text.split([' ', '\t', ';', '#']).next()?,
+    };
+    (!value.contains(['$', '`'])).then_some(value)
+}
+
 fn check_shell_config_for_export(
     keys: &mut Vec<DetectedKey>,
     path: &std::path::Path,
@@ -50,19 +60,15 @@ fn check_shell_config_for_export(
             let line = line.trim();
             let patterns = [format!("export {var}="), format!("{var}=")];
             for pattern in &patterns {
-                if line.starts_with(pattern.as_str()) && !line.contains('$') {
-                    let value = line[pattern.len()..]
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .to_string();
-                    if !value.is_empty() && value.len() > 5 {
-                        keys.push(DetectedKey {
-                            provider: provider.to_string(),
-                            key: value,
-                            source: format!("file:{}", path.display()),
-                        });
-                    }
+                if let Some(text) = line.strip_prefix(pattern.as_str())
+                    && let Some(value) = literal_value(text.trim_start())
+                    && value.len() > 5
+                {
+                    keys.push(DetectedKey {
+                        provider: provider.to_string(),
+                        key: value.to_string(),
+                        source: format!("file:{}", path.display()),
+                    });
                 }
             }
         }
@@ -413,5 +419,37 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].provider, "openai");
         assert_eq!(keys[0].key, "literal-key");
+    }
+
+    #[test]
+    fn check_shell_config_for_export_reads_only_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell_config = dir.path().join(".zshrc");
+        for (value, expected) in [
+            ("sk-or-1234", Some("sk-or-1234")),
+            (r#""sk-or-1234"   # work account"#, Some("sk-or-1234")),
+            ("'sk-or-1234' # it's for work", Some("sk-or-1234")),
+            ("sk-or-1234 # work account", Some("sk-or-1234")),
+            ("sk-or-1234;export X=1", Some("sk-or-1234")),
+            ("sk-or-1234; export PATH=$HOME/bin:$PATH", Some("sk-or-1234")),
+            (r#""$WORK_KEY""#, None),
+            ("$(pass show openrouter)", None),
+            ("`pass show openrouter`", None),
+            (r#""sk-or-1234"#, None),
+        ] {
+            let line = format!("export OPENROUTER_API_KEY={value}\n");
+            std::fs::write(&shell_config, &line).unwrap();
+            let mut keys = Vec::new();
+
+            check_shell_config_for_export(
+                &mut keys,
+                &shell_config,
+                "OPENROUTER_API_KEY",
+                "openrouter",
+            );
+
+            let found: Vec<&str> = keys.iter().map(|key| key.key.as_str()).collect();
+            assert_eq!(found, Vec::from_iter(expected), "{line}");
+        }
     }
 }
