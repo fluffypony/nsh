@@ -293,6 +293,7 @@ mod tests {
             usage: Some(Usage {
                 input_tokens: 100,
                 output_tokens: 50,
+                cost_usd: None,
             }),
         })
         .await

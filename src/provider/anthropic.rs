@@ -232,7 +232,7 @@ impl LlmProvider for AnthropicProvider {
             let mut stream = resp.bytes_stream().eventsource();
             let mut in_tool_use = false;
             let mut in_server_tool_use = false;
-            let mut done_sent = false;
+            let mut usage: Option<Usage> = None;
 
             while let Some(event) = stream.next().await {
                 let event = match event {
@@ -246,7 +246,29 @@ impl LlmProvider for AnthropicProvider {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                // Each count is the total so far.
+                if let Some(usage) = &mut usage
+                    && let Some(total) = data["usage"]["output_tokens"].as_u64()
+                {
+                    usage.output_tokens = total as u32;
+                }
                 match event.event.as_str() {
+                    "message_start" => {
+                        let reported = &data["message"]["usage"];
+                        let input_tokens: u64 = [
+                            "input_tokens",
+                            "cache_creation_input_tokens",
+                            "cache_read_input_tokens",
+                        ]
+                        .iter()
+                        .filter_map(|field| reported[field].as_u64())
+                        .sum();
+                        usage = Some(Usage {
+                            input_tokens: input_tokens as u32,
+                            output_tokens: 0,
+                            cost_usd: None,
+                        });
+                    }
                     "content_block_start" => {
                         let block = &data["content_block"];
                         if block["type"].as_str() == Some("tool_use") {
@@ -310,15 +332,7 @@ impl LlmProvider for AnthropicProvider {
                         }
                         _ => {}
                     },
-                    "message_stop" => {
-                        if in_tool_use {
-                            let _ = tx.send(StreamEvent::ToolUseEnd).await;
-                            in_tool_use = false;
-                        }
-                        let _ = tx.send(StreamEvent::Done { usage: None }).await;
-                        done_sent = true;
-                        break;
-                    }
+                    "message_stop" => break,
                     "error" => {
                         let text = data["error"]["message"].as_str().unwrap_or("Unknown error");
                         let error = ProviderError {
@@ -332,13 +346,10 @@ impl LlmProvider for AnthropicProvider {
                 }
             }
 
-            // Stream ended without message_stop — ensure cleanup
             if in_tool_use {
                 let _ = tx.send(StreamEvent::ToolUseEnd).await;
             }
-            if !done_sent {
-                let _ = tx.send(StreamEvent::Done { usage: None }).await;
-            }
+            let _ = tx.send(StreamEvent::Done { usage }).await;
         });
         Ok(rx)
     }
@@ -1682,5 +1693,34 @@ mod tests {
             StreamEvent::Refused(text) => assert!(text.contains("Not allowed."), "{text}"),
             other => panic!("expected Refused, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn usage_has_the_whole_input_and_the_last_output_count() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        let start = json!({"message": {"usage": {
+            "input_tokens": 11,
+            "cache_creation_input_tokens": 5,
+            "cache_read_input_tokens": 4,
+            "output_tokens": 1,
+        }}});
+        let end = json!({"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 33}});
+        let body = format!(
+            "event: message_start\ndata: {start}\n\nevent: message_delta\ndata: {end}\n\n\
+             event: message_stop\ndata: {{}}\n\n"
+        );
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let provider = make_provider_with_base_url(&server.uri());
+        let request = make_request(vec![], vec![], ToolChoice::Auto);
+        let mut rx = provider.stream(request).await.unwrap();
+        let Some(StreamEvent::Done { usage: Some(usage) }) = rx.recv().await else {
+            panic!("no usage");
+        };
+        assert_eq!((usage.input_tokens, usage.output_tokens), (20, 33));
     }
 }

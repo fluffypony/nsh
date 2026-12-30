@@ -480,6 +480,10 @@ impl LlmProvider for OpenAICompatProvider {
         let model = request.model.clone();
         let mut body = self.build_request_body(&request);
         body["stream"] = json!(true);
+        // Others can refuse the field, and OpenRouter reports the usage without it.
+        if self.base_url.contains("api.openai.com") {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         let OpenAITransportResponse {
             response,
             debug_path,
@@ -2711,6 +2715,28 @@ mod tests {
         assert_eq!(pieces, 8);
     }
 
+    #[tokio::test]
+    async fn only_openai_is_asked_for_the_usage() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        for path in ["/api.openai.com/v1", "/v1"] {
+            let mut provider = make_provider();
+            provider.base_url = server.uri() + path;
+            let request = make_chat_request("m", "", vec![], vec![], ToolChoice::Auto, None);
+            provider.stream(request).await.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let asked = requests.iter().map(|request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            body["stream_options"]["include_usage"] == true
+        });
+        assert_eq!(asked.collect::<Vec<_>>(), [true, false]);
+    }
+
     #[test]
     fn codex_models_get_the_tools() {
         let tools = vec![ToolDefinition {
@@ -2744,15 +2770,17 @@ pub fn spawn_openai_stream(
         let mut stream = resp.bytes_stream().eventsource();
         let mut current_tool_index: Option<usize> = None;
         let mut seen_tool_ids = HashSet::new();
-        let mut done_sent = false;
+        let mut usage = None;
+        let mut finished = false;
         let mut generation_id: Option<String> = None;
-        // Comments keep a stalled stream open, so events have a limit of their own
-        // (300s for thinking models).
-        let limit = std::time::Duration::from_secs(300);
         loop {
+            // Comments keep a stalled stream open, so events have a limit of their own
+            // (300s for thinking models). After the reply only its usage can follow.
+            let limit = std::time::Duration::from_secs(if finished { 2 } else { 300 });
             let event = match tokio::time::timeout(limit, stream.next()).await {
                 Ok(Some(Ok(event))) => event,
                 Ok(None) => break,
+                _ if finished => break,
                 broken => {
                     let error = match broken {
                         Ok(Some(Err(error))) => broken_stream(error),
@@ -2769,11 +2797,6 @@ pub fn spawn_openai_stream(
                 }
             };
             if event.data == "[DONE]" {
-                if current_tool_index.is_some() {
-                    let _ = tx.send(StreamEvent::ToolUseEnd).await;
-                }
-                let _ = tx.send(StreamEvent::Done { usage: None }).await;
-                done_sent = true;
                 break;
             }
             let chunk: serde_json::Value = match serde_json::from_str(&event.data) {
@@ -2789,6 +2812,22 @@ pub fn spawn_openai_stream(
             {
                 let _ = tx.send(StreamEvent::GenerationId(id.to_string())).await;
                 generation_id = Some(id.to_string());
+            }
+
+            let reported = &chunk["usage"];
+            if reported.is_object() {
+                let tokens = |field: &str| reported[field].as_u64().unwrap_or(0) as u32;
+                usage = Some(Usage {
+                    input_tokens: tokens("prompt_tokens"),
+                    output_tokens: tokens("completion_tokens"),
+                    cost_usd: reported["cost"].as_f64(),
+                });
+            }
+            if finished {
+                if usage.is_some() {
+                    break;
+                }
+                continue;
             }
 
             let finish_reason = chunk["choices"][0]["finish_reason"].as_str();
@@ -2853,23 +2892,16 @@ pub fn spawn_openai_stream(
             if finish_reason == Some("length") {
                 let _ = tx.send(StreamEvent::Truncated).await;
             }
-            if finish_reason.is_some() {
-                if current_tool_index.is_some() {
-                    let _ = tx.send(StreamEvent::ToolUseEnd).await;
-                }
-                let _ = tx.send(StreamEvent::Done { usage: None }).await;
-                done_sent = true;
+            finished = finish_reason.is_some();
+            if finished && usage.is_some() {
                 break;
             }
         }
 
-        // Stream ended without [DONE] or finish_reason — ensure cleanup
         if current_tool_index.is_some() {
             let _ = tx.send(StreamEvent::ToolUseEnd).await;
         }
-        if !done_sent {
-            let _ = tx.send(StreamEvent::Done { usage: None }).await;
-        }
+        let _ = tx.send(StreamEvent::Done { usage }).await;
     });
     Ok(rx)
 }

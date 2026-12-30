@@ -43,20 +43,33 @@ pub(super) fn handle_cost_command(period: String) -> anyhow::Result<()> {
     }
     eprintln!("Model                               Calls  Input Tok  Output Tok  Cost (USD)");
     eprintln!("─────────────────────────────────────────────────────────────────────────────");
+    let cost = |usd: f64| {
+        if usd > 0.0 {
+            format!("${usd:.4}")
+        } else {
+            "not reported".to_string()
+        }
+    };
     let mut total_cost = 0.0_f64;
     let mut total_calls = 0_i64;
     for entry in &stats {
         eprintln!(
-            "{:<35} {:>5}  {:>9}  {:>10}  ${:.4}",
-            entry.model, entry.calls, entry.input_tokens, entry.output_tokens, entry.cost_usd
+            "{:<35} {:>5}  {:>9}  {:>10}  {}",
+            entry.model,
+            entry.calls,
+            entry.input_tokens,
+            entry.output_tokens,
+            cost(entry.cost_usd)
         );
         total_cost += entry.cost_usd;
         total_calls += entry.calls;
     }
     eprintln!("─────────────────────────────────────────────────────────────────────────────");
     eprintln!(
-        "{:<35} {:>5}                        ${:.4}",
-        "TOTAL", total_calls, total_cost
+        "{:<35} {:>5}                         {}",
+        "TOTAL",
+        total_calls,
+        cost(total_cost)
     );
     Ok(())
 }

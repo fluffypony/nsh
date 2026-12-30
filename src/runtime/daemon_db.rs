@@ -8,6 +8,7 @@ use crate::db::{
 };
 use crate::memory::store::knowledge_crypto::decrypt_secret;
 use crate::memory::types::{MemoryOp, MemoryType, Sensitivity};
+use crate::provider::Usage;
 
 macro_rules! direct_dbaccess_method {
     ($(#[$meta:meta])* fn $name:ident (&self $(, $arg:ident : $ty:ty )* $(,)? ) -> $return:ty;) => {
@@ -96,6 +97,25 @@ pub trait DbAccess {
             pending: bool,
         ) -> anyhow::Result<i64>;
     );
+    fn insert_usage(
+        &self,
+        session_id: &str,
+        model: &str,
+        provider: &str,
+        usage: &Usage,
+    ) -> anyhow::Result<()> {
+        self.require_direct_db("insert_usage")?.insert_usage(
+            session_id,
+            None,
+            model,
+            provider,
+            Some(usage.input_tokens),
+            Some(usage.output_tokens),
+            usage.cost_usd,
+            None,
+        )?;
+        Ok(())
+    }
     direct_dbaccess_method!(
         fn clear_conversations(&self, session_id: &str) -> anyhow::Result<()>;
     );
@@ -635,6 +655,26 @@ impl DbAccess for DaemonDb {
             caller: Self::caller_context(),
         })?;
         Ok(response.id)
+    }
+
+    fn insert_usage(
+        &self,
+        session_id: &str,
+        model: &str,
+        provider: &str,
+        usage: &Usage,
+    ) -> anyhow::Result<()> {
+        self.request_unit(DaemonRequest::InsertUsage {
+            session_id: session_id.to_string(),
+            query_text: None,
+            model: model.to_string(),
+            provider: provider.to_string(),
+            input_tokens: Some(usage.input_tokens),
+            output_tokens: Some(usage.output_tokens),
+            cost_usd: usage.cost_usd,
+            generation_id: None,
+            caller: Self::caller_context(),
+        })
     }
 
     fn clear_conversations(&self, session_id: &str) -> anyhow::Result<()> {

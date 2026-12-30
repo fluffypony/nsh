@@ -157,6 +157,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
         cancelled,
         force_autorun,
     } = request;
+    let (_, session_id) = tool_ctx.conversation_state()?;
     let provider = ActiveProvider::default_from_config(config)?;
     let model_chain = if config.models.coding.is_empty() {
         if config.models.main.is_empty() {
@@ -251,7 +252,7 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             }),
         );
 
-        let (mut rx, _used_model) = match chain::call_chain_with_fallback_think(
+        let (mut rx, used_model) = match chain::call_chain_with_fallback_think(
             provider.provider(),
             request,
             &model_chain,
@@ -270,7 +271,10 @@ pub async fn run_coding_agent(request: CodingAgentRequest<'_>) -> anyhow::Result
             }
         };
         let response = match display.consume_stream(&mut rx, cancelled).await {
-            Ok(r) => r.message,
+            Ok(reply) => {
+                super::record_usage(db, session_id, config, &used_model, &reply);
+                reply.message
+            }
             Err(e) => {
                 if e.to_string().contains("interrupted") {
                     anyhow::bail!("interrupted");

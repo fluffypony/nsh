@@ -111,6 +111,8 @@ pub enum StreamEvent {
 pub struct Usage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// In US dollars, if the provider reports it.
+    pub cost_usd: Option<f64>,
 }
 
 /// What went wrong at the provider, with the HTTP status if it sent one.

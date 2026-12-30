@@ -698,7 +698,7 @@ async fn stream_iteration_response(
     .await;
     drop(_spinner);
 
-    let (mut rx, _used_model) = match chain_result {
+    let (mut rx, used_model) = match chain_result {
         Ok(result) => result,
         Err(error) => {
             let retryable = chain::is_retryable_error(&error);
@@ -727,8 +727,30 @@ async fn stream_iteration_response(
         }
     };
     loop_state.failures_in_a_row = 0;
+    record_usage(
+        session.db,
+        session.session_id,
+        session.config,
+        &used_model,
+        &response,
+    );
 
     Ok(IterationDecision::Response(response))
+}
+
+/// Stores what a reply used, for `nsh cost`.
+fn record_usage(
+    db: &dyn DbAccess,
+    session_id: &str,
+    config: &Config,
+    model: &str,
+    reply: &crate::stream_consumer::Reply,
+) {
+    if let Some(usage) = &reply.usage
+        && let Err(error) = db.insert_usage(session_id, model, &config.provider.default, usage)
+    {
+        tracing::warn!("cannot store the token usage: {error}");
+    }
 }
 
 /// Shows what arrived of an answer that the token limit cut, and tells the model. None of
@@ -2539,6 +2561,24 @@ mod query_loop_tests {
                 check_history(request);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reported_usage_is_recorded() {
+        let db = test_db();
+        let call = json!({"index": 0, "id": "c1", "function": {
+            "name": "done", "arguments": r#"{"result":"ok"}"#,
+        }});
+        let done = sse(&[
+            json!({"id": "gen-1", "choices": [{"delta": {"tool_calls": [call]}}]}),
+            json!({"id": "gen-1", "choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            json!({"id": "gen-1", "choices": [], "usage": {
+                "prompt_tokens": 100, "completion_tokens": 20, "cost": 0.5,
+            }}),
+        ]);
+        run_script(&db, vec![done]).await.0.unwrap();
+        let rows = db.get_usage_stats(crate::db::UsagePeriod::All).unwrap();
+        assert_eq!(rows, [("test-model".to_string(), 1, 100, 20, 0.5)]);
     }
 }
 
