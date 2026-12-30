@@ -110,12 +110,18 @@ pub(super) fn handle_daemon_send_command(action: DaemonSendAction) -> anyhow::Re
         let _ = crate::daemon_client::ensure_global_daemon_running();
     }
 
-    let response = crate::daemon_client::try_send_request(&session_id, &request).filter(|response| {
+    let response = match crate::daemon_client::send_request(&session_id, &request) {
         // The wrapper soon gives up on a daemon that is still starting. This is as good as
         // no answer: the way below waits longer.
-        !matches!(response, crate::daemon::DaemonResponse::Error { message }
-            if message.starts_with("global daemon unavailable"))
-    });
+        Ok(crate::daemon::DaemonResponse::Error { message })
+            if message.starts_with("global daemon unavailable") =>
+        {
+            None
+        }
+        Ok(response) => Some(response),
+        Err(error) if crate::daemon_client::can_send_again(&error) => None,
+        Err(error) => Some(crate::daemon::DaemonResponse::error(error.to_string())),
+    };
     match response {
         Some(response) => {
             if let crate::daemon::DaemonResponse::Error { message } = response {

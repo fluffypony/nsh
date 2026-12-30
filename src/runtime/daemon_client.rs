@@ -22,6 +22,7 @@ pub fn send_request(session_id: &str, request: &DaemonRequest) -> anyhow::Result
         for attempt in 0..2 {
             match send_request_once(session_id, request) {
                 Ok(resp) => return Ok(resp),
+                Err(e) if !can_send_again(&e) => return Err(e),
                 Err(e) => {
                     if attempt == 0 {
                         tracing::debug!("send_request attempt 0 failed: {e}, retrying...");
@@ -49,7 +50,7 @@ fn send_request_once(session_id: &str, request: &DaemonRequest) -> anyhow::Resul
     nsh_proto::sync_framing::write_message(&mut stream, request)?;
 
     let response: DaemonResponse = nsh_proto::sync_framing::read_message(&mut stream)
-        .map_err(|e| anyhow::anyhow!("daemon response parse failed: {e}"))?;
+        .map_err(no_valid_reply)?;
 
     log_daemon_client(
         "client.send_request.response",
@@ -66,6 +67,26 @@ pub fn get_system_info() -> anyhow::Result<crate::context::SystemInfoBundle> {
         Ok(other) => anyhow::bail!("unexpected daemon response: {other:?}"),
         Err(e) => Err(e),
     }
+}
+
+fn no_valid_reply(error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("no valid reply from the daemon: {error}"))
+}
+
+/// Whether the daemon was not there or ended before it could answer. After a timeout it can
+/// still be at work on the request, and would store a command that comes again twice.
+pub fn can_send_again(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        )
+    })
 }
 
 pub fn try_send_request(session_id: &str, request: &DaemonRequest) -> Option<DaemonResponse> {
@@ -135,6 +156,7 @@ pub fn send_to_global(request: &DaemonRequest) -> anyhow::Result<DaemonResponse>
     for attempt in 0..3 {
         match send_to_global_once(request) {
             Ok(resp) => return Ok(resp),
+            Err(e) if !can_send_again(&e) => return Err(e),
             Err(e) => {
                 if attempt < 2 {
                     tracing::debug!("send_to_global attempt {attempt} failed: {e}, retrying...");
@@ -165,7 +187,7 @@ fn send_to_global_once(request: &DaemonRequest) -> anyhow::Result<DaemonResponse
     } else {
         nsh_proto::sync_framing::read_message(&mut stream)
     }
-    .map_err(|e| anyhow::anyhow!("daemon response parse failed: {e}"))?;
+    .map_err(no_valid_reply)?;
 
     log_daemon_client(
         "client.send_to_global.response",
@@ -380,21 +402,15 @@ pub fn send_to_global_with_retry(request: DaemonRequest) -> anyhow::Result<Daemo
         match send_to_global(&request) {
             Ok(resp) => return Ok(resp),
             Err(e) if attempt < max_attempts - 1 => {
-                let msg = e.to_string();
-                let is_transient = msg.contains("Connection refused")
-                    || msg.contains("No such file")
-                    || msg.contains("broken pipe")
-                    || msg.contains("connection reset");
-                if !is_transient {
+                if !can_send_again(&e) {
                     return Err(e);
                 }
                 let delay = std::time::Duration::from_millis(200 * (attempt as u64 + 1));
                 std::thread::sleep(delay);
                 tracing::debug!(
-                    "daemon connection retry {}/{}: {}",
+                    "daemon connection retry {}/{}: {e:#}",
                     attempt + 1,
-                    max_attempts,
-                    msg
+                    max_attempts
                 );
             }
             Err(e) => return Err(e),
@@ -553,6 +569,35 @@ mod tests {
                 }
                 _ => panic!("expected Ok with data"),
             }
+        }
+
+        #[test]
+        #[serial]
+        fn a_request_goes_out_again_only_if_no_daemon_works_on_it() {
+            let (_home, _home_guard, _xdg_config_guard, _xdg_data_guard) = temp_home_env();
+            let error = send_request("nobody", &DaemonRequest::Status).unwrap_err();
+            assert!(super::super::can_send_again(&error), "{error}");
+
+            // A daemon that ends before it answers, and then one that answers
+            let (_, listener) = daemon_socket_fixture("ends");
+            let requests = std::thread::spawn(move || {
+                for answers in [false, true] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    nsh_proto::sync_framing::read_frame(&mut stream).unwrap();
+                    if answers {
+                        write_mock_response(&mut stream, DaemonResponse::ok());
+                    }
+                }
+            });
+            assert!(send_request("ends", &DaemonRequest::Status).is_ok());
+            requests.join().unwrap();
+
+            let (mut client, _daemon) = UnixStream::pair().unwrap();
+            let limit = std::time::Duration::from_millis(10);
+            client.set_read_timeout(Some(limit)).unwrap();
+            let timeout = nsh_proto::sync_framing::read_frame(&mut client).unwrap_err();
+            let error = super::super::no_valid_reply(timeout).into();
+            assert!(!super::super::can_send_again(&error), "{error}");
         }
 
         #[test]
