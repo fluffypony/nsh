@@ -442,7 +442,7 @@ fn start_memory_runtime() -> anyhow::Result<MemoryRuntimeParts> {
 
     let (memory_tx, memory_rx) = mpsc::channel::<MemoryTask>();
     let memory_for_thread = Arc::clone(&memory);
-    let config_for_memory = config.clone();
+    let buffer_age = Duration::from_secs(config.memory.ingestion_buffer_age_secs.max(1));
     let memory_guards_for_thread = memory_queue_guards.clone();
     let memory_tracker_for_thread = memory_task_tracker.clone();
     let memory_thread = std::thread::Builder::new()
@@ -451,7 +451,7 @@ fn start_memory_runtime() -> anyhow::Result<MemoryRuntimeParts> {
             run_memory_thread(
                 memory_for_thread,
                 memory_rx,
-                config_for_memory,
+                buffer_age,
                 memory_guards_for_thread,
                 memory_tracker_for_thread,
             );
@@ -515,45 +515,34 @@ fn start_db_worker_threads(
     Ok((write_tx, read_tx, write_thread, read_threads))
 }
 
+/// The first scan and the reflection send data to the model.
+fn due_memory_maintenance(memory: &crate::memory::MemorySystem) -> Vec<MemoryTask> {
+    let recording = memory.is_recording();
+    let mut tasks = Vec::new();
+    if recording && !memory.has_bootstrapped() {
+        tasks.push(MemoryTask::BootstrapScan);
+    }
+    if memory.should_run_decay() {
+        tasks.push(MemoryTask::RunDecay);
+    }
+    if recording && memory.should_run_reflection() {
+        tasks.push(MemoryTask::RunReflection);
+    }
+    tasks
+}
+
 fn schedule_startup_memory_maintenance(
     memory: &crate::memory::MemorySystem,
     memory_tx: &MemoryTaskSender,
     memory_queue_guards: &MemoryQueueGuards,
     memory_task_tracker: &MemoryTaskTracker,
 ) {
-    // The first scan and the reflection send data to the model.
-    let recording = memory.is_recording();
-    if recording
-        && !memory.has_bootstrapped()
-        && let Err(error) = queue_memory_task(
-            memory_tx,
-            memory_queue_guards,
-            memory_task_tracker,
-            MemoryTask::BootstrapScan,
-        )
-    {
-        tracing::debug!("bootstrap task enqueue failed at startup: {error}");
-    }
-    if memory.should_run_decay()
-        && let Err(error) = queue_memory_task(
-            memory_tx,
-            memory_queue_guards,
-            memory_task_tracker,
-            MemoryTask::RunDecay,
-        )
-    {
-        tracing::debug!("decay task enqueue failed at startup: {error}");
-    }
-    if recording
-        && memory.should_run_reflection()
-        && let Err(error) = queue_memory_task(
-            memory_tx,
-            memory_queue_guards,
-            memory_task_tracker,
-            MemoryTask::RunReflection,
-        )
-    {
-        tracing::debug!("reflection task enqueue failed at startup: {error}");
+    for task in due_memory_maintenance(memory) {
+        if let Err(error) =
+            queue_memory_task(memory_tx, memory_queue_guards, memory_task_tracker, task)
+        {
+            tracing::debug!("memory maintenance enqueue failed at startup: {error}");
+        }
     }
 }
 
@@ -815,18 +804,15 @@ fn wait_for_thread(thread: &std::thread::JoinHandle<()>, deadline: Instant) {
 /// for the memory thread, which may be stuck in a model call.
 fn spawn_final_memory_flush(
     memory: Arc<crate::memory::MemorySystem>,
-    config: crate::config::Config,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let config = crate::config::Config::load().unwrap_or(config);
-        let flushed = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(anyhow::Error::from)
-            .and_then(|runtime| {
-                let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
-                runtime.block_on(memory.flush_ingestion(&llm))
-            });
+        let flushed = crate::config::Config::load().and_then(|config| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
+            runtime.block_on(memory.flush_ingestion(&llm))
+        });
         if let Err(error) = flushed {
             log_daemon("memory.flush.error", &error.to_string());
         }
@@ -972,7 +958,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&pid_path);
     drop(lock_file);
     // Save the memory buffer next: `stop_global_daemon` kills after 8 s.
-    let flush = spawn_final_memory_flush(Arc::clone(&memory), config.clone());
+    let flush = spawn_final_memory_flush(Arc::clone(&memory));
 
     drop(write_tx);
     drop(read_tx);
@@ -982,7 +968,7 @@ pub fn run_global_daemon() -> anyhow::Result<()> {
     let patience = Duration::from_secs(if restarting { 10 } else { 2 });
     wait_for_thread(&write_thread, Instant::now() + patience);
     // That request can have recorded one more command.
-    let last_flush = spawn_final_memory_flush(memory, config.clone());
+    let last_flush = spawn_final_memory_flush(memory);
     let deadline = Instant::now() + Duration::from_secs(5);
     wait_for_thread(&flush, deadline);
     wait_for_thread(&last_flush, deadline);
@@ -1055,7 +1041,7 @@ fn run_write_thread(
 fn run_memory_thread(
     memory: Arc<crate::memory::MemorySystem>,
     rx: mpsc::Receiver<MemoryTask>,
-    mut config: crate::config::Config,
+    buffer_age: Duration,
     queue_guards: MemoryQueueGuards,
     memory_task_tracker: MemoryTaskTracker,
 ) {
@@ -1073,13 +1059,20 @@ fn run_memory_thread(
         }
     };
 
-    let buffer_age = Duration::from_secs(config.memory.ingestion_buffer_age_secs.max(1));
+    // No task runs while the config file has a mistake. The commands wait in the buffer, and the
+    // maintenance that is due starts when the file is repaired.
+    let mut config_has_mistake = crate::config::Config::load().is_err();
+    let mut due = Vec::new().into_iter();
 
     // Process tasks: recv_timeout() blocks this thread until a task arrives (or channel closes).
     // Each task is executed via block_on for the async LLM calls, wrapped in
     // catch_unwind to prevent a panic from killing the memory thread.
     loop {
-        let task = match rx.recv_timeout(buffer_age) {
+        if config_has_mistake && crate::config::Config::load().is_ok() {
+            config_has_mistake = false;
+            due = due_memory_maintenance(&memory).into_iter();
+        }
+        let task = match due.next().map_or_else(|| rx.recv_timeout(buffer_age), Ok) {
             Ok(task) => task,
             // The writer looks at the buffer's age only when a command arrives.
             Err(mpsc::RecvTimeoutError::Timeout) if memory.should_flush_ingestion() => {
@@ -1088,85 +1081,90 @@ fn run_memory_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if let Ok(current) = crate::config::Config::load() {
-            config = current;
-        }
-        let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
         let task_kind = MemoryTaskKind::from_task(&task);
         let task_name = task_kind.status_key();
         memory_task_tracker.mark_running(task_kind);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
-            MemoryTask::FlushIngestion => rt.block_on(async {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    memory.flush_ingestion(&llm),
-                )
-                .await
-                {
-                    // Commands can wait for a summary by the model as well.
-                    Ok(Ok(())) if memory.is_recording() => {
-                        let summaries = crate::summary::backfill_llm_summaries(&config);
-                        if let Ok(Err(error)) =
-                            tokio::time::timeout(Duration::from_secs(120), summaries).await
-                        {
-                            tracing::debug!("LLM summary backfill: {error}");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // With old or default settings, commands could go to a provider that the user does not
+            // use any more, and memories could expire that they want to keep.
+            let config = crate::config::Config::load().map_err(|error| {
+                config_has_mistake = true;
+                error.to_string()
+            })?;
+            let llm = crate::memory::llm_adapter::ProviderLlmClient::new(&config);
+            match task {
+                MemoryTask::FlushIngestion => rt.block_on(async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        memory.flush_ingestion(&llm),
+                    )
+                    .await
+                    {
+                        // Commands can wait for a summary by the model as well.
+                        Ok(Ok(())) if memory.is_recording() => {
+                            let summaries = crate::summary::backfill_llm_summaries(&config);
+                            if let Ok(Err(error)) =
+                                tokio::time::timeout(Duration::from_secs(120), summaries).await
+                            {
+                                tracing::debug!("LLM summary backfill: {error}");
+                            }
+                            Ok(())
                         }
-                        Ok(())
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("timed out after 120s".to_string()),
                     }
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("timed out after 120s".to_string()),
-                }
-            }),
-            MemoryTask::IngestBatch { events } => rt.block_on(async {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    memory.ingest_batch(&events, &llm),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("timed out after 120s".to_string()),
-                }
-            }),
-            MemoryTask::RunDecay => rt.block_on(async {
-                match tokio::time::timeout(std::time::Duration::from_secs(120), async {
-                    memory.flush_ingestion(&llm).await?;
-                    memory.run_decay()?;
-                    Ok::<(), anyhow::Error>(())
-                })
-                .await
-                {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("timed out after 120s".to_string()),
-                }
-            }),
-            MemoryTask::RunReflection => rt.block_on(async {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    memory.run_reflection(&llm),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("timed out after 120s".to_string()),
-                }
-            }),
-            MemoryTask::BootstrapScan => rt.block_on(async {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    memory.bootstrap_scan(&llm),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("timed out after 120s".to_string()),
-                }
-            }),
+                }),
+                MemoryTask::IngestBatch { events } => rt.block_on(async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        memory.ingest_batch(&events, &llm),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("timed out after 120s".to_string()),
+                    }
+                }),
+                MemoryTask::RunDecay => rt.block_on(async {
+                    match tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                        memory.flush_ingestion(&llm).await?;
+                        memory.run_decay(config.memory.expire_after_days)?;
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("timed out after 120s".to_string()),
+                    }
+                }),
+                MemoryTask::RunReflection => rt.block_on(async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        memory.run_reflection(&llm),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("timed out after 120s".to_string()),
+                    }
+                }),
+                MemoryTask::BootstrapScan => rt.block_on(async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        memory.bootstrap_scan(&llm),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("timed out after 120s".to_string()),
+                    }
+                }),
+            }
         }));
 
         // Always clear queue flags, even after panic, so maintenance work can be retried.
@@ -1933,6 +1931,8 @@ fn queue_memory_task_response(
     memory_task_tracker: &MemoryTaskTracker,
     task: MemoryTask,
 ) -> anyhow::Result<DaemonResponse> {
+    // With a mistake in the file, the task would not run.
+    crate::config::Config::load()?;
     let task_kind = MemoryTaskKind::from_task(&task);
     let task_name = task_kind.status_key();
     match queue_memory_task(memory_tx, queue_guards, memory_task_tracker, task) {
@@ -3288,39 +3288,101 @@ pub(crate) mod tests_lifecycle {
     fn prompts_go_to_the_provider_that_the_user_changed_to() {
         let _home = temp_home();
         let (old, new) = (Model::start(), Model::start());
-        let _daemon = DaemonProcess::start(old.server.address().port());
+        let mut daemon = DaemonProcess::start(old.server.address().port());
 
         write_config(new.server.address().port());
         ask_daemon(&failed_command("make first")).expect("record");
         flush_memory();
-        // A mistake in the file must not bring back the old provider or the default one.
+        // With a mistake in the file, nobody knows which provider the user wants.
         std::fs::write(crate::config::Config::path(), "[provider").unwrap();
         ask_daemon(&failed_command("make second")).expect("record");
-        flush_memory();
+        ask_daemon(&DaemonRequest::MemoryFlushIngestion).expect("flush");
+        assert!(wait_until(Duration::from_secs(10), || {
+            let stats = ask_daemon(&DaemonRequest::MemoryStats);
+            matches!(stats, Some(DaemonResponse::Ok { data: Some(stats) })
+                if stats["background_tasks"]["flush_ingestion"]["state"] == "error")
+        }));
+        assert_eq!(new.requests_with("make second"), Vec::<String>::new());
 
+        write_config(new.server.address().port());
+        flush_memory();
         for command in ["make first", "make second"] {
             assert_eq!(old.requests_with(command), Vec::<String>::new());
             // One for the memory and one for the summary.
             assert_eq!(new.requests_with(command).len(), 2, "{command}");
         }
+
+        std::fs::write(crate::config::Config::path(), "[provider").unwrap();
+        ask_daemon(&failed_command("make third")).expect("record");
+        daemon.signal(libc::SIGTERM);
+        assert!(wait_until(Duration::from_secs(8), || {
+            daemon.0.try_wait().expect("wait").is_some()
+        }));
+        for model in [old, new] {
+            assert_eq!(model.requests_with("make third"), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn memories_expire_as_the_config_says_now_and_not_while_it_has_a_mistake() {
+        let _home = temp_home();
+        let save = |settings: &str| {
+            let text = format!("[provider]\ndefault = \"none\"\n[memory]\n{settings}");
+            std::fs::write(crate::config::Config::path(), text).unwrap();
+        };
+        save("expire_after_days = 365\n[hints");
+        let db = crate::db::Db::open().unwrap();
+        db.conn_execute_batch(
+            "INSERT INTO episodic_memory (id, event_type, summary, occurred_at)
+             VALUES ('ep_1', 'command_execution', 'Ran `make`', datetime('now', '-100 days'))",
+        )
+        .unwrap();
+        let (_, memory, guards, tracker, memory_tx, _) = start_memory_runtime().unwrap();
+        let state = |kind| tracker.task_snapshot(kind)["state"].clone();
+        let reaches = |kind, end: &str| wait_until(Duration::from_secs(10), || state(kind) == end);
+        let ask = |request| {
+            let projects = &mut Default::default();
+            execute_write(&db, request, &memory, &tracker, &memory_tx, &guards, projects)
+        };
+        let episodes = || memory.stats().unwrap().episodic_count;
+
+        schedule_startup_memory_maintenance(&memory, &memory_tx, &guards, &tracker);
+        assert!(reaches(MemoryTaskKind::RunDecay, "error"));
+        assert_eq!(state(MemoryTaskKind::BootstrapScan), "idle");
+        assert_eq!(episodes(), 1, "the default is 90 days");
+        let refused = ask(DaemonRequest::MemoryRunDecay);
+        assert!(matches!(&refused, DaemonResponse::Error { message } if message.contains("line 5")), "{refused:?}");
+
+        // Any task or the next minute shows that the file is repaired. Then comes what was due.
+        save("expire_after_days = 365\n");
+        ask(DaemonRequest::MemoryFlushIngestion);
+        assert!(reaches(MemoryTaskKind::RunDecay, "ok"));
+        assert!(reaches(MemoryTaskKind::BootstrapScan, "ok"));
+        assert_eq!(episodes(), 1, "the user wants to keep memories for a year");
+
+        save("expire_after_days = 30\n");
+        let accepted = ask(DaemonRequest::MemoryRunDecay);
+        assert!(matches!(accepted, DaemonResponse::Ok { .. }), "{accepted:?}");
+        assert!(wait_until(Duration::from_secs(10), || episodes() == 0));
     }
 
     #[test]
     #[serial]
     fn memory_buffer_is_flushed_when_no_more_commands_come() {
         let _home = temp_home();
-        let mut config = crate::config::Config::default();
-        config.memory.ingestion_buffer_age_secs = 1;
+        let mut config = crate::config::MemoryConfig::default();
+        config.ingestion_buffer_age_secs = 1;
         let memory = Arc::new(
-            crate::memory::MemorySystem::open(config.memory.clone(), ":memory:".into())
-                .expect("open memory"),
+            crate::memory::MemorySystem::open(config, ":memory:".into()).expect("open memory"),
         );
         memory.record_event(crate::memory::ingestion::make_test_event("make last", 0));
         let (_memory_tx, memory_rx) = mpsc::channel();
         let for_thread = Arc::clone(&memory);
         std::thread::spawn(move || {
             let guards = MemoryQueueGuards::new();
-            run_memory_thread(for_thread, memory_rx, config, guards, Default::default());
+            let buffer_age = Duration::from_secs(1);
+            run_memory_thread(for_thread, memory_rx, buffer_age, guards, Default::default());
         });
 
         assert!(

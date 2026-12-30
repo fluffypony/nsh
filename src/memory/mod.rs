@@ -235,8 +235,9 @@ impl MemorySystem {
         store::access::MemoryStoreAccess::new(&conn).stats()
     }
 
-    pub fn run_decay(&self) -> anyhow::Result<DecayReport> {
-        self.maintenance().run_decay()
+    /// The daemon runs for days, so it reads `memory.expire_after_days` anew each time.
+    pub fn run_decay(&self, expire_after_days: u32) -> anyhow::Result<DecayReport> {
+        self.maintenance().run_decay(expire_after_days)
     }
 
     pub async fn run_reflection(
@@ -414,7 +415,7 @@ mod tests {
     #[test]
     fn decay_runs() {
         let mem = MemorySystem::open(test_config(), ":memory:".into()).unwrap();
-        let report = mem.run_decay().unwrap();
+        let report = mem.run_decay(90).unwrap();
         assert_eq!(report.episodic_deleted, 0);
     }
 

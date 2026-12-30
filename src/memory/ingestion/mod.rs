@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use crate::memory::types::ShellEvent;
 
+/// The most events that wait. Nothing takes them while the config file has a mistake.
+const MAX_WAITING: usize = 200;
+
 pub struct IngestionBuffer {
     events: Vec<ShellEvent>,
     last_flush: Instant,
@@ -27,6 +30,9 @@ impl IngestionBuffer {
     }
 
     pub fn push(&mut self, event: ShellEvent) -> bool {
+        if self.events.len() >= self.max_buffer_size.max(MAX_WAITING) {
+            self.events.remove(0);
+        }
         self.events.push(event);
         self.should_flush()
     }
@@ -205,6 +211,21 @@ mod tests {
         let events = buf.flush();
         assert_eq!(events.len(), 3);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn buffer_keeps_the_newest_events_when_nothing_takes_them() {
+        for (max_buffer_size, kept) in [(15, 200), (500, 500)] {
+            let mut buf = IngestionBuffer::new(max_buffer_size, 60);
+            for number in 0..700 {
+                buf.push(make_event(&format!("make {number}"), 0));
+            }
+
+            let events = buf.flush();
+            assert_eq!(events.len(), kept);
+            assert_eq!(events[0].command, Some(format!("make {}", 700 - kept)));
+            assert_eq!(events[kept - 1].command.as_deref(), Some("make 699"));
+        }
     }
 
     #[test]

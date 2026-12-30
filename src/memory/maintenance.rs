@@ -19,12 +19,9 @@ impl<'a> MemoryMaintenance<'a> {
         Self { db, config }
     }
 
-    pub fn run_decay(&self) -> anyhow::Result<DecayReport> {
+    pub fn run_decay(&self, expire_after_days: u32) -> anyhow::Result<DecayReport> {
         let conn = self.db.lock().unwrap();
-        let report = crate::memory::decay::run_decay(
-            &conn,
-            self.config.expire_after_days,
-        )?;
+        let report = crate::memory::decay::run_decay(&conn, expire_after_days)?;
         crate::memory::decay::record_decay_run(&conn)?;
         Ok(report)
     }
