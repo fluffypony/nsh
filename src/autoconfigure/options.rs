@@ -106,6 +106,11 @@ pub(crate) fn build_provider_options(detected_keys: &[DetectedKey]) -> Vec<Provi
         },
     ];
 
+    // A subscription needs the sidecar, and nsh cannot download it any more.
+    if !crate::cliproxyapi::is_installed() {
+        return options;
+    }
+
     for provider_id in [
         "copilot",
         "claude_sub",
@@ -169,12 +174,18 @@ pub(crate) fn models_for_provider(provider: &str) -> ProviderModels {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::autoconfigure::detect::DetectedKey;
     use crate::test_support::EnvVarGuard;
     use serial_test::serial;
 
     use super::{build_provider_options, models_for_provider, ProviderKind};
+
+    pub(crate) fn install_sidecar() {
+        let program = crate::cliproxyapi::exe_path();
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(program, "").unwrap();
+    }
 
     #[test]
     #[serial]
@@ -201,13 +212,17 @@ mod tests {
         let _home = EnvVarGuard::set("HOME", home.path());
         let _xdg_config = EnvVarGuard::remove("XDG_CONFIG_HOME");
         let _xdg_data = EnvVarGuard::remove("XDG_DATA_HOME");
-
-        let options = build_provider_options(&[DetectedKey {
+        let copilot = [DetectedKey {
             provider: "copilot".into(),
             key: "oauth:github-copilot".into(),
             source: "fixture".into(),
-        }]);
+        }];
 
+        let options = build_provider_options(&copilot);
+        assert_ne!(options[0].id, "copilot", "it cannot work without the sidecar");
+
+        install_sidecar();
+        let options = build_provider_options(&copilot);
         assert_eq!(options[0].id, "copilot");
         assert_eq!(options[0].kind, ProviderKind::Subscription);
         assert!(options[0].requires_cliproxyapi);
@@ -221,6 +236,7 @@ mod tests {
         let logins = crate::cliproxyapi::auth_dir();
         std::fs::create_dir_all(&logins).unwrap();
         std::fs::write(logins.join("codex-me@example.com.json"), r#"{"type": "codex"}"#).unwrap();
+        install_sidecar();
 
         let options = build_provider_options(&[]);
 

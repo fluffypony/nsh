@@ -42,13 +42,6 @@ fn run_interactive_flow(
             .filter(|key| key.provider == chosen.id)
             .collect();
         if chosen.kind == ProviderKind::Subscription {
-            if !crate::cliproxyapi::is_installed() {
-                eprintln!(
-                    "\x1b[33m{}. Choose another option.\x1b[0m\n",
-                    crate::cliproxyapi::NOT_INSTALLED
-                );
-                continue;
-            }
             // A login can expire, so an old one counts only if the provider still answers
             if !(crate::cliproxyapi::has_login(&chosen.id) && provider_answers(&chosen.id)) {
                 eprintln!("Starting OAuth login for {}...", chosen.display_name);
@@ -132,7 +125,7 @@ fn print_no_keys_guidance() {
         "You can set one of these environment variables:\n  export OPENROUTER_API_KEY=...\n  export ANTHROPIC_API_KEY=...\n  export OPENAI_API_KEY=...\n"
     );
     eprintln!(
-        "Or enter a key or log in with a subscription: \x1b[1mnsh autoconfigure --interactive\x1b[0m"
+        "Or choose a provider and enter a key: \x1b[1mnsh autoconfigure --interactive\x1b[0m"
     );
     eprintln!("Or edit the config manually: \x1b[1mnsh config edit\x1b[0m");
 }
@@ -266,6 +259,7 @@ mod tests {
     fn a_subscription_is_picked_only_if_the_sidecar_has_a_login_and_there_is_no_key() {
         let home = tempfile::tempdir().unwrap();
         let _home = EnvVarGuard::set("HOME", home.path());
+        super::options::tests::install_sidecar();
         let claude_code = detected("claude_sub", "oauth:claude-code");
         let openrouter = detected("openrouter", "sk-or-1234");
         let pick = |keys: &[&DetectedKey]| {
