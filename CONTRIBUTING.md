@@ -11,7 +11,7 @@ Be respectful, constructive, and patient. We're building a tool together.
 1. **Fork the repository** and clone your fork
 2. **Set up the development environment:**
    ```bash
-   # Rust 1.85+ required
+   # Rust 1.89+ required
    rustup update
    cargo build
    cargo test
@@ -127,7 +127,7 @@ src/
 - **Daemon thread** - DB writes and command recording happen on a dedicated thread via `daemon.rs` to avoid blocking the shell
 - **Tool-call-only responses** - the LLM must always respond via tool calls, never plain text. This ensures structured, actionable responses
 - **Boundary tokens** - tool results are wrapped in random boundary tokens to prevent prompt injection from tool output
-- **Schema migrations** - `db.rs` handles schema versioning (currently v5) with backward-compatible migrations
+- **Schema migrations** - `db.rs` handles schema versioning (currently v7) with backward-compatible migrations
 
 ## Code Style
 
