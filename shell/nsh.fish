@@ -22,6 +22,11 @@ if not set -q NSH_PTY_ACTIVE; and not set -q NSH_NO_WRAP
     end
 end
 
+# Another shell starts the process, so that $last_pid stays that of the user's own job.
+function __nsh_in_background
+    command sh -c '"$@" >/dev/null 2>&1 &' sh $argv
+end
+
 function __nsh_clear_pending_command
     if not set -q NSH_SESSION_ID
         return
@@ -193,7 +198,7 @@ function __nsh_postexec --on-event fish_postexec
         end
     end
 
-    nsh daemon-send record \
+    __nsh_in_background nsh daemon-send record \
         --session $NSH_SESSION_ID \
         --command "$cmd" \
         --cwd "$cwd" \
@@ -202,15 +207,13 @@ function __nsh_postexec --on-event fish_postexec
         --duration-ms $duration_ms \
         --tty $NSH_TTY \
         --pid $fish_pid \
-        --shell fish &>/dev/null &
-    disown 2>/dev/null
+        --shell fish
 
     # Heartbeat for cross-TTY detection (~60s)
     set -l now (date +%s)
     if test (math "$now - $__nsh_last_heartbeat") -gt 60
         set -g __nsh_last_heartbeat $now
-        nsh daemon-send heartbeat --session $NSH_SESSION_ID &>/dev/null &
-        disown 2>/dev/null
+        __nsh_in_background nsh daemon-send heartbeat --session $NSH_SESSION_ID
     end
 
     # --- Update notifications ---
@@ -246,7 +249,7 @@ function __nsh_postexec --on-event fish_postexec
     if test "$PWD" != "$_NSH_LAST_DIR"
         set -g _NSH_LAST_DIR "$PWD"
         if test -f "$PWD/.git/HEAD" -o -f "$PWD/Cargo.toml" -o -f "$PWD/package.json" -o -f "$PWD/go.mod" -o -f "$PWD/pyproject.toml"
-            nsh daemon-send record \
+            __nsh_in_background nsh daemon-send record \
                 --session $NSH_SESSION_ID \
                 --command "__nsh_project_switch" \
                 --cwd "$PWD" \
@@ -254,8 +257,7 @@ function __nsh_postexec --on-event fish_postexec
                 --started-at (date -u +%Y-%m-%dT%H:%M:%SZ) \
                 --tty $NSH_TTY \
                 --pid $fish_pid \
-                --shell fish &>/dev/null &
-            disown 2>/dev/null
+                --shell fish
         end
     end
 
@@ -377,8 +379,7 @@ if not set -q NSH_SESSION_ID
 
     __nsh_restore_last_cwd
 
-    nsh session start --session $NSH_SESSION_ID --tty $NSH_TTY --shell fish --pid $fish_pid &>/dev/null &
-    disown 2>/dev/null
+    __nsh_in_background nsh session start --session $NSH_SESSION_ID --tty $NSH_TTY --shell fish --pid $fish_pid
 end
 
 # ── Post-init hook integrity check ──────────────────────

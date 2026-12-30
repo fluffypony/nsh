@@ -320,7 +320,8 @@ __nsh_precmd() {
             fi
 
             # Record command asynchronously (daemon-send with fallback to record)
-            nsh daemon-send record \
+            # In a subshell, so that $! stays that of the user's own job
+            (nsh daemon-send record \
                 --session "$NSH_SESSION_ID" \
                 --command "$cmd" \
                 --cwd "$cwd" \
@@ -329,7 +330,7 @@ __nsh_precmd() {
                 --duration-ms "$duration_ms" \
                 --tty "$NSH_TTY" \
                 --pid "$$" \
-                --shell "zsh" >/dev/null 2>&1 &!
+                --shell "zsh" >/dev/null 2>&1 &)
             ;;
     esac
 
@@ -337,7 +338,7 @@ __nsh_precmd() {
     local now=$(date +%s)
     if (( now - ${__NSH_LAST_HEARTBEAT:-0} > 60 )); then
         __NSH_LAST_HEARTBEAT=$now
-        nsh daemon-send heartbeat --session "$NSH_SESSION_ID" >/dev/null 2>&1 &!
+        (nsh daemon-send heartbeat --session "$NSH_SESSION_ID" >/dev/null 2>&1 &)
     fi
 
     # --- Update notifications ---
@@ -393,7 +394,7 @@ __nsh_precmd() {
     if [[ "$PWD" != "${_NSH_LAST_DIR:-}" ]]; then
         _NSH_LAST_DIR="$PWD"
         if [[ -f "$PWD/.git/HEAD" || -f "$PWD/Cargo.toml" || -f "$PWD/package.json" || -f "$PWD/go.mod" || -f "$PWD/pyproject.toml" ]]; then
-            nsh daemon-send record \
+            (nsh daemon-send record \
                 --session "$NSH_SESSION_ID" \
                 --command "__nsh_project_switch" \
                 --cwd "$PWD" \
@@ -401,7 +402,7 @@ __nsh_precmd() {
                 --started-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
                 --tty "$NSH_TTY" \
                 --pid "$$" \
-                --shell "zsh" >/dev/null 2>&1 &!
+                --shell "zsh" >/dev/null 2>&1 &)
         fi
     fi
 
@@ -487,7 +488,7 @@ if [[ -z "${NSH_SESSION_ID:-}" ]]; then
     __nsh_restore_last_cwd
 
     # Start session asynchronously
-    nsh session start --session "$NSH_SESSION_ID" --tty "$NSH_TTY" --shell "zsh" --pid "$$" >/dev/null 2>&1 &!
+    (nsh session start --session "$NSH_SESSION_ID" --tty "$NSH_TTY" --shell "zsh" --pid "$$" >/dev/null 2>&1 &)
 fi
 
 # Not an EXIT trap: a reload runs inside __nsh_precmd, and zsh would run that trap when it returns

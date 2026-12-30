@@ -362,7 +362,8 @@ __nsh_prompt_command() {
             fi
         fi
 
-        nsh daemon-send record \
+        # In a subshell, so that $! stays that of the user's own job
+        (nsh daemon-send record \
             --session "$NSH_SESSION_ID" \
             --command "$cmd" \
             --cwd "$PWD" \
@@ -371,8 +372,7 @@ __nsh_prompt_command() {
             --duration-ms "$duration_ms" \
             --tty "$NSH_TTY" \
             --pid "$$" \
-            --shell "bash" >/dev/null 2>&1 &
-        disown $! 2>/dev/null
+            --shell "bash" >/dev/null 2>&1 &)
     fi
 
     # Heartbeat for cross-TTY detection (~60s)
@@ -380,8 +380,7 @@ __nsh_prompt_command() {
     now=$(date +%s)
     if (( now - ${__nsh_last_heartbeat:-0} > 60 )); then
         __nsh_last_heartbeat=$now
-        nsh daemon-send heartbeat --session "$NSH_SESSION_ID" >/dev/null 2>&1 &
-        disown $! 2>/dev/null
+        (nsh daemon-send heartbeat --session "$NSH_SESSION_ID" >/dev/null 2>&1 &)
     fi
 
     # --- Update notifications ---
@@ -418,7 +417,7 @@ __nsh_prompt_command() {
     if [[ "$PWD" != "${_NSH_LAST_DIR:-}" ]]; then
         _NSH_LAST_DIR="$PWD"
         if [[ -f "$PWD/.git/HEAD" || -f "$PWD/Cargo.toml" || -f "$PWD/package.json" || -f "$PWD/go.mod" || -f "$PWD/pyproject.toml" ]]; then
-            nsh daemon-send record \
+            (nsh daemon-send record \
                 --session "$NSH_SESSION_ID" \
                 --command "__nsh_project_switch" \
                 --cwd "$PWD" \
@@ -426,8 +425,7 @@ __nsh_prompt_command() {
                 --started-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
                 --tty "$NSH_TTY" \
                 --pid "$$" \
-                --shell "bash" >/dev/null 2>&1 &
-            disown $! 2>/dev/null
+                --shell "bash" >/dev/null 2>&1 &)
         fi
     fi
 
@@ -480,16 +478,15 @@ __nsh_offer_prefill() {
     [[ -o emacs || -o vi ]] || return 0
     __nsh_bind_reply "\\C-x\\C-^$(__nsh_quote_keys "$text")"
     # Ask when readline has taken over the terminal. Before that, the answer would be printed.
-    {
+    (
         for i in {1..200}; do
             if [[ "$(stty -a)" == *-icanon* ]]; then
                 printf '\033[5n'
                 break
             fi
             sleep 0.02
-        done
-    } </dev/tty >/dev/tty 2>/dev/null &
-    disown $! 2>/dev/null
+        done </dev/tty >/dev/tty 2>/dev/null &
+    )
 }
 
 # ── Check for pending commands from nsh query ───────────
@@ -592,8 +589,7 @@ if [[ -z "${NSH_SESSION_ID:-}" ]]; then
 
     __nsh_restore_last_cwd
 
-    nsh session start --session "$NSH_SESSION_ID" --tty "$NSH_TTY" --shell "bash" --pid "$$" >/dev/null 2>&1 &
-    disown $! 2>/dev/null
+    (nsh session start --session "$NSH_SESSION_ID" --tty "$NSH_TTY" --shell "bash" --pid "$$" >/dev/null 2>&1 &)
 fi
 
 __nsh_add_exit_trap

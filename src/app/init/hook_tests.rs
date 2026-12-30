@@ -601,6 +601,20 @@ fn bash_keeps_a_suspended_program() {
     }
 }
 
+/// `kill $!` in the next line must reach the user's own background process.
+#[test]
+fn a_shell_keeps_the_process_id_of_the_last_background_process() {
+    for (name, last) in [("bash", "$!"), ("zsh", "$!"), ("fish", "$last_pid")] {
+        for program in installed(name) {
+            let mut shell = Shell::open(&program, "", "");
+            shell.line(&format!("sleep 60 & echo {last} > started"));
+            shell.line("true");
+            shell.line(&format!("echo {last} > later; kill {last}"));
+            assert_eq!(shell.text("later"), shell.text("started"), "{program:?}");
+        }
+    }
+}
+
 #[test]
 fn bash_keeps_the_traps_and_the_exit_status_of_the_user() {
     let before = r#"
