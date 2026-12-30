@@ -74,16 +74,22 @@ pub fn shell_outline(content: &str) -> String {
 }
 
 /// In a git or cargo config, the name of a setting or its place in a URL says that
-/// a value is secret, whatever the value looks like.
+/// a value is secret, whatever the value looks like. A comment can hold an old one.
 pub fn hide_secret_settings(content: &str) -> String {
+    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*[#;].*$").unwrap());
+    // The name can also stand in quotes, in an inline table or in the command of an alias
     static SETTING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?im)^(\s*[\w.-]*(?:token|secret|pass|auth|header|cookie|key)[\w.-]*\s*=).*$")
-            .unwrap()
+        Regex::new(
+            r#"(?im)^(.*?(?:token|secret|pass|auth|header|cookie|key)[\w.-]*["']?\s*[=:]).*$"#,
+        )
+        .unwrap()
     });
+    // Git takes a proxy without `http://` in front of the user name too
     static URL_USER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"://[^/\s@"']+@"#).unwrap());
-    let content = SETTING.replace_all(content, "$1 [REDACTED]");
-    URL_USER.replace_all(&content, "://[REDACTED]@").into_owned()
+        LazyLock::new(|| Regex::new(r#"(://|[^\s/@"'=]+:)[^/\s@"']+@"#).unwrap());
+    let content = COMMENT.replace_all(content, "");
+    let content = SETTING.replace_all(&content, "$1 [REDACTED]");
+    URL_USER.replace_all(&content, "$1[REDACTED]@").into_owned()
 }
 
 pub fn detect_installed_tools() -> Vec<String> {

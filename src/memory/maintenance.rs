@@ -281,11 +281,17 @@ function greet { echo hunter2 }
                 "[core]\n\teditor = vim\n[credential]\n\thelper = osxkeychain\n\
                  [github]\n\ttoken = hunter2\n[sendemail]\n\tsmtpPass = hunter2\n\
                  [http]\n\textraHeader = AUTHORIZATION: basic hunter2\n\
-                 [url \"https://bob:hunter2@git.example.com/\"]\n",
+                 \tproxy = bob:hunter2@proxy.example.com:8080\n\
+                 [url \"https://bob:hunter2@git.example.com/\"]\n\
+                 # token = hunter2\n\t; the old pin was hunter2\n[gitlab] token = hunter2\n\
+                 [alias]\n\tst = status\n\
+                 \tapi = !gh api -H 'Authorization: token hunter2' user\n",
             ),
             (
                 ".cargo/config.toml",
-                "[build]\njobs = 4\n[registries.shop]\ntoken = \"hunter2\"\n",
+                "[build]\njobs = 4\n[registries.shop]\ntoken = \"hunter2\"\n\
+                 [registry]\n\"token\" = \"hunter2\"\n[registries]\n\
+                 lab = { index = \"https://lab.example.com\", token = \"hunter2\" }\n",
             ),
             (".npmrc", "//npm.example.com/:_password=hunter2\n"),
             (".docker/config.json", r#"{"auths": {"ghcr.io": {"auth": "hunter2"}}}"#),
@@ -332,7 +338,9 @@ function greet { echo hunter2 }
         }
         assert!(prompts[4].contains("editor = vim"), "{}", prompts[4]);
         assert!(prompts[4].contains("helper = osxkeychain"), "{}", prompts[4]);
+        assert!(prompts[4].contains("st = status"), "{}", prompts[4]);
         assert!(prompts[5].contains("jobs = 4"), "{}", prompts[5]);
+        assert!(prompts[5].contains("https://lab.example.com"), "{}", prompts[5]);
     }
 
     #[tokio::test]
