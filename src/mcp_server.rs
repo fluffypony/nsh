@@ -114,15 +114,16 @@ fn execute_tool(
         _ => Err(format!("Unknown tool: {name}")),
     };
 
-    match result {
-        Ok(text) => serde_json::json!({
-            "content": [{ "type": "text", "text": text }],
-        }),
-        Err(e) => serde_json::json!({
-            "content": [{ "type": "text", "text": format!("Error: {e}") }],
-            "isError": true,
-        }),
-    }
+    let (text, is_error) = match result {
+        Ok(text) => (text, false),
+        Err(e) => (format!("Error: {e}"), true),
+    };
+    // Every result leaves nsh here, so no tool can forget to redact.
+    let text = crate::redact::redact_secrets(&text, &config.redaction);
+    serde_json::json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
 }
 
 fn execute_search_history(
@@ -348,6 +349,30 @@ mod tests {
         let result = execute_tool(name, &arguments, config, db);
         let text = result["content"][0]["text"].as_str().unwrap().to_string();
         (text, result["isError"] == true)
+    }
+
+    #[test]
+    fn results_are_redacted_with_the_settings_of_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.env");
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        std::fs::write(&file, format!("GITHUB_TOKEN={token}\nPROJECT=blue-heron\n")).unwrap();
+        let mut config = Config::default();
+        config.redaction.patterns = vec!["blue-heron".into()];
+
+        for (tool, arguments) in [
+            ("read_file", json!({"path": file})),
+            ("grep_file", json!({"path": file, "pattern": "="})),
+        ] {
+            let (text, _) = call(tool, arguments, &config, &test_db());
+            assert!(text.contains("PROJECT="), "{tool}: {text}");
+            assert!(!text.contains(&token), "{tool}: {text}");
+            assert!(!text.contains("blue-heron"), "{tool}: {text}");
+        }
+
+        config.redaction.enabled = false;
+        let (text, _) = call("read_file", json!({"path": file}), &config, &test_db());
+        assert!(text.contains(&token), "{text}");
     }
 
     #[test]
