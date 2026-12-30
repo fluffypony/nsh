@@ -86,7 +86,9 @@ install_from_release() {
 
     local TMP status
     TMP="$(mktemp -d)"
-    trap 'rm -rf "$TMP"' RETURN
+    # Also after `error`. The names are filled in now: TMP is local, and the environment can hold
+    # another folder in it.
+    trap "$(printf 'rm -rf %q %q %q' "$TMP" "$INSTALL_DIR/nsh.new" "$NSH_DIR/bin/nsh-core.new")" EXIT
 
     status="$(curl -sSL "$URL" -o "$TMP/nsh_archive" -w '%{http_code}')" \
         || error "Could not download $URL. Try again later."
@@ -99,21 +101,18 @@ install_from_release() {
             actual_sha="$(shasum -a 256 "$TMP/nsh_archive" | awk '{print $1}')"
         fi
 
-        # GitHub checksum verification
+        # GitHub checksum verification. Every release has this file.
         local expected_sha=""
-        if curl -fsSL "$URL.sha256" -o "$TMP/nsh.sha256" 2>/dev/null; then
+        if command -v sha256sum &>/dev/null || command -v shasum &>/dev/null; then
+            curl -fsSL "$URL.sha256" -o "$TMP/nsh.sha256" \
+                || error "Could not download $URL.sha256, so the program cannot be checked. Try again later."
             expected_sha="$(awk '{print $1}' "$TMP/nsh.sha256")"
-        fi
-
-        if [[ -n "$expected_sha" && -n "$actual_sha" ]]; then
-            if [[ "$actual_sha" != "$expected_sha" ]]; then
+            if [[ -z "$actual_sha" || "$actual_sha" != "$expected_sha" ]]; then
                 error "Checksum verification failed! Expected: $expected_sha Got: $actual_sha"
             fi
             ok "Checksum verified"
-        elif [[ -n "$expected_sha" ]]; then
-            warn "No sha256sum or shasum available, skipping checksum verification"
         else
-            warn "No checksum file available, skipping verification"
+            warn "No sha256sum or shasum available, skipping checksum verification"
         fi
 
         # The caller tests this function, so `set -e` does not stop it here.
@@ -158,16 +157,18 @@ install_from_release() {
         local NSH_BIN_DIR="$NSH_DIR/bin"
         mkdir -p "$NSH_BIN_DIR" || error "Could not create $NSH_BIN_DIR"
 
-        # Unix archive: nsh (core), nsh-shim (shim). A program for another C library cannot start
-        # here. It must not replace one that can. With the real HOME, this start would tell a
-        # running daemon to restart before the new core is in its place.
+        # Unix archive: nsh (core), nsh-shim (shim). Both are complete before one of them replaces
+        # an old one, because the disk can be full.
         install -m 755 "$TMP/nsh" "$NSH_BIN_DIR/nsh-core.new" || error "Could not write $NSH_BIN_DIR/nsh-core"
+        install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh.new" || error "Could not write $INSTALL_DIR/nsh"
+        # A program for another C library cannot start here. It must not replace one that can. With
+        # the real HOME, this start would tell a running daemon to restart before the new core is in
+        # its place.
         if ! HOME="$TMP" "$NSH_BIN_DIR/nsh-core.new" --version &>/dev/null; then
-            rm -f "$NSH_BIN_DIR/nsh-core.new"
             warn "The pre-built program does not start on this system."
             return 1
         fi
-        install -m 755 "$TMP/nsh-shim" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
+        mv -f "$INSTALL_DIR/nsh.new" "$INSTALL_DIR/nsh" || error "Could not write $INSTALL_DIR/nsh"
         ok "Installed shim to $INSTALL_DIR/nsh"
         mv -f "$NSH_BIN_DIR/nsh-core.new" "$NSH_BIN_DIR/nsh-core" || error "Could not write $NSH_BIN_DIR/nsh-core"
         ok "Installed core to $NSH_BIN_DIR/nsh-core"
