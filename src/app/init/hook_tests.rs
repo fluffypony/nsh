@@ -155,9 +155,11 @@ impl Shell {
         };
         let stream = || Stdio::from(pty.slave.try_clone().unwrap());
         command.stdin(stream()).stdout(stream()).stderr(stream());
-        // SAFETY: both are plain system calls, which are allowed between fork and exec.
+        // SAFETY: these are plain system calls, which are allowed between fork and exec.
         unsafe {
             command.pre_exec(|| {
+                // A test that runs in the background can have Ctrl-C ignored
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
                 rustix::process::setsid()?;
                 Ok(rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?)
             })
@@ -305,7 +307,7 @@ impl Shell {
         let records = |shell: &Self| {
             let calls = shell.calls().into_iter();
             let mut records: Vec<_> = calls
-                .filter(|call| call[..2] == ["daemon-send", "record"])
+                .filter(|call| call.join(" ").starts_with("daemon-send record "))
                 .map(|call| (call[5].clone(), call[9].clone()))
                 .collect();
             records.sort();
@@ -527,6 +529,32 @@ fn bash_redacts_only_the_command_after_redact_next() {
             assert!(!shell.path(".nsh/redact_active_test").exists());
             assert!(!active(shell.line(is_active)));
         }
+    }
+}
+
+#[test]
+fn bash_works_on_after_ctrl_c_in_the_hooks() {
+    // The hooks call this before a command and before a prompt
+    let before = r#"
+date() {
+    [ ! -e ~/slow ] || sh -c 'echo >> ~/slow; exec sleep 30'
+    command date "$@"
+}"#;
+    let is_active = "[ -e ~/.nsh/redact_active_test ] && echo active";
+    for program in installed("bash") {
+        let mut shell = Shell::open(&program, before, "");
+        shell.line("nsh redact-next");
+        for (keys, next) in [("\x03", is_active), ("true\r", "false")] {
+            let start = shell.output.len();
+            std::fs::write(shell.path("slow"), "").unwrap();
+            shell.send(keys);
+            shell.wait("call of date", |shell| !shell.text("slow").is_empty());
+            std::fs::remove_file(shell.path("slow")).unwrap();
+            shell.send("\x03");
+            shell.wait_for_prompt(start);
+            shell.line(next);
+        }
+        shell.assert_recorded(&[("nsh redact-next", "0"), (is_active, "0"), ("false", "1")]);
     }
 }
 

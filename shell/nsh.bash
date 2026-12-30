@@ -108,7 +108,9 @@ nsh_query_private() { history -s -- "?! $*"; __nsh_read_history; __nsh_clear_pen
 : ${__nsh_cmd_start:=""}
 : ${__nsh_last_recorded_cmd:=""}
 : ${__nsh_last_recorded_start:=""}
-: ${__nsh_at_prompt:=""} # set from the prompt to the user's command, counts the checks in between
+# Empty while a command line of the user runs, "-" while the prompt functions run. After that a
+# number, which counts the checks for the next command line.
+: ${__nsh_at_prompt:=""}
 : ${__nsh_histcmd:=""}
 : ${__nsh_history:=""}
 : ${__nsh_history_text:=""}
@@ -181,9 +183,9 @@ __nsh_command_start() {
     fi
     __nsh_at_prompt=""
     __nsh_first_command="$BASH_COMMAND"
-    __nsh_cmd="$__nsh_history_text"
     __nsh_cmd_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     __nsh_cmd_start_epoch=$(date +%s)
+    __nsh_cmd="$__nsh_history_text"
 
     # Mark scrollback position for per-command output capture
     : "$(nsh daemon-send capture-mark --session "$NSH_SESSION_ID" 2>/dev/null)"
@@ -197,10 +199,13 @@ __nsh_command_start() {
 # of the next line. Bash 3.2 has no useful $HISTCMD, but shows a prompt before each line.
 __nsh_debug_trap() {
     __nsh_trap_seen=1
-    if [[ -n "$__nsh_at_prompt" || (-n "$__nsh_cmd" && "$HISTCMD" != "$__nsh_histcmd") ]] &&
-        [[ -z "${COMP_LINE+x}${READLINE_LINE+x}" && "$BASH_SUBSHELL" == 0 ]] &&
-        [[ "$BASH_COMMAND" != __nsh_* && "${FUNCNAME[1]:-}" != __nsh_* ]] && ! __nsh_is_prompt_entry; then
-        __nsh_command_start
+    if [[ "$__nsh_at_prompt" == [1-9]* || (-n "$__nsh_cmd" && "$HISTCMD" != "$__nsh_histcmd") ]] &&
+        [[ -z "${COMP_LINE+x}${READLINE_LINE+x}" && "$BASH_SUBSHELL" == 0 ]]; then
+        case "$BASH_COMMAND" in
+            # With functrace the commands in our functions come here too
+            __nsh_*) [[ -z "$__nsh_at_prompt" ]] || __nsh_at_prompt="-" ;;
+            *) __nsh_is_prompt_entry || __nsh_command_start ;;
+        esac
     fi
     # $? for the user's own trap code, when that follows. Otherwise 0, because with extdebug any
     # other status stops the command.
@@ -258,8 +263,8 @@ __nsh_prompt_ready() {
     # for a line that is only a subshell.
     local redact_next="$HOME/.nsh/redact_next_${NSH_SESSION_ID}"
     if [[ -f "$redact_next" ]]; then
-        command rm -f "$redact_next"
         command touch "$HOME/.nsh/redact_active_${NSH_SESSION_ID}"
+        command rm -f "$redact_next"
     fi
     __nsh_at_prompt=1
     return "$1"
@@ -304,7 +309,7 @@ __nsh_prompt_command() {
     if [[ -z "$__nsh_at_prompt" || -n "$cmd" ]]; then
         command rm -f "$HOME/.nsh/redact_active_${NSH_SESSION_ID}" 2>/dev/null
     fi
-    __nsh_at_prompt=""
+    __nsh_at_prompt="-"
     # A late answer to the prefill request must not change this prompt's line
     [[ -z "$__nsh_reply_keys" ]] || __nsh_bind_reply ""
 
