@@ -58,6 +58,11 @@ pub fn resolve_openai_compat_config(
                 &config.provider,
             )?));
         }
+        "aiapi_network" => {
+            return Ok(Some(
+                super::aiapi_network::build_aiapi_network_compat_config(&config.provider)?,
+            ));
+        }
         "openai" => {
             return Ok(Some(super::openai::build_openai_compat_config(
                 &config.provider,
@@ -258,6 +263,23 @@ mod tests {
             .expect("config should resolve");
         assert_eq!(resolved.base_url, "https://api.opper.ai/v3/compat");
         assert_eq!(resolved.debug_provider_name, "opper");
+    }
+
+    #[test]
+    fn resolve_openai_compat_config_aiapi_network_uses_default_base_url() {
+        let mut config = crate::config::Config::default();
+        config.provider.aiapi_network = Some(crate::config::ProviderAuth {
+            api_key: Some("aiapi_test".into()),
+            api_key_cmd: None,
+            base_url: None,
+        });
+        let cfg = cfg_from(config);
+
+        let resolved = resolve_openai_compat_config("aiapi_network", &cfg)
+            .expect("resolve should succeed")
+            .expect("config should resolve");
+        assert_eq!(resolved.base_url, "https://api.aiapi.network/v1");
+        assert_eq!(resolved.debug_provider_name, "aiapi_network");
     }
 
     #[test]

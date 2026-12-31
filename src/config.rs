@@ -421,6 +421,7 @@ pub struct ProviderConfig {
     pub requesty: Option<ProviderAuth>,
     pub martllm: Option<ProviderAuth>,
     pub opper: Option<ProviderAuth>,
+    pub aiapi_network: Option<ProviderAuth>,
     pub anthropic: Option<ProviderAuth>,
     pub openai: Option<ProviderAuth>,
     pub ollama: Option<ProviderAuth>,
@@ -442,12 +443,13 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     /// Every provider nsh knows, with its credentials if it has any.
-    fn auths(&self) -> [(&'static str, &Option<ProviderAuth>); 19] {
+    fn auths(&self) -> [(&'static str, &Option<ProviderAuth>); 20] {
         [
             ("openrouter", &self.openrouter),
             ("requesty", &self.requesty),
             ("martllm", &self.martllm),
             ("opper", &self.opper),
+            ("aiapi_network", &self.aiapi_network),
             ("anthropic", &self.anthropic),
             ("openai", &self.openai),
             ("ollama", &self.ollama),
@@ -488,6 +490,7 @@ impl Default for ProviderConfig {
             requesty: Some(ProviderAuth::default()),
             martllm: Some(ProviderAuth::default()),
             opper: Some(ProviderAuth::default()),
+            aiapi_network: Some(ProviderAuth::default()),
             anthropic: Some(ProviderAuth::default()),
             openai: Some(ProviderAuth::default()),
             ollama: None,
@@ -575,6 +578,7 @@ fn api_key_env_var(provider_name: &str) -> &'static str {
         "requesty" => "REQUESTY_API_KEY",
         "martllm" => "MARTLLM_API_KEY",
         "opper" => "OPPER_API_KEY",
+        "aiapi_network" => "AIAPI_NETWORK_API_KEY",
         "anthropic" => "ANTHROPIC_API_KEY",
         "openai" => "OPENAI_API_KEY",
         "gemini" => "GEMINI_API_KEY",
@@ -1636,7 +1640,7 @@ fn append_provider_section(x: &mut String, config: &Config) {
         "default",
         &config.provider.default,
         "Active LLM provider",
-        Some("openrouter,anthropic,openai,ollama,gemini,requesty,martllm,opper"),
+        Some("openrouter,anthropic,openai,ollama,gemini,requesty,martllm,opper,aiapi_network"),
     );
     opt(
         x,
@@ -2890,6 +2894,33 @@ base_url = "https://api.opper.ai/v3/compat"
         assert_eq!(
             opper.base_url.as_deref(),
             Some("https://api.opper.ai/v3/compat")
+        );
+    }
+
+    #[test]
+    fn test_aiapi_network_provider_config_parses() {
+        let toml_str = r#"
+[provider]
+default = "aiapi_network"
+model = "deepseek-v4.1-flash"
+
+[provider.aiapi_network]
+api_key_cmd = "printf aiapi-network-provider-key"
+base_url = "https://api.aiapi.network/v1"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.provider.default, "aiapi_network");
+        assert_eq!(config.provider.model, "deepseek-v4.1-flash");
+
+        let auth = config.provider.aiapi_network.unwrap();
+        assert!(auth.api_key.is_none());
+        assert_eq!(
+            auth.api_key_cmd.as_deref(),
+            Some("printf aiapi-network-provider-key")
+        );
+        assert_eq!(
+            auth.base_url.as_deref(),
+            Some("https://api.aiapi.network/v1")
         );
     }
 
@@ -4809,6 +4840,7 @@ key = "value"
             "requesty",
             "martllm",
             "opper",
+            "aiapi_network",
         ] {
             assert!(config.provider.auth(name).is_some(), "{name}");
         }

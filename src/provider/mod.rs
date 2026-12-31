@@ -1,3 +1,4 @@
+pub mod aiapi_network;
 pub mod anthropic;
 pub(crate) mod bootstrap;
 pub mod chain;
