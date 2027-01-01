@@ -421,6 +421,7 @@ pub struct ProviderConfig {
     pub requesty: Option<ProviderAuth>,
     pub martllm: Option<ProviderAuth>,
     pub opper: Option<ProviderAuth>,
+    pub atlascloud: Option<ProviderAuth>,
     pub anthropic: Option<ProviderAuth>,
     pub openai: Option<ProviderAuth>,
     pub ollama: Option<ProviderAuth>,
@@ -442,12 +443,13 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     /// Every provider nsh knows, with its credentials if it has any.
-    fn auths(&self) -> [(&'static str, &Option<ProviderAuth>); 19] {
+    fn auths(&self) -> [(&'static str, &Option<ProviderAuth>); 20] {
         [
             ("openrouter", &self.openrouter),
             ("requesty", &self.requesty),
             ("martllm", &self.martllm),
             ("opper", &self.opper),
+            ("atlascloud", &self.atlascloud),
             ("anthropic", &self.anthropic),
             ("openai", &self.openai),
             ("ollama", &self.ollama),
@@ -488,6 +490,7 @@ impl Default for ProviderConfig {
             requesty: Some(ProviderAuth::default()),
             martllm: Some(ProviderAuth::default()),
             opper: Some(ProviderAuth::default()),
+            atlascloud: Some(ProviderAuth::default()),
             anthropic: Some(ProviderAuth::default()),
             openai: Some(ProviderAuth::default()),
             ollama: None,
@@ -575,6 +578,7 @@ fn api_key_env_var(provider_name: &str) -> &'static str {
         "requesty" => "REQUESTY_API_KEY",
         "martllm" => "MARTLLM_API_KEY",
         "opper" => "OPPER_API_KEY",
+        "atlascloud" => "ATLASCLOUD_API_KEY",
         "anthropic" => "ANTHROPIC_API_KEY",
         "openai" => "OPENAI_API_KEY",
         "gemini" => "GEMINI_API_KEY",
@@ -1636,7 +1640,7 @@ fn append_provider_section(x: &mut String, config: &Config) {
         "default",
         &config.provider.default,
         "Active LLM provider",
-        Some("openrouter,anthropic,openai,ollama,gemini,requesty,martllm,opper"),
+        Some("openrouter,anthropic,openai,ollama,gemini,requesty,martllm,opper,atlascloud"),
     );
     opt(
         x,
@@ -2890,6 +2894,33 @@ base_url = "https://api.opper.ai/v3/compat"
         assert_eq!(
             opper.base_url.as_deref(),
             Some("https://api.opper.ai/v3/compat")
+        );
+    }
+
+    #[test]
+    fn test_atlascloud_provider_config_parses() {
+        let toml_str = r#"
+[provider]
+default = "atlascloud"
+model = "deepseek-ai/deepseek-v4.1-flash"
+
+[provider.atlascloud]
+api_key_cmd = "printf atlascloud-provider-key"
+base_url = "https://api.atlascloud.ai/v1"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.provider.default, "atlascloud");
+        assert_eq!(config.provider.model, "deepseek-ai/deepseek-v4.1-flash");
+
+        let atlas = config.provider.atlascloud.unwrap();
+        assert!(atlas.api_key.is_none());
+        assert_eq!(
+            atlas.api_key_cmd.as_deref(),
+            Some("printf atlascloud-provider-key")
+        );
+        assert_eq!(
+            atlas.base_url.as_deref(),
+            Some("https://api.atlascloud.ai/v1")
         );
     }
 
@@ -4809,6 +4840,7 @@ key = "value"
             "requesty",
             "martllm",
             "opper",
+            "atlascloud",
         ] {
             assert!(config.provider.auth(name).is_some(), "{name}");
         }
