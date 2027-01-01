@@ -478,7 +478,19 @@ coding = ["claude-opus-4-6", "claude-sonnet-4-6"]
 
 Opper model names have no vendor prefix, so this sets `fallback_model` and `[models]` to Opper's names for nsh's default models.
 
-Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `OPPER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
+Or use [QuickSilver Pro](https://quicksilverpro.io) as your provider (model ids: https://quicksilverpro.io/models/):
+
+```toml
+[provider]
+default = "quicksilverpro"
+model = "deepseek-v4.1-flash-1214"
+
+[provider.quicksilverpro]
+api_key = "..."
+# or: api_key_cmd = "op read 'op://Vault/QuickSilverPro/credential'"
+```
+
+Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `OPPER_API_KEY`, `QUICKSILVERPRO_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
 
 ### 2. Enable shell integration
 
@@ -631,6 +643,11 @@ timeout_seconds = 120  # longest silence in a reply; total time for other reques
 # api_key = "..."
 # api_key_cmd = "..."
 # base_url = "https://api.opper.ai/v3/compat"
+
+[provider.quicksilverpro]
+# api_key = "..."
+# api_key_cmd = "..."
+# base_url = "https://api.quicksilverpro.io/v1"
 
 [provider.anthropic]
 # api_key = "..."
