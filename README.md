@@ -458,6 +458,20 @@ api_key = "ull_..."
 # or: api_key_cmd = "op read 'op://Vault/MartLLM/credential'"
 ```
 
+Or use [Atlas Cloud](https://www.atlascloud.ai/?utm_source=github&utm_medium=link&utm_campaign=nsh) as your provider (model ids: `https://api.atlascloud.ai/v1/models`, API keys at [console.atlascloud.ai](https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=nsh)):
+
+```toml
+[provider]
+default = "atlascloud"
+model = "deepseek-ai/deepseek-v4.1-flash"
+
+[provider.atlascloud]
+api_key = "..."
+# or: api_key_cmd = "op read 'op://Vault/AtlasCloud/credential'"
+```
+
+Atlas Cloud model ids carry a vendor prefix, so set `model` (and `fallback_model` if you use one) to ids from that list.
+
 Or use [Opper](https://opper.ai) as your provider:
 
 ```toml
@@ -478,7 +492,7 @@ coding = ["claude-opus-4-6", "claude-sonnet-4-6"]
 
 Opper model names have no vendor prefix, so this sets `fallback_model` and `[models]` to Opper's names for nsh's default models.
 
-Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `OPPER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
+Environment variable fallback is supported: `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MARTLLM_API_KEY`, `OPPER_API_KEY`, `ATLASCLOUD_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
 
 ### 2. Enable shell integration
 
@@ -631,6 +645,11 @@ timeout_seconds = 120  # longest silence in a reply; total time for other reques
 # api_key = "..."
 # api_key_cmd = "..."
 # base_url = "https://api.opper.ai/v3/compat"
+
+[provider.atlascloud]
+# api_key = "..."
+# api_key_cmd = "..."
+# base_url = "https://api.atlascloud.ai/v1"
 
 [provider.anthropic]
 # api_key = "..."

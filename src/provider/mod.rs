@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod atlascloud;
 pub(crate) mod bootstrap;
 pub mod chain;
 pub mod openai;
