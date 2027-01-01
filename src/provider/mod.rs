@@ -6,6 +6,7 @@ pub mod openai_compat;
 pub mod openrouter;
 pub mod opper;
 pub mod policy;
+pub mod quicksilverpro;
 pub mod requesty;
 pub mod routing;
 pub mod martllm;
